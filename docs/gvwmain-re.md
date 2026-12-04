@@ -271,3 +271,6 @@ The timeout tick: a Windows timer (WM_TIMER 0x113) handled by the processor agen
   0x176b0, copyRectangle 0x180c0, patternFillRectangle 0x182b8; other values -> status
   generalFailure. Pilot itself draws into display memory mapped with MAPDISPLAY and tells the
   agent which rectangles changed (updateRectangle) — the host only repaints those.
+* **Byte order**: GVWIN001.DSK (and GVWBASE.DAT) store each 16-bit word little-endian —
+  GVWMAIN reads pages directly into its x86 little-endian Mesa memory. The germ file
+  GVWIN.GRM, in contrast, is big-endian and is byte-swapped while loading.

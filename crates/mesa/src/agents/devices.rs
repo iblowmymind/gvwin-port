@@ -149,8 +149,9 @@ impl DiskAgent {
                 2 => {
                     for i in 0..256u32 {
                         let w = m.mem.peek(data + i).unwrap_or(0);
-                        buf[(i * 2) as usize] = (w >> 8) as u8;
-                        buf[(i * 2 + 1) as usize] = w as u8;
+                        // GVWIN001.DSK stores words little-endian (GVWMAIN copies pages as-is)
+                        buf[(i * 2) as usize] = w as u8;
+                        buf[(i * 2 + 1) as usize] = (w >> 8) as u8;
                     }
                     if file.seek(SeekFrom::Start(off)).and_then(|_| file.write_all(&buf)).is_err() {
                         return 12;
@@ -164,7 +165,7 @@ impl DiskAgent {
                     }
                     self.reads += 1;
                     for i in 0..256u32 {
-                        let w = ((buf[(i * 2) as usize] as u16) << 8) | buf[(i * 2 + 1) as usize] as u16;
+                        let w = buf[(i * 2) as usize] as u16 | ((buf[(i * 2 + 1) as usize] as u16) << 8);
                         if cmd == 3 {
                             if m.mem.peek(data + i) != Some(w) {
                                 return 8;
