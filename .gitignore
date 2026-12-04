@@ -1,0 +1,6 @@
+/target
+/work
+*.DSK
+*.dsk
+*.iso
+*.iso.gz

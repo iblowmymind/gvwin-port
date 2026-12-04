@@ -1,0 +1,11 @@
+[package]
+name = "gvwin"
+version = "0.1.0"
+edition = "2021"
+description = "Xerox GlobalView for Windows 2.2 re-implemented in Rust"
+license = "BSD-3-Clause"
+
+[dependencies]
+
+[profile.release]
+debug = 1
