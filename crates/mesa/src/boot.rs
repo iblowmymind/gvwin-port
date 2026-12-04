@@ -111,7 +111,6 @@ impl Machine {
     /// Execute up to `max_insns` instructions. Returns Some(reason) if the machine stopped.
     pub fn run(&mut self, max_insns: u64) -> Option<Ex> {
         let end = self.insns + max_insns;
-        let mut idle_rounds = 0u32;
         while self.insns < end {
             if self.running {
                 self.saved_pc = self.pc;
@@ -121,19 +120,20 @@ impl Machine {
                     Err(e) => return Some(e),
                 }
             } else {
-                // no runnable process: let the host/agents run and wait for an interrupt
+                // no runnable process: poll the agents and the timer; if nothing is pending,
+                // wait a moment and hand control back to the host (GVWMAIN returns to the
+                // Windows message loop here)
                 if let Some(mut a) = self.agents.take() {
                     a.poll(self);
-                    if self.wp == 0 {
-                        a.idle(self, 2);
-                    }
                     self.agents = Some(a);
                 }
                 self.tick_timer();
                 self.transferred = true;
-                idle_rounds += 1;
-                self.insns += 50; // keep the budget moving while idle
-                if idle_rounds > 1_000_000 && self.wp == 0 {
+                if self.wp == 0 {
+                    if let Some(mut a) = self.agents.take() {
+                        a.idle(self, 1);
+                        self.agents = Some(a);
+                    }
                     return None;
                 }
             }

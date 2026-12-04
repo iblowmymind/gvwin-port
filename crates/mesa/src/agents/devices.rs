@@ -339,17 +339,52 @@ impl ParallelAgent {
 // ------------------------------------------------------------------ keyboard (5)
 pub struct KeyboardAgent {
     pub keys: [u16; 7],
+    queue: std::collections::VecDeque<(u8, bool)>,
+    last_apply: Option<std::time::Instant>,
 }
 impl Default for KeyboardAgent {
     fn default() -> Self {
-        KeyboardAgent { keys: [0xFFFF; 7] }
+        KeyboardAgent { keys: [0xFFFF; 7], queue: Default::default(), last_apply: None }
     }
 }
+/// Level-V key numbers of the two shift keys: GVWMAIN releases both when either goes up.
+const KEY_LEFT_SHIFT: u8 = 57;
+const KEY_RIGHT_SHIFT: u8 = 76;
+/// Minimum spacing between two applied key transitions, so that Pilot's keyboard sampling sees
+/// every press and release (GVWMAIN applies one queued transition per window message).
+const KEY_EVENT_SPACING: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// GVWMAIN 0x92dc / 0x9560: key transitions (keyboard and mouse buttons, already translated to
+/// level-V key numbers through KEYBD.DAT) go through a 100-entry queue and are applied to the
+/// active-low key state words of the FCB one at a time.
 impl KeyboardAgent {
     pub fn init(&mut self, m: &mut Machine, f: u32) {
-        self.update(m, f);
+        self.write(m, f);
+    }
+    /// Queue a transition; false when the queue is full (GVWMAIN drops it).
+    pub fn push(&mut self, key: u8, down: bool) -> bool {
+        if self.queue.len() >= 100 {
+            return false;
+        }
+        self.queue.push_back((key, down));
+        true
     }
     pub fn update(&mut self, m: &mut Machine, f: u32) {
+        let now = std::time::Instant::now();
+        if self.last_apply.map_or(true, |t| now.duration_since(t) >= KEY_EVENT_SPACING) {
+            if let Some((key, down)) = self.queue.pop_front() {
+                self.set_key(key, down);
+                if !down && key == KEY_LEFT_SHIFT {
+                    self.set_key(KEY_RIGHT_SHIFT, false);
+                } else if !down && key == KEY_RIGHT_SHIFT {
+                    self.set_key(KEY_LEFT_SHIFT, false);
+                }
+                self.last_apply = Some(now);
+            }
+        }
+        self.write(m, f);
+    }
+    fn write(&self, m: &mut Machine, f: u32) {
         for i in 0..7 {
             wr(m, f + i as u32, self.keys[i]);
         }
@@ -366,6 +401,7 @@ impl KeyboardAgent {
         }
     }
     pub fn release_all(&mut self) {
+        self.queue.clear();
         self.keys = [0xFFFF; 7];
     }
 }
@@ -385,37 +421,57 @@ impl BeepAgent {
 // ------------------------------------------------------------------ mouse (7)
 #[derive(Default)]
 pub struct MouseAgent {
-    pub x: i16,
-    pub y: i16,
-    pub cursor_dx: i16,
-    pub cursor_dy: i16,
+    /// host pointer position in display pixels (window client coordinates)
+    pub host_x: i16,
+    pub host_y: i16,
+    moved: bool,
 }
+/// GVWMAIN 0xa5dc / 0xa268 / 0xa528. FCB words: 0-1 position, 2-3 cursor offset (written by
+/// Pilot), 4-5 new position, 6 command. The position Pilot sees is the host pointer minus the
+/// cursor offset (the host cursor's hot spot is its top-left corner).
 impl MouseAgent {
     pub fn init(&mut self, m: &mut Machine, f: u32) {
         for i in 0..7 {
             wr(m, f + i, 0);
         }
+        self.moved = true;
+        self.update(m, f);
+    }
+    /// The host pointer moved (WM_MOUSEMOVE).
+    pub fn pointer(&mut self, x: i16, y: i16) {
+        if (x, y) != (self.host_x, self.host_y) {
+            self.host_x = x;
+            self.host_y = y;
+            self.moved = true;
+        }
     }
     pub fn update(&mut self, m: &mut Machine, f: u32) {
-        wr(m, f, self.x as u16);
-        wr(m, f + 1, self.y as u16);
+        if self.moved {
+            self.moved = false;
+            wr(m, f, (self.host_x as u16).wrapping_sub(rd(m, f + 2)));
+            wr(m, f + 1, (self.host_y as u16).wrapping_sub(rd(m, f + 3)));
+        }
     }
     pub fn call(&mut self, m: &mut Machine, f: u32, host: &mut dyn Host) {
         match rd(m, f + 6) {
             1 => {
-                self.x = rd(m, f + 4) as i16;
-                self.y = rd(m, f + 5) as i16;
-                host.warp_mouse(self.x, self.y);
-                self.update(m, f);
+                let (nx, ny) = (rd(m, f + 4), rd(m, f + 5));
+                if (nx, ny) != (rd(m, f), rd(m, f + 1)) {
+                    wr(m, f, nx);
+                    wr(m, f + 1, ny);
+                    self.warp(m, f, host);
+                }
             }
-            2 => {
-                self.cursor_dx = rd(m, f + 4) as i16;
-                self.cursor_dy = rd(m, f + 5) as i16;
-                wr(m, f + 2, self.cursor_dx as u16);
-                wr(m, f + 3, self.cursor_dy as u16);
-            }
+            2 => self.warp(m, f, host),
             _ => {}
         }
+    }
+    fn warp(&mut self, m: &mut Machine, f: u32, host: &mut dyn Host) {
+        let x = rd(m, f).wrapping_add(rd(m, f + 2)) as i16;
+        let y = rd(m, f + 1).wrapping_add(rd(m, f + 3)) as i16;
+        self.host_x = x;
+        self.host_y = y;
+        host.warp_mouse(x, y);
     }
 }
 
@@ -498,19 +554,40 @@ impl DisplayAgent {
         wr(m, f + 38, self.width);
         wr(m, f + 39, self.height);
     }
+    /// GVWMAIN 0xc600: command word 0 (1-based), status word 1. Commands 5-7 only repaint the
+    /// host window from display memory; Pilot has already changed the bitmap itself.
     pub fn call(&mut self, m: &mut Machine, f: u32, host: &mut dyn Host) {
+        let rect_ok = |m: &mut Machine, me: &DisplayAgent| {
+            let (x, y, w, h) = (rd(m, f + 8) as i16 as i32, rd(m, f + 9) as i16 as i32, rd(m, f + 10) as i16 as i32, rd(m, f + 11) as i16 as i32);
+            if x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > me.width as i32 || y + h > me.height as i32 {
+                None
+            } else {
+                Some((x as u16, y as u16, w as u16, h as u16))
+            }
+        };
         let status = match rd(m, f) {
-            0 => 0,
-            1 | 2 => {
+            1 => {
+                // setCLTEntry: only with a byte-per-pixel display
                 let i = rd(m, f + 36) as usize;
-                if i > 255 {
+                if self.display_type != 2 {
+                    3
+                } else if i > 255 {
                     2
-                } else if rd(m, f) == 1 {
-                    let (w0, w1) = (rd(m, f + 4), rd(m, f + 5));
-                    let (r, g, b) = (w0 & 0xFF, w0 >> 8, w1 & 0xFF);
-                    self.clt[i] = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
+                } else {
+                    self.clt[i] = clt_from_words(rd(m, f + 4), rd(m, f + 5));
                     host.display_changed(0, 0, self.width, self.height);
                     0
+                }
+            }
+            2 => {
+                let i = rd(m, f + 36) as usize;
+                let max = match self.display_type {
+                    0 => 1,
+                    1 => 15,
+                    _ => 255,
+                };
+                if i > max {
+                    2
                 } else {
                     let c = self.clt[i];
                     wr(m, f + 4, (((c >> 8) & 0xFF) << 8) as u16 | ((c >> 16) & 0xFF) as u16);
@@ -519,102 +596,46 @@ impl DisplayAgent {
                 }
             }
             3 => {
+                // setBackground: rebuild the cursor and repaint everything
                 self.complemented = rd(m, f + 35) != 0;
+                self.load_cursor(m, f, host);
                 host.display_changed(0, 0, self.width, self.height);
                 0
             }
             4 => {
-                for i in 0..16 {
-                    self.cursor[i] = rd(m, f + 14 + i as u32);
+                // setCursorPattern leaves the status word alone
+                self.load_cursor(m, f, host);
+                return;
+            }
+            5 | 6 => match rect_ok(m, self) {
+                Some((x, y, w, h)) => {
+                    host.display_changed(x, y, w, h);
+                    0
                 }
-                host.cursor_pattern(&self.cursor);
-                0
-            }
-            5 => {
-                let (x, y, w, h) = (rd(m, f + 8), rd(m, f + 9), rd(m, f + 10), rd(m, f + 11));
-                host.display_changed(x, y, w, h);
-                0
-            }
-            6 => self.copy_rect(m, f, host),
-            7 => self.pattern_fill(m, f, host),
+                None => 4,
+            },
+            7 => match rect_ok(m, self) {
+                None => 4,
+                Some(_) if rd(m, f + 34) > 3 => 1,
+                Some((x, y, w, h)) => {
+                    host.display_changed(x, y, w, h);
+                    0
+                }
+            },
             _ => 1,
         };
         wr(m, f + 1, status);
     }
+    fn load_cursor(&mut self, m: &mut Machine, f: u32, host: &mut dyn Host) {
+        for i in 0..16 {
+            self.cursor[i] = rd(m, f + 14 + i as u32);
+        }
+        host.cursor_pattern(&self.cursor);
+    }
+}
 
-    fn bpp(&self) -> u32 {
-        match self.display_type {
-            2 => 8,
-            1 => 4,
-            _ => 1,
-        }
-    }
-    fn pixel_addr(&self, m: &Machine, x: u32, y: u32) -> Option<(u32, u32)> {
-        let fv = m.mem.display_first_virtual?;
-        let bit = y as u64 * self.words_per_line() as u64 * 16 + x as u64 * self.bpp() as u64;
-        Some((fv * 256 + (bit / 16) as u32, (bit % 16) as u32))
-    }
-    fn get_px(&self, m: &Machine, x: u32, y: u32) -> u32 {
-        let Some((a, b)) = self.pixel_addr(m, x, y) else { return 0 };
-        let w = m.mem.peek(a).unwrap_or(0) as u32;
-        let bpp = self.bpp();
-        (w >> (16 - b - bpp)) & ((1 << bpp) - 1)
-    }
-    fn set_px(&self, m: &mut Machine, x: u32, y: u32, v: u32) {
-        let Some((a, b)) = self.pixel_addr(m, x, y) else { return };
-        let bpp = self.bpp();
-        let sh = 16 - b - bpp;
-        let mask = (((1u32 << bpp) - 1) << sh) as u16;
-        let w = m.mem.peek(a).unwrap_or(0);
-        m.mem.poke(a, (w & !mask) | (((v << sh) as u16) & mask));
-    }
-    fn copy_rect(&mut self, m: &mut Machine, f: u32, host: &mut dyn Host) -> u16 {
-        let (dx, dy, w, h) = (rd(m, f + 8) as u32, rd(m, f + 9) as u32, rd(m, f + 10) as u32, rd(m, f + 11) as u32);
-        let (sx, sy) = (rd(m, f + 12) as u32, rd(m, f + 13) as u32);
-        if dx + w > self.width as u32 || dy + h > self.height as u32 {
-            return 4;
-        }
-        if sx + w > self.width as u32 || sy + h > self.height as u32 {
-            return 5;
-        }
-        let mut tmp = vec![0u32; (w * h) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                tmp[(y * w + x) as usize] = self.get_px(m, sx + x, sy + y);
-            }
-        }
-        for y in 0..h {
-            for x in 0..w {
-                self.set_px(m, dx + x, dy + y, tmp[(y * w + x) as usize]);
-            }
-        }
-        host.display_changed(dx as u16, dy as u16, w as u16, h as u16);
-        0
-    }
-    fn pattern_fill(&mut self, m: &mut Machine, f: u32, host: &mut dyn Host) -> u16 {
-        let (dx, dy, w, h) = (rd(m, f + 8) as u32, rd(m, f + 9) as u32, rd(m, f + 10) as u32, rd(m, f + 11) as u32);
-        if dx + w > self.width as u32 || dy + h > self.height as u32 {
-            return 4;
-        }
-        let pat: Vec<u16> = (0..4).map(|i| rd(m, f + 30 + i)).collect();
-        let mode = rd(m, f + 34);
-        let map = [rd(m, f + 6) as u32, rd(m, f + 7) as u32];
-        for y in 0..h {
-            let pw = pat[((dy + y) % 4) as usize];
-            for x in 0..w {
-                let bit = (pw >> (15 - ((dx + x) % 16))) & 1;
-                let v = if self.bpp() == 1 { bit as u32 } else { map[bit as usize] };
-                let old = self.get_px(m, dx + x, dy + y);
-                let nv = match mode {
-                    0 => v,
-                    1 => old & v,
-                    2 => old | v,
-                    _ => old ^ v,
-                };
-                self.set_px(m, dx + x, dy + y, nv);
-            }
-        }
-        host.display_changed(dx as u16, dy as u16, w as u16, h as u16);
-        0
-    }
+/// A CLT entry as Windows' PALETTEENTRY in words 4-5 (red, green, blue, flags) -> 0xRRGGBB.
+fn clt_from_words(w0: u16, w1: u16) -> u32 {
+    let (r, g, b) = (w0 & 0xFF, w0 >> 8, w1 & 0xFF);
+    ((r as u32) << 16) | ((g as u32) << 8) | b as u32
 }

@@ -1,73 +1,104 @@
 //! Conversion of the Mesa display bitmap (as mapped by the Guam display agent) to a host
-//! 0x00RRGGBB frame buffer of arbitrary size.
+//! 0x00RRGGBB frame buffer, plus the cursor overlay.
 //!
-//! * monochrome: 1 bit per pixel, 16 pixels per word, MSB = leftmost pixel, 1 = black.
-//! * color:      8 bits per pixel, 2 pixels per word, high byte = left pixel, index into the
-//!               256-entry color lookup table the display agent maintains. Each LUT entry is
-//!               full 24-bit RGB, so GV's 256 colours are picked from the whole 16.7M space.
+//! GVWMAIN keeps the display bitmap in Windows DIB order ("display format", docs/gvwmain-re.md
+//! BitBlt): the bytes of each scan line form a plain stream, so the first byte of a Mesa word is
+//! its low byte.
+//!
+//! * monochrome: 1 bit per pixel, MSB of each byte = leftmost pixel, 1 = black.
+//! * 4-bit:      2 pixels per byte, high nibble left, CLT index.
+//! * 8-bit:      1 pixel per byte, CLT index. Each CLT entry is full 24-bit RGB.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayKind {
     Monochrome,
+    Color4,
     Color8,
 }
 
 impl DisplayKind {
+    /// GVWin display type (FCB word 37 / GVWIN.INI [Display] Mode).
+    pub fn from_type(t: u16) -> DisplayKind {
+        match t {
+            1 => DisplayKind::Color4,
+            2 => DisplayKind::Color8,
+            _ => DisplayKind::Monochrome,
+        }
+    }
     pub fn bits_per_pixel(self) -> usize {
         match self {
             DisplayKind::Monochrome => 1,
+            DisplayKind::Color4 => 4,
             DisplayKind::Color8 => 8,
         }
     }
-    /// Mesa words needed for one scan line of `width` pixels (lines are word aligned).
-    pub fn words_per_line(self, width: usize) -> usize {
-        (width * self.bits_per_pixel() + 15) / 16
+}
+
+#[inline]
+fn byte_at(words: &[u16], i: usize) -> u8 {
+    let w = words.get(i / 2).copied().unwrap_or(0);
+    if i & 1 == 0 {
+        w as u8
+    } else {
+        (w >> 8) as u8
     }
 }
 
-/// Convert display memory to pixels. `lut` is only used for `Color8`.
-/// Only lines for which `dirty_line(y)` is true are converted (pass `|_| true` for all).
+/// Convert display memory to pixels. `stride` is the scan line length in words; `invert`
+/// is the display agent's complemented background (monochrome only).
+#[allow(clippy::too_many_arguments)]
 pub fn convert(
     kind: DisplayKind,
     width: usize,
     height: usize,
+    stride: usize,
     words: &[u16],
     lut: &[u32; 256],
+    invert: bool,
     out: &mut [u32],
-    mut dirty_line: impl FnMut(usize) -> bool,
 ) {
-    let wpl = kind.words_per_line(width);
+    let (black, white) = if invert { (0xFFFFFF, 0x000000) } else { (0x000000, 0xFFFFFF) };
     for y in 0..height {
-        if !dirty_line(y) {
-            continue;
-        }
-        let src = &words[(y * wpl).min(words.len())..((y + 1) * wpl).min(words.len())];
+        let base = y * stride * 2;
         let dst = &mut out[y * width..(y + 1) * width];
         match kind {
             DisplayKind::Monochrome => {
-                let mut x = 0;
-                for &w in src {
-                    for b in (0..16).rev() {
-                        if x >= width {
-                            break;
-                        }
-                        dst[x] = if (w >> b) & 1 != 0 { 0x000000 } else { 0xFFFFFF };
-                        x += 1;
-                    }
+                for (x, px) in dst.iter_mut().enumerate() {
+                    let b = byte_at(words, base + x / 8);
+                    *px = if (b >> (7 - (x & 7))) & 1 != 0 { black } else { white };
+                }
+            }
+            DisplayKind::Color4 => {
+                for (x, px) in dst.iter_mut().enumerate() {
+                    let b = byte_at(words, base + x / 2);
+                    let i = if x & 1 == 0 { b >> 4 } else { b & 0xF };
+                    *px = lut[i as usize];
                 }
             }
             DisplayKind::Color8 => {
-                let mut x = 0;
-                for &w in src {
-                    if x < width {
-                        dst[x] = lut[(w >> 8) as usize];
-                        x += 1;
-                    }
-                    if x < width {
-                        dst[x] = lut[(w & 0xFF) as usize];
-                        x += 1;
-                    }
+                for (x, px) in dst.iter_mut().enumerate() {
+                    *px = lut[byte_at(words, base + x) as usize];
                 }
+            }
+        }
+    }
+}
+
+/// Draw the 16x16 Pilot cursor (MSB = leftmost pixel, 1 = ink) with its top-left corner at
+/// (x, y), as GVWMAIN's Windows cursor with hot spot (0, 0) appears.
+pub fn draw_cursor(out: &mut [u32], width: usize, height: usize, pattern: &[u16; 16], x: i32, y: i32, ink: u32) {
+    for (row, &bits) in pattern.iter().enumerate() {
+        let py = y + row as i32;
+        if py < 0 || py >= height as i32 {
+            continue;
+        }
+        for col in 0..16 {
+            let px = x + col;
+            if px < 0 || px >= width as i32 {
+                continue;
+            }
+            if (bits >> (15 - col)) & 1 != 0 {
+                out[py as usize * width + px as usize] = ink;
             }
         }
     }
@@ -100,21 +131,22 @@ pub fn upscale(src: &[u32], w: usize, h: usize, scale: usize, dst: &mut Vec<u32>
 mod tests {
     use super::*;
     #[test]
-    fn mono_and_color() {
-        let lut = {
-            let mut l = [0u32; 256];
-            l[1] = 0x112233;
-            l[2] = 0x445566;
-            l
-        };
+    fn display_format() {
+        let mut lut = [0u32; 256];
+        lut[1] = 0x112233;
+        lut[2] = 0x445566;
+        // bytes 0x80, 0x01: pixel 0 and pixel 15 black
         let mut out = vec![0; 16];
-        convert(DisplayKind::Monochrome, 16, 1, &[0x8001], &lut, &mut out, |_| true);
+        convert(DisplayKind::Monochrome, 16, 1, 1, &[0x0180], &lut, false, &mut out);
         assert_eq!(out[0], 0);
         assert_eq!(out[1], 0xFFFFFF);
         assert_eq!(out[15], 0);
         let mut out = vec![0; 3];
-        convert(DisplayKind::Color8, 3, 1, &[0x0102, 0x0200], &lut, &mut out, |_| true);
+        convert(DisplayKind::Color8, 3, 1, 2, &[0x0201, 0x0002], &lut, false, &mut out);
         assert_eq!(out, vec![0x112233, 0x445566, 0x445566]);
+        let mut out = vec![0; 4];
+        convert(DisplayKind::Color4, 4, 1, 1, &[0x2012], &lut, false, &mut out);
+        assert_eq!(out, vec![0x112233, 0x445566, 0x445566, 0]);
         let mut big = Vec::new();
         upscale(&[1, 2], 2, 1, 2, &mut big);
         assert_eq!(big, vec![1, 1, 2, 2, 1, 1, 2, 2]);

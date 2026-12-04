@@ -19,6 +19,11 @@ nativins_app.lst, bbcore.lst. Media: /home/user/media/{cd21,cd22,x21,x22}.
   GVWIN_DISK=..., GVWIN_SECONDS=45, GVWIN_SCREENSHOT=out.pgm). Booting writes to the disk: test
   on a copy.
 
+- Front end `gvwin` (src/bin/gvwin.rs, minifb): boots, shows the display, mouse/keyboard work;
+  logging on (Start twice without a network) reaches the GlobalView desktop. Headless mode
+  (`--headless --seconds N --screenshot x.png`, GVWIN_TEST_KEYS=k1,k2 injects level-V keys).
+  Interactive testing in this container: Xvfb :7 + xdotool (installed with apt).
+
 ## Debugging aids (env vars)
 GVWIN_TRACE_DISK, GVWIN_TRACE_AGENTS, GVWIN_TRACE_MP; in germ_agents.rs: GVWIN_SAMPLE (PC
 histogram + opcode trace), GVWIN_UNTIL_MP=<code> with GVWIN_RING_FROM=<insn> (ring buffer of the
@@ -26,8 +31,7 @@ last 3000 instructions before an MP code). MP 0915 = Pilot gave up and waits for
 debugger (the code before it, e.g. 0938, is set by the crash path).
 
 ## Next steps (in order)
-1. Front end window loop (minifb): display refresh, keyboard/mouse into the agents, logon.
-2. COLORBLT for 4-bit/8-bit displays (GVWMAIN 0x1bb36 / 0x1c08e) and colour display formats.
-3. Rust disk builder (pilotfs) replicating NATIVINS byte for byte (compare with the Unicorn
+1. COLORBLT for 4-bit/8-bit displays (GVWMAIN 0x1bb36 / 0x1c08e) and colour display formats.
+2. Rust disk builder (pilotfs) replicating NATIVINS byte for byte (compare with the Unicorn
    reference), all 2.1 packages + 2.2 upgrade, printer fonts, WorkstationProfile flags.
-4. Stream agent / host services, parallel port -> PCL -> PDF (LaserJet path), WinHelp.
+3. Stream agent / host services, parallel port -> PCL -> PDF (LaserJet path), WinHelp.

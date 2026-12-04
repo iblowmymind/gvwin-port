@@ -36,6 +36,8 @@ pub struct Config {
     pub headless: bool,
     pub max_seconds: Option<u64>,
     pub screenshot: Option<PathBuf>,
+    /// [Processor] ID: 48-bit processor (host) ID as 12 hex digits
+    pub processor_id: [u16; 3],
 }
 
 fn resolve(dir: &Path, p: &str) -> PathBuf {
@@ -59,6 +61,15 @@ fn resolve(dir: &Path, p: &str) -> PathBuf {
         }
     }
     cand
+}
+
+/// Used when GVWIN.INI has no [Processor] ID (a locally administered Ethernet address).
+pub const DEFAULT_PROCESSOR_ID: &str = "0200AA001234";
+
+pub fn parse_processor_id(s: &str) -> [u16; 3] {
+    let hex: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let v = u64::from_str_radix(&hex, 16).unwrap_or(0x0200_AA00_1234) & 0xFFFF_FFFF_FFFF;
+    [(v >> 32) as u16, (v >> 16) as u16, v as u16]
 }
 
 impl Config {
@@ -128,13 +139,13 @@ impl Config {
         let ini = Ini::load(&ini_path).unwrap_or_default();
         let disk_path = disk.unwrap_or_else(|| resolve(&gvwin_dir, ini.get_or("Disk", "DiskPath", "GVWIN001.DSK")));
         let germ_path = germ.unwrap_or_else(|| resolve(&gvwin_dir, "GVWIN.GRM"));
-        let mode = ini.get_int("Display", "Mode", 2);
+        let mode = ini.get_int("Display", "Mode", 0);
         let ini_color = match ini.get("Display", "ColorDepth") {
             Some(v) => v.trim() != "1",
             None => mode != 0,
         };
-        let w = ini.get_int("Window", "Width", 1152).max(64) as usize;
-        let h = ini.get_int("Window", "Height", 864).max(64) as usize;
+        let w = ini.get_int("Window", "WorkspaceWidth", ini.get_int("Window", "Width", 1024)).max(64) as usize;
+        let h = ini.get_int("Window", "WorkspaceHeight", ini.get_int("Window", "Height", 768)).max(64) as usize;
         let (width, height) = size.unwrap_or((w, h));
         Ok(Config {
             real_pages: ini.get_int("GVWin", "nRealPages", 8192).clamp(256, 65536) as u32,
@@ -155,6 +166,7 @@ impl Config {
             headless,
             max_seconds,
             screenshot,
+            processor_id: parse_processor_id(ini.get_or("Processor", "ID", DEFAULT_PROCESSOR_ID)),
             gvwin_dir,
             ini_path,
             disk_path,

@@ -298,9 +298,52 @@ The timeout tick: a Windows timer (WM_TIMER 0x113) handled by the processor agen
   0x176b0, copyRectangle 0x180c0, patternFillRectangle 0x182b8; other values -> status
   generalFailure. Pilot itself draws into display memory mapped with MAPDISPLAY and tells the
   agent which rectangles changed (updateRectangle) — the host only repaints those.
+* FCB layout (words): 0 command (1-based), 1 status, 2-3 display memory, 4-5 colour as a
+  Windows PALETTEENTRY (red, green / blue, flags), 6-7 pattern colour map, 8-11 rectangle x, y,
+  width, height (signed), 12-13 source x, y, 14-29 cursor bitmap, 30-33 fill pattern, 34 fill
+  mode, 35 background complemented, 36 CLT index, 37 displayType, 38 width, 39 height.
+* setCLTEntry: displayType != 2 -> status 3; index > 255 -> 2; else stores the entry, builds
+  and realizes a Windows palette (status 0, or 1 if that fails). getCLTEntry: index above
+  1 / 15 / 255 (mono / 4-bit / 8-bit) -> 2; else returns the entry, status 0.
+* setBackground: rebuilds the cursor (as setCursorPattern) and invalidates the window; status 0.
+* setCursorPattern: builds a 16x16 Windows cursor with hot spot (0,0) from words 14-29
+  (inverted when word 35 is set on a mono display); does not write the status word; rate-limited
+  host side.
+* updateRectangle / copyRectangle / patternFillRectangle: rectangle outside the display
+  (x < 0, y < 0, w <= 0, h <= 0, x+w > width, y+h > height) -> status 4. They only repaint the
+  host window: copyRectangle is updateRectangle, patternFill (mode > 3 -> status 1) paints a
+  pattern brush straight onto the window when the pattern is uniform, else repaints. Display
+  memory is never written by the agent (Pilot has already changed it).
+* Display memory is in DIB byte order: the bytes of a scan line form a plain stream (the first
+  byte of a Mesa word is its low byte); see BitBlt "display format".
+
+### Mouse agent (7) — 0xa5dc, message hook 0xa268, init 0xa528
+* FCB words: 0-1 position, 2-3 cursor offset (written by Pilot), 4-5 new position, 6 command.
+* The position is the Windows pointer (client coordinates) minus the cursor offset, updated on
+  mouse-move messages. setPosition (1): if words 4-5 differ from 0-1, copy them and move the
+  Windows pointer to position + offset; 2: move the Windows pointer to position + offset. No
+  status word. Buttons are keys: WM_xBUTTONDOWN/UP are fed into the keyboard path as virtual
+  keys 1 (left), 2 (right), 4 (middle) and mapped through KEYBD.DAT (Point 13, Adjust 14, Menu 15).
+
+### Keyboard agent (5) — no CALLAGENT; init 0x9208, message hook 0x9884
+* FCB = 7 words of active-low key states (level-V key numbers, bit 15 - n%16 of word n/16),
+  initialised to all ones.
+* WM_KEYDOWN/UP (0x100/0x101, 0x104/0x105) go through 0x92dc: the KEYBD.DAT entry for the
+  virtual key gives key / extended key; entries flagged "use scan code" look up the scan code
+  (lParam bits 16-23, extended bit 24) instead; toggle keys report down while their lock state
+  is on. The transition is put into a 100-entry queue; each WM_TIMER (20 ms) applies one queued
+  transition (0x9560). Releasing either shift key (57 / 76) releases both.
+
+### Disk agent notes
 * **Byte order**: GVWIN001.DSK (and GVWBASE.DAT) store each 16-bit word little-endian —
   GVWMAIN reads pages directly into its x86 little-endian Mesa memory. The germ file
   GVWIN.GRM, in contrast, is big-endian and is byte-swapped while loading.
 * Disk **verify** (command 3, GVWMAIN 0x494c + completion 0x539c) is inverted relative to its
   name: pages are compared with memory using memcmp and the loop stops at the first page that
   is *equal*; the IOCB then completes with status 8. If no page matches, verify succeeds.
+
+### Configuration keys read by GVWMAIN (GMESSAGE string table)
+* `[Processor] ID` (strings 0x105/0x106): the 48-bit processor ID as hex digits.
+* GVWIN.INI template (GVWININI.TE_): `[Window] WorkspaceWidth/WorkspaceHeight`, `[Display] Mode`
+  (default 1), `[Disk] DiskPath`, `[GVWin] nRealPages/nVirtualPages`, `[TimeZone]`, `[Help]`,
+  `[AutoRun] CommandLine*` (helper programs started with GVWin).
