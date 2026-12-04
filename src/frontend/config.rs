@@ -139,7 +139,10 @@ impl Config {
         let ini = Ini::load(&ini_path).unwrap_or_default();
         let disk_path = disk.unwrap_or_else(|| resolve(&gvwin_dir, ini.get_or("Disk", "DiskPath", "GVWIN001.DSK")));
         let germ_path = germ.unwrap_or_else(|| resolve(&gvwin_dir, "GVWIN.GRM"));
-        let mode = ini.get_int("Display", "Mode", 0);
+        // Mode 0 = black and white; -1 ("like hardware"), 1 and 2 all run in 256 colours: the
+        // byte-colour bitmap is converted through the 256-entry CLT, so it works the same on a
+        // true-colour host as on a palette device.
+        let mode = ini.get_int("Display", "Mode", -1);
         let ini_color = match ini.get("Display", "ColorDepth") {
             Some(v) => v.trim() != "1",
             None => mode != 0,

@@ -365,6 +365,17 @@ The timeout tick: a Windows timer (WM_TIMER 0x113) handled by the processor agen
   name: pages are compared with memory using memcmp and the loop stops at the first page that
   is *equal*; the IOCB then completes with status 8. If no page matches, verify succeeds.
 
+### Disk size limits
+* GVWMAIN: cylinders = file size >> 14 in a 16-bit field, so at most 65535 * 32 pages =
+  1,073,725,440 bytes are addressable.
+* NATIVINS MakeVolume(MB) creates MB * 2048 pages plus ~7520 pages (GVWBASE.DAT roots, the
+  7500-page Scavenger LV, markers), rounded up to 32 pages; the largest request that stays
+  within GVWMAIN's limit is therefore 1020 MB (2,096,480 pages).
+* NATIVINS's page-buffer allocator (0x8960) rejects buffers above 1500 pages with error 5 (a
+  host-memory guard). InstallInit reads a buffer that grows with the volume, so the original
+  Setup cannot install onto reserved disks larger than about 240 MB; the on-disk format has no
+  such limit (a 1020 MB volume installed with the guard lifted is accepted).
+
 ### Configuration keys read by GVWMAIN (GMESSAGE string table)
 * `[Processor] ID` (strings 0x105/0x106): the 48-bit processor ID as hex digits.
 * GVWIN.INI template (GVWININI.TE_): `[Window] WorkspaceWidth/WorkspaceHeight`, `[Display] Mode`
