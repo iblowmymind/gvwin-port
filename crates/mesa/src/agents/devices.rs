@@ -3,7 +3,7 @@
 
 use super::Host;
 use crate::machine::Machine;
-use std::io::{Read, Seek, SeekFrom, Write};
+
 
 fn rd(m: &Machine, a: u32) -> u16 {
     m.mem.peek(a).unwrap_or(0)
@@ -71,16 +71,17 @@ impl ProcessorAgent {
 
 // ------------------------------------------------------------------ disk (1)
 pub struct DiskAgent {
-    file: Option<std::fs::File>,
+    file: Option<Box<dyn pilotfs::PageStore>>,
     pub cylinders: u16,
     pub reads: u64,
     pub writes: u64,
 }
 impl DiskAgent {
     pub fn open(path: &std::path::Path) -> std::io::Result<DiskAgent> {
-        let file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
-        let len = file.metadata()?.len();
-        Ok(DiskAgent { file: Some(file), cylinders: (len >> 14).min(65535) as u16, reads: 0, writes: 0 })
+        // a plain GVWIN001.DSK or a dynamically allocated GVWDSK container
+        let file = pilotfs::open_disk(path)?;
+        let pages = file.pages();
+        Ok(DiskAgent { file: Some(file), cylinders: (pages >> 5).min(65535) as u16, reads: 0, writes: 0 })
     }
     pub fn none() -> DiskAgent {
         DiskAgent { file: None, cylinders: 0, reads: 0, writes: 0 }
@@ -149,7 +150,7 @@ impl DiskAgent {
         let Some(file) = self.file.as_mut() else { return 2 };
         let mut buf = [0u8; 512];
         for p in 0..count {
-            let off = (lba + p) as u64 * 512;
+            let page = (lba + p) as u64;
             match cmd {
                 2 => {
                     for i in 0..256u32 {
@@ -158,14 +159,14 @@ impl DiskAgent {
                         buf[(i * 2) as usize] = w as u8;
                         buf[(i * 2 + 1) as usize] = (w >> 8) as u8;
                     }
-                    if file.seek(SeekFrom::Start(off)).and_then(|_| file.write_all(&buf)).is_err() {
+                    if file.write_page(page, &buf).is_err() {
                         return 12;
                     }
                     self.writes += 1;
                 }
                 _ => {
                     buf.fill(0);
-                    if file.seek(SeekFrom::Start(off)).and_then(|_| file.read_exact(&mut buf)).is_err() {
+                    if file.read_page(page, &mut buf).is_err() {
                         return 8;
                     }
                     self.reads += 1;
@@ -204,7 +205,6 @@ impl DiskAgent {
     pub fn flush(&mut self) {
         if let Some(f) = self.file.as_mut() {
             let _ = f.flush();
-            let _ = f.sync_data();
         }
     }
 }

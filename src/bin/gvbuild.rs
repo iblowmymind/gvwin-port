@@ -26,13 +26,15 @@ struct Opts {
     work: PathBuf,
     developer: bool,
     printer_fonts: bool,
+    dynamic: bool,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: gvbuild --cd <2.1 iso|iso.gz|dir> [--upgrade <2.2 iso|iso.gz|dir>] [--lang US]\n\
          \t[--packages all|GVWORKS,DSA,...] [--modules all|\"A,B\"] [--size MB (default: maximum, {} MB)]\n\
-         \t[--out GVWIN001.DSK] [--work DIR] [--developer on|off] [--printer-fonts on|off] (both default on)",
+         \t[--out GVWIN001.DSK] [--work DIR] [--developer on|off] [--printer-fonts on|off] (both default on)\n\
+         \t[--format dynamic|raw (default dynamic: space is allocated as the disk fills)]",
         makevol::max_megabytes()
     );
     std::process::exit(2)
@@ -59,6 +61,7 @@ fn parse_args() -> Opts {
         work: std::env::temp_dir().join("gvbuild"),
         developer: true,
         printer_fonts: true,
+        dynamic: true,
     };
     let mut i = 0;
     while i < a.len() {
@@ -72,6 +75,11 @@ fn parse_args() -> Opts {
             "--size" => o.size = v.parse().unwrap_or_else(|_| usage()),
             "--out" => o.out = v.into(),
             "--work" => o.work = v.into(),
+            "--format" => o.dynamic = match v.as_str() {
+                "dynamic" => true,
+                "raw" => false,
+                _ => usage(),
+            },
             "--printer-fonts" => o.printer_fonts = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
             "--developer" => o.developer = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
             _ => usage(),
@@ -255,6 +263,12 @@ fn session(nv: &mut Nativins, out: &Path, work: &[(PathBuf, Action)], new_disk: 
 
 fn run(o: Opts) -> Result<(), String> {
     std::fs::create_dir_all(&o.work).map_err(|e| e.to_string())?;
+    // Setup's code writes a plain disk file; it is converted to the requested format at the end
+    let final_out = o.out.clone();
+    let mut o = o;
+    if o.dynamic {
+        o.out = o.work.join("GVWIN001.raw");
+    }
     // base install
     let cd = stage_cd(&o.cd, &o.work)?;
     eprintln!("GVWin 2.1 install from {}", cd.display());
@@ -299,6 +313,15 @@ fn run(o: Opts) -> Result<(), String> {
         let mut nv = load_nativins(&root)?;
         session(&mut nv, &o.out, &work, None, &patches)?;
         insns += nv.instructions();
+    }
+    if o.dynamic {
+        let mut raw = pilotfs::RawDisk::open(&o.out).map_err(|e| e.to_string())?;
+        let mut dynd = pilotfs::DynamicDisk::create(&final_out, pilotfs::PageStore::pages(&raw)).map_err(|e| e.to_string())?;
+        pilotfs::copy_pages(&mut raw, &mut dynd).map_err(|e| e.to_string())?;
+        eprintln!("dynamic disk: {} MB in use of {} MB", dynd.allocated_bytes() >> 20, (pilotfs::PageStore::pages(&raw) * 512) >> 20);
+        drop(raw);
+        let _ = std::fs::remove_file(&o.out);
+        o.out = final_out;
     }
     // the files GVWMAIN needs next to the disk (2.2 versions override 2.1)
     let run_dir = o.out.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).unwrap_or(Path::new(".")).to_path_buf();
