@@ -1,14 +1,8 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+//! Mesa processor (PrincOps 4.0 + post-4.0 + Guam extensions) as implemented by Xerox
+//! GlobalView for Windows' GVWMAIN.EXE. The reverse-engineered behaviour is documented in
+//! docs/gvwmain-re.md; the Dwarf (BSD-3, Dr. Hans-Walter Latz) and mesa-emulator-unix (BSD-3,
+//! Yasuhiro Hasegawa) emulators were used as secondary references.
+pub mod consts;
+pub mod mem;
+pub mod machine;
+pub use machine::{AgentBus, Ex, Machine, NullAgents, StopReason, R};
