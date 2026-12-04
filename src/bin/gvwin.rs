@@ -8,7 +8,8 @@ use gvwin::frontend::display::{self, DisplayKind};
 use gvwin::frontend::hostprint::{self, PrintMode};
 use gvwin::frontend::keyboard::{pc_key, KeyTable, PcKey};
 use gvwin::frontend::png;
-use gvwin::hostsvc::{self, help::{HelpRequest, HelpService}};
+use gvwin::helpview::{font_dirs, Canvas, FontSet, Style};
+use gvwin::hostsvc::{self, help::{HelpRequest, HelpService}, window::{self, WinAction, WinCtl, WindowService}};
 use mesa::agents::{idx, io_region_pages, AgentConfig, DisplayAgent, GuamAgents, Host, StreamService};
 use mesa::boot::BootDevice;
 use mesa::mem::Memory;
@@ -23,6 +24,18 @@ struct Shared {
     printer: Vec<u8>,
     /// completed print jobs (PCL), handed to the host printing path by the main loop
     jobs: Vec<Vec<u8>>,
+    /// window control service state (WNDCTRL)
+    win: Rc<RefCell<WinCtl>>,
+}
+
+/// The user closed the window: GlobalView decides (Logoff option sheet), like GVWin's
+/// WNDCTRL; without a connection to Pilot a notification stream to server 0x6a is opened.
+fn request_close(m: &mut Machine, shared: &Rc<RefCell<Shared>>) {
+    let ctl = shared.borrow().win.clone();
+    ctl.borrow_mut().close_request();
+    if ctl.borrow().connections == 0 {
+        agents(m).stream.create(window::NOTIFY_SERVER, Box::new(WindowService::new(ctl)));
+    }
 }
 
 struct FrontHost(Rc<RefCell<Shared>>, HelpConfig);
@@ -69,6 +82,7 @@ fn run_help(req: HelpRequest) -> bool {
 impl Host for FrontHost {
     fn stream_service(&mut self, server: u32) -> Option<Box<dyn StreamService>> {
         match server {
+            hostsvc::server::WINDOW => Some(Box::new(WindowService::new(self.0.borrow().win.clone()))),
             hostsvc::server::HELP => Some(Box::new(HelpService::new(
                 self.1.help_file.clone(),
                 self.1.sysmsg_file.clone(),
@@ -94,6 +108,66 @@ impl Host for FrontHost {
         let job = std::mem::take(&mut sh.printer);
         sh.jobs.push(job);
         true
+    }
+}
+
+/// A message box drawn over the workspace (GVWMAIN used Windows message boxes).
+struct Dialog {
+    caption: String,
+    text: String,
+    buttons: Vec<&'static str>,
+    terminate: bool,
+}
+
+impl Dialog {
+    fn from_action(a: &WinAction) -> Option<Dialog> {
+        match a {
+            WinAction::Terminate => Some(Dialog {
+                caption: window::TERMINATE_CAPTION.into(),
+                text: window::TERMINATE_TEXT.into(),
+                buttons: vec!["OK", "Cancel"],
+                terminate: true,
+            }),
+            WinAction::Message(t, c) => Some(Dialog { caption: c.clone(), text: t.clone(), buttons: vec!["OK"], terminate: false }),
+            WinAction::SetState(_) => None,
+        }
+    }
+    /// Box and button rectangles for a frame of width x height.
+    fn layout(&self, w: i32, h: i32) -> ((i32, i32, i32, i32), Vec<(i32, i32, i32, i32)>) {
+        let lines = self.text.lines().count() as i32;
+        let (bw, bh) = (520.min(w - 20), 90 + 18 * lines);
+        let (bx, by) = ((w - bw) / 2, (h - bh) / 2);
+        let n = self.buttons.len() as i32;
+        let btns = (0..n).map(|i| (bx + bw / 2 - n * 50 + i * 100 + 10, by + bh - 36, 80, 26)).collect();
+        ((bx, by, bw, bh), btns)
+    }
+    fn draw(&self, fonts: &mut Option<FontSet>, buf: &mut [u32], w: usize, h: usize) {
+        let mut c = Canvas { width: w, height: h, pixels: std::mem::take(&mut buf.to_vec()) };
+        let ((bx, by, bw, bh), btns) = self.layout(w as i32, h as i32);
+        c.fill(bx + 4, by + 4, bw, bh, 0x404040);
+        c.fill(bx, by, bw, bh, 0xffffff);
+        c.frame(bx, by, bw, bh, 0);
+        c.fill(bx, by, bw, 24, 0x000080);
+        for &(x, y, ww, hh) in &btns {
+            c.fill(x, y, ww, hh, 0xe0e0e0);
+            c.frame(x, y, ww, hh, 0);
+        }
+        if let Some(f) = fonts.as_mut() {
+            let st = Style { bold: true, color: 0xffffff, ..Style::default() };
+            f.draw(&mut c, &st, (bx + 8) as f32, (by + 17) as f32, &self.caption);
+            let st = Style::default();
+            for (i, l) in self.text.lines().enumerate() {
+                f.draw(&mut c, &st, (bx + 14) as f32, (by + 48 + 18 * i as i32) as f32, l);
+            }
+            for (i, &(x, y, _, _)) in btns.iter().enumerate() {
+                f.draw(&mut c, &Style { bold: true, ..Style::default() }, (x + 22) as f32, (y + 18) as f32, self.buttons[i]);
+            }
+        }
+        buf.copy_from_slice(&c.pixels);
+    }
+    fn hit(&self, w: usize, h: usize, x: i32, y: i32) -> Option<usize> {
+        let (_, btns) = self.layout(w as i32, h as i32);
+        btns.iter().position(|&(bx, by, bw, bh)| x >= bx && x < bx + bw && y >= by && y < by + bh)
     }
 }
 
@@ -391,6 +465,16 @@ fn run_headless(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTa
     let live_shot = std::env::var_os("GVWIN_LIVE_SHOT").map(std::path::PathBuf::from);
     let mut last_live = Instant::now();
     while Instant::now() < end {
+        let acts: Vec<WinAction> = std::mem::take(&mut shared.borrow().win.borrow_mut().actions);
+        let mut terminate = false;
+        for a in acts {
+            eprintln!("window control: {a:?}");
+            terminate |= a == WinAction::Terminate;
+        }
+        if terminate {
+            stopped = true;
+            break;
+        }
         if let Some(p) = &live_shot {
             if last_live.elapsed() > Duration::from_secs(15) {
                 last_live = Instant::now();
@@ -440,6 +524,7 @@ fn run_headless(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTa
                     std::fs::write(f, png::encode(&screen.pixels, screen.width, screen.height)).map_err(|e| e.to_string())?;
                 }
                 Cmd::WaitExit => break,
+                Cmd::Close => request_close(m, shared),
                 Cmd::WaitChange(x, y, w, h) => {
                     if last_check.elapsed() < Duration::from_secs(2) && region.is_some() {
                         break;
@@ -509,11 +594,64 @@ fn run_window(
     let debug = std::env::var_os("GVWIN_DEBUG_INPUT").is_some();
     let mut frame = 0u64;
     let mut was_active = false;
-    while win.is_open() {
+    let mut fonts: Option<FontSet> = None;
+    let mut fonts_tried = false;
+    let mut dialog: Option<Dialog> = None;
+    let mut close_sent: Option<Instant> = None;
+    let mut dlg_down = false;
+    loop {
+        if !win.is_open() && close_sent.is_none() {
+            // the close box: GlobalView puts up its Logoff option sheet (WNDCTRL)
+            request_close(m, shared);
+            close_sent = Some(Instant::now());
+        }
+        if let Some(t) = close_sent {
+            // nothing in Pilot took the request (no connection): stop like Terminate
+            let c = shared.borrow().win.borrow().connections;
+            if c == 0 && t.elapsed() > Duration::from_secs(10) {
+                break;
+            }
+        }
         if !run_slice(cfg, m, Duration::from_millis(15))? {
             break;
         }
         flush_print_jobs(cfg, shared);
+        if dialog.is_none() {
+            let acts: Vec<WinAction> = std::mem::take(&mut shared.borrow().win.borrow_mut().actions);
+            for a in acts {
+                if let WinAction::SetState(st) = a {
+                    shared.borrow().win.borrow_mut().size_changed(st);
+                } else if dialog.is_none() {
+                    dialog = Dialog::from_action(&a);
+                }
+            }
+            if dialog.is_some() && !fonts_tried {
+                fonts_tried = true;
+                fonts = FontSet::load(&font_dirs(&cfg.gvwin_dir)).ok();
+            }
+        }
+        if let Some(d) = &dialog {
+            // modal: the workspace keeps running but gets no input
+            screen.render(m);
+            display::upscale(&screen.pixels, screen.width, screen.height, scale, &mut scaled);
+            let (w, h) = (screen.width * scale, screen.height * scale);
+            d.draw(&mut fonts, &mut scaled, w, h);
+            win.update_with_buffer(&scaled, w, h).map_err(|e| e.to_string())?;
+            let down = win.get_mouse_down(MouseButton::Left);
+            if down && !dlg_down {
+                if let Some((x, y)) = win.get_mouse_pos(MouseMode::Clamp) {
+                    match d.hit(w, h, x as i32, y as i32) {
+                        Some(0) if d.terminate => break,
+                        Some(_) => dialog = None,
+                        None => {}
+                    }
+                }
+            }
+            dlg_down = down;
+            win.set_cursor_visibility(true);
+            continue;
+        }
+        win.set_cursor_visibility(false);
         // input
         if debug && frame % 60 == 0 {
             let kf = agents(m).fcb[idx::KEYBOARD];

@@ -15,6 +15,7 @@
 //! wait-quiet 60         wait until the disk has not been written for 60 seconds
 //! wait-change X Y W H   wait until that screen region changes (e.g. a status message)
 //! wait-exit             wait until GlobalView stops the emulator
+//! close                 the user closes the window (GlobalView shows its Logoff sheet)
 //! ```
 use super::keyboard::PcKey;
 
@@ -32,6 +33,8 @@ pub enum Cmd {
     WaitQuiet(f64),
     /// continue once this screen region differs from how it looked when the command started
     WaitChange(i16, i16, i16, i16),
+    /// the window's close box
+    Close,
 }
 
 /// Low-level steps; clicks expand to move / press / pause / release.
@@ -95,6 +98,7 @@ pub fn parse(text: &str) -> Result<Vec<Cmd>, String> {
             }
             "shot" => out.push(Cmd::Shot(rest.to_string())),
             "wait-exit" => out.push(Cmd::WaitExit),
+            "close" => out.push(Cmd::Close),
             "wait-quiet" => out.push(Cmd::WaitQuiet(num()?)),
             "wait-change" => {
                 let v: Vec<i16> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();

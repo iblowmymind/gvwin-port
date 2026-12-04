@@ -47,6 +47,10 @@ pub trait StreamService {
     }
     /// Pilot deleted the stream.
     fn closed(&mut self) {}
+    /// Records the service sends on its own (notifications), polled regularly.
+    fn poll(&mut self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
 }
 
 struct Conn {
@@ -62,6 +66,8 @@ struct Conn {
 #[derive(Default)]
 pub struct StreamAgent {
     conns: Vec<Conn>,
+    /// streams the PC side wants to open to a Mesa server (StrCreate), until Pilot accepts
+    pending: Vec<(u32, Box<dyn StreamService>)>,
     pub trace: bool,
 }
 
@@ -176,6 +182,50 @@ impl StreamAgent {
         false
     }
 
+    /// Open a stream from the PC side to Mesa server `server` (STREAM.DLL StrCreate,
+    /// GVWMAIN 0xb3fc): it connects as soon as Pilot is accepting on that server.
+    pub fn create(&mut self, server: u32, svc: Box<dyn StreamService>) {
+        self.pending.push((server, svc));
+    }
+
+    /// Number of open connections to `server` (accepted or created).
+    pub fn connections(&self, server: u32) -> usize {
+        self.conns.iter().filter(|c| c.server == server).count()
+    }
+
+    fn try_create(&mut self, m: &mut Machine, f: u32) {
+        let mut i = 0;
+        while i < self.pending.len() {
+            let server = self.pending[i].0;
+            let mut iocb = rdl(m, f);
+            let mut found = None;
+            let mut guard = 0;
+            while iocb != 0 && guard < 1000 {
+                guard += 1;
+                if rdl(m, iocb + io::SERVER) & 0xffff == server
+                    && rdl(m, iocb + io::MESA_STATE) == 1
+                    && rdl(m, iocb + io::PC_STATE) == IDLE
+                {
+                    found = Some(iocb);
+                    break;
+                }
+                iocb = rdl(m, iocb + io::NEXT);
+            }
+            if let Some(iocb) = found {
+                wrl(m, iocb + io::MESA_STATE, CONNECTED);
+                wrl(m, iocb + io::PC_STATE, CONNECTED);
+                m.raise_interrupt(rd(m, f + 8));
+                let (_, svc) = self.pending.remove(i);
+                if self.trace {
+                    eprintln!("stream: created stream to server {server:#x} (IOCB {iocb:#x})");
+                }
+                self.conns.push(Conn { iocb, server, svc, input: Vec::new(), sst: None, out: VecDeque::new(), out_pos: 0 });
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn in_list(m: &Machine, f: u32, iocb: u32) -> bool {
         let mut p = rdl(m, f);
         let mut guard = 0;
@@ -191,7 +241,13 @@ impl StreamAgent {
 
     /// Move data both ways on every native connection (called on agent calls and polls).
     pub fn service(&mut self, m: &mut Machine, f: u32) {
-        if self.conns.is_empty() || rd(m, f + 10) == 1 {
+        if rd(m, f + 10) == 1 {
+            return;
+        }
+        if !self.pending.is_empty() {
+            self.try_create(m, f);
+        }
+        if self.conns.is_empty() {
             return;
         }
         let sel = rd(m, f + 8);
@@ -246,6 +302,11 @@ impl StreamAgent {
                     c.out.extend(replies);
                 }
             }
+            let notes = c.svc.poll();
+            if trace && !notes.is_empty() {
+                eprintln!("stream: server {:#x} notifies {:02x?}", c.server, notes);
+            }
+            c.out.extend(notes);
             // StrPut: deliver replies into Mesa's read buffer
             while let Some(rec) = c.out.front() {
                 let rlen = rdl(m, iocb + io::R_LEN);

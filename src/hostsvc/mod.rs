@@ -2,11 +2,14 @@
 //! Each was a separate 16-bit Windows application registered with STREAM.DLL for a server ID;
 //! here they are [`mesa::agents::StreamService`] objects created by the front end's host.
 pub mod help;
+pub mod window;
 
 /// Stream server IDs the GVWin service programs accept (StrAccept argument).
 pub mod server {
     /// GVWHELP.EXE: on-line help (WinHelp), tutorial, about box.
     pub const HELP: u32 = 0x69;
+    /// WNDCTRL.EXE: window control (Pilot connects at boot).
+    pub const WINDOW: u32 = 0x6c;
 }
 
 /// Little-endian dword at `off` (the services exchange x86 structures through the stream).
