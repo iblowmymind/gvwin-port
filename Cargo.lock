@@ -277,6 +277,7 @@ dependencies = [
  "arboard",
  "mesa",
  "minifb",
+ "miniz_oxide 0.9.1",
  "pcl2pdf",
  "pilotfs",
 ]
