@@ -198,3 +198,76 @@ The 5 argument words are replaced by 2 result words: `found` (BOOLEAN, lower) an
   N (global 0x27530) is computed from the agents' FCB space (0x3a88 asserts the first I/O page
   <= 0x100).
 * Display memory is separate host memory that MAPDISPLAY (ESC 0x8a) maps into the page map.
+
+## Agents
+Pilot's `GuamInputOutput.AgentDeviceIndex`: null 0, disk 1, floppy 2, network 3, parallel 4,
+keyboard 5, beep 6, mouse 7, processor 8, stream 9, serial 10, tty 11, display 12, reserved
+13..15. The IORegion begins with `fcbPtrs: ARRAY AgentDeviceIndex OF LONG POINTER`.
+GVWMAIN's agent table (0x275dc, 16 x 0x18 bytes: id, call, poll, transition, extra, registered,
+lastResult) is filled by `AgtRegisterDevice` (0x111d0). Registrations (call / poll / transition /
+extra handler):
+
+| agent | call | poll | transition | extra |
+|-------|------|------|------------|-------|
+| 1 disk | 0x4540 | 0x464c | 0x46e8 | - |
+| 2 floppy | 0x584c | 0x5968 | 0x5a34 | - |
+| 3 network | 0x72a8 | 0x7430 | 0x7020 | - |
+| 4 parallel | 0x8ae8 | - | 0x8624 | 0x8528 |
+| 5 keyboard | - | - | 0x9208 | 0x9884 |
+| 6 beep | 0xa0d0 | 0xa144 | 0xa030 | - |
+| 7 mouse | 0xa5dc | - | 0xa1c8 | 0xa2f8 |
+| 8 processor | 0xa7fc | - | 0xa7b4 | 0xa8a0 |
+| 9 stream | 0xad28 | - | 0xae14 | 0xb094 |
+| 11 tty | 0xc000 | - | 0xbe78 | - |
+| 12 display | 0xc600 | - | 0xc544 | 0xc160 |
+Serial (10) is not registered. CALLAGENT of an unregistered agent returns 2, which ends the
+emulator loop. Poll handlers run from the host-event routine (0xd440) when the transfer budget
+(2000 control transfers, global 0x8b4b4) expires; agents raise interrupts with 0xd37a
+(`WP |= mask`).
+
+### FCB allocation (AgtAllocateFCB 0x112a0)
+Agents allocate their FCB during the "initialise" transition: size rounded up to 4 bytes, taken
+sequentially from the IORegion free pointer (global 0x2775c), recorded in
+`IORegion.fcbPtrs[agent]` (the region starts with 16 LONG POINTERs). The IORegion page count is
+the space used, rounded up to pages.
+
+### Processor agent (8)
+FCB = ProcessorIOFaceGuam.ProcessorFCBType (14 words). Initialised (0xa8c0) with
+processorID = 48-bit value parsed from a hex string in the configuration (GMESSAGE keys
+0x105/0x106, i.e. the network section's address), microsecondsPerHundredPulses = 80,
+millisecondsPerTick = 20, realMemoryPageCount = nRealPages, virtualMemoryPageCount =
+nVirtualPages, command = noop, status = success. CALLAGENT (0xa7fc):
+noop -> refresh virtualMemoryPageCount; readGMT -> gmt := host Unix time + 2177452800 (Pilot
+epoch 1 Jan 1901); writeGMT -> sets the host-side clock offset; unknown -> status failure.
+The timeout tick: a Windows timer (WM_TIMER 0x113) handled by the processor agent's message hook
+(0xa8a0) raises WP bit 15 (0x8000), which makes the engine run the PrincOps timeout scan
+(PTC += 1, end-around). millisecondsPerTick tells Pilot the tick is 20 ms.
+
+### Disk agent (1) — dskagent.c / nbdisk.c
+* FCB = DiskIOFaceGuam.DiskFCBType with exactly one DCB (FCB 0x20 bytes): numberOfDCBs = 1;
+  DCB: deviceType = 0x40, numberOfCylinders = (size of GVWIN001.DSK in bytes) >> 14,
+  numberOfHeads = 2, sectorsPerTrack = 16; agentDeviceData holds the host file handle.
+  The DSK file path is `[Disk] DiskPath` (default C:\GVWIN001.DSK).
+* A DiskAddress maps to file offset `512 * (((cylinder * 2 + head) * 16) + sector)`;
+  the virtual disk is a flat array of 512-byte pages without labels.
+* **Maximum disk size**: numberOfCylinders is a 16-bit CARDINAL, so the largest virtual disk
+  GVWMAIN can describe is 65535 cylinders * 32 pages = 2,097,120 pages = 1,073,725,440 bytes.
+* CALLAGENT walks the IOCB chain from FCB.nextIOCB; an IOCB whose status is not inProgress is
+  skipped. deviceIndex > 1 -> error. Commands: noOp -> immediate completion; read, write,
+  verify, format -> transfer min(pageCount, chunk) pages at a time (format is treated like a
+  read); readHeader / readHeaderAndData -> error status. incrementDataPtr advances dataPtr by
+  256 words per page. Completion sets IOCB.status (goodCompletion = 1) and raises the FCB's
+  interruptSelector in WP. stopAgent -> pending I/O is finished, agentStopped := TRUE.
+
+### Display agent (12) — display.c, da*.c
+* FCB = DisplayIOFaceGuam.DisplayFCBType (40 words, FCB 0x50 bytes).
+* Initialisation (0xc1cc): displayWidth/displayHeight (words 38/39) = size of the GVWin window's
+  client area (full screen or the [Window] Width/Height; the setup UI capped them at 1280x1024);
+  displayType (word 37) from GVWIN.INI `[Display] Mode` (default 0xffff = "like hardware",
+  resolved from the Windows screen colour depth): 0 monochrome, 1 fourBitPlaneColor (16 colours),
+  2 byteColor (256 colours).
+* CALLAGENT dispatches FCB.command 1..7 (nop does nothing): setCLTEntry 0x16ff0,
+  getCLTEntry 0x1714c, setBackground 0x17220, setCursorPattern 0x172a0, updateRectangle
+  0x176b0, copyRectangle 0x180c0, patternFillRectangle 0x182b8; other values -> status
+  generalFailure. Pilot itself draws into display memory mapped with MAPDISPLAY and tells the
+  agent which rectangles changed (updateRectangle) — the host only repaints those.
