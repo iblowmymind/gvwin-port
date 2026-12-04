@@ -76,6 +76,7 @@ pub struct GuamAgents {
     pub stream: StreamAgent,
     pub tty: TtyAgent,
     pub display: DisplayAgent,
+    pub trace: bool,
 }
 
 pub struct AgentConfig {
@@ -115,6 +116,7 @@ impl GuamAgents {
             stream: StreamAgent::default(),
             tty: TtyAgent::default(),
             display: DisplayAgent::new(cfg.display_type, cfg.width, cfg.height, m.mem.display_first_real),
+            trace: std::env::var_os("GVWIN_TRACE_AGENTS").is_some(),
         };
         a.processor.init(m, fcb[idx::PROCESSOR]);
         a.disk.init(m, fcb[idx::DISK]);
@@ -135,6 +137,9 @@ impl GuamAgents {
 impl AgentBus for GuamAgents {
     fn call_agent(&mut self, m: &mut Machine, agent: u16) -> Option<u16> {
         let f = self.fcb[(agent & 15) as usize];
+        if self.trace {
+            eprintln!("agent {} call @insn {} cmd/words {:04x?}", agent, m.insns, (0..8).map(|i| m.mem.peek(f + i).unwrap_or(0)).collect::<Vec<_>>());
+        }
         let h = &mut *self.host;
         match agent as usize {
             idx::DISK => self.disk.call(m, f),

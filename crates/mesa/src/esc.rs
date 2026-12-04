@@ -252,7 +252,7 @@ impl Machine {
             0x28 => self.op_blel(),
             0x29 => self.op_blecl(),
             0x2a => self.op_cksum(),
-            0x2b => self.bitblt(false),
+            0x2b => self.op_bitblt(),
             0x2d => self.op_bytblt(false),
             0x2e => self.op_bytblt(true),
             0x2f => {
@@ -342,6 +342,9 @@ impl Machine {
                 let mp = self.top(0);
                 self.sp -= 1;
                 self.mp = mp;
+                if std::env::var_os("GVWIN_TRACE_MP").is_some() {
+                    eprintln!("MP={} insn={} gfi={:#x} pc={:#x} cb={:#x}", mp, self.insns, self.gfi, self.saved_pc, self.cb);
+                }
                 if let Some(mut a) = self.agents.take() {
                     a.set_mp(mp);
                     self.agents = Some(a);
@@ -429,7 +432,15 @@ impl Machine {
                 self.need(0, 1)?;
                 Err(Ex::Stop(StopReason::Suspend))
             }
-            0xc2 => self.bitblt(true),
+            0xc0 => {
+                // GVWMAIN patches the COLORBLT slot by display type (0x1b494)
+                if self.display_type == 0 {
+                    self.op_colorblt_mono()
+                } else {
+                    self.op_colorblt_mono() // TODO: 4-bit (0x1bb36) / 8-bit (0x1c08e) handlers
+                }
+            }
+            0xc2 => self.op_bitbltx(),
             _ => Err(self.esc_trap(e)),
         }
     }

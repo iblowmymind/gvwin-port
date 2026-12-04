@@ -113,7 +113,12 @@ impl DiskAgent {
         while iocb != 0 && guard < 10000 {
             guard += 1;
             if rd(m, iocb + 21) == 0 {
+                let trace = std::env::var_os("GVWIN_TRACE_DISK").is_some();
+                let before = (rd(m, iocb + 14), rd(m, iocb + 15), rd(m, iocb + 19), rd(m, iocb + 20), rdl(m, iocb + 16));
                 let status = self.execute(m, iocb);
+                if trace {
+                    eprintln!("disk: cyl={} hs={:#06x} cmd={} count={} data={:#x} -> status {}", before.0, before.1, before.2, before.3, before.4, status);
+                }
                 wr(m, iocb + 21, status);
                 let sel = rd(m, f + 2);
                 m.raise_interrupt(sel);
@@ -164,13 +169,20 @@ impl DiskAgent {
                         return 8;
                     }
                     self.reads += 1;
+                    if cmd == 3 {
+                        // GVWMAIN 0x494c: the verify loop stops at the first page whose memory
+                        // contents are identical (memcmp == 0) and then reports status 8.
+                        let equal = (0..256u32).all(|i| {
+                            let w = buf[(i * 2) as usize] as u16 | ((buf[(i * 2 + 1) as usize] as u16) << 8);
+                            m.mem.peek(data + i) == Some(w)
+                        });
+                        if equal {
+                            return 8;
+                        }
+                    }
                     for i in 0..256u32 {
                         let w = buf[(i * 2) as usize] as u16 | ((buf[(i * 2 + 1) as usize] as u16) << 8);
-                        if cmd == 3 {
-                            if m.mem.peek(data + i) != Some(w) {
-                                return 8;
-                            }
-                        } else if cmd == 1 && !m.mem.poke(data + i, w) {
+                        if cmd == 1 && !m.mem.poke(data + i, w) {
                             return 14;
                         }
                     }

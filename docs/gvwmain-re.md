@@ -48,8 +48,10 @@ Standard PrincOps ESC codes implemented in microcode: 02 MW, 03 MR, 04 NC, 05 BC
 40..4f floating point (FADD FSUB FMUL FDIV FCOMP FIX FLOAT FIXI FIXC FSTICKY FREM FROUND FROUNDI
 FROUNDC FSQRT FSC), 70..7e register instructions (WRPSB WRMDS WRWP WRWDC WRPTC WRIT WRXTS WRMP,
 RRPSB RRMDS RRWP RRWDC RRPTC RRIT RRXTS).
-Everything else in the ESC space (notably 0x2c TXTBLT, 0xc0 COLORBLT, 0xc1 WRITEPIXEL) traps to
-software via the ETT.
+Everything else in the ESC space (notably 0x2c TXTBLT, 0xc1 WRITEPIXEL) traps to software via
+the ETT. 0xc0 COLORBLT has 0x1b351 in the static table, but display initialisation (0x1b494)
+patches its exec slot (0x29c28) with `[0x2a304 + 4*displayType]`: mono 0x1b51a, 4-bit 0x1bb36,
+8-bit 0x1c08e, so COLORBLT is always handled natively.
 
 Guam-specific:
 | code | name | handler | behaviour |
@@ -61,7 +63,8 @@ Guam-specific:
 | 0x8a | MAPDISPLAY | 0x256cc | maps display pages into the page map (see below) |
 | 0x8b | STOPEMULATOR | 0x25474 | leave emulator loop via 0xcf25; exit code = (LONG TOS == 0) |
 | 0x8d | SUSPEND | 0x18a98 | save engine registers, idle in host, push result word |
-| 0xc2 | BITBLTX | 0x1b4fb | BitBlt with extended argument record |
+| 0xc0 | COLORBLT | patched | see above; mono handler 0x1b51a |
+| 0xc2 | BITBLTX | 0x1b4fb | BitBlt core on a record already pushed onto the stack |
 
 ## Engine state (globals in the flat image)
 | address | register |
@@ -142,27 +145,51 @@ if page < e.page + e.count: return (TRUE, high) else return (FALSE, high + 14)
 The 5 argument words are replaced by 2 result words: `found` (BOOLEAN, lower) and `pRun`
 (TOS). Every return also stores pRun into the hint.
 
-## BITBLT / BITBLTX (ESC 0x2b handler 0x1b4dd, ESC 0xc2 handler 0x1b51a; core 0x1cddf)
-* Entry with exactly one word on the stack (MDS pointer to a BitBltArg): the 14-word record is
-  copied to the evaluation stack (gs:0..0x1b) and the instruction runs from there; with 14 words
-  already on the stack it is a restart of an interrupted BitBlt; any other depth -> sStackError.
-  On completion the stack is emptied.
-* Record words: 0-1 dst.word, 2 dst.bit, 3 dstBpl, 4-5 src.word, 6 src.bit, 7 srcBpl (or
-  GrayParm), 8 width, 9 height, 10 flags, 11..13 extra (BITBLTX copies word 9 to word 13).
-* BITBLT masks flags with 0x9e00 (direction 0x8000, gray 0x1000, srcFunc complement 0x0800,
-  dstFunc 0x0600: null/and/or/xor). BITBLTX keeps 0xfe00 (also 0x4000/0x2000 = source /
-  destination is a display-format pixmap, used for GVWin colour mode), normalises both bit
-  addresses (word += bit asr 4, bit &= 15) and negates both Bpl values for backward blits.
-* Width 0 or height <= 0: no-op. Odd word addresses are aligned down with bit += 16.
-* Gray: srcBpl is GrayParm; GVWMAIN supports one-word-wide bricks only: pattern line count =
-  (GrayParm & 0xFF) + 1, start = src.word - yOffset (GrayParm bits 8..11); per output line the
-  pattern line advances and wraps, and yOffset in the record (byte at gs:0xf) is updated so a
-  restarted BitBlt continues correctly. srcFunc complement inverts the pattern.
-* In 8-bit colour mode (display type 2, global 0x2a2f4), patterns applied to the display are
-  byte-replicated; for display type 1 any non-zero pattern word becomes all ones.
-* After each BitBlt whose destination intersects the mapped display (flag 0x2000 tracking,
-  globals 0x29e6c/0x2a2ec/0x2a2f0), GVWMAIN computes the touched scan lines to schedule the
-  host window refresh (this is a host optimisation, not Mesa-visible).
+## BitBlt (ESC 0x2b BITBLT 0x1b4dd, ESC 0xc0 COLORBLT/mono 0x1b51a, ESC 0xc2 BITBLTX 0x1b4fb; core 0x1cddf)
+* Record (on the evaluation stack, gs:0..0x1b, while the core runs): 0-1 dst.word, 2 dst.bit,
+  3 dstBpl, 4-5 src.word, 6 src.bit, 7 srcBpl or GrayParm, 8 width, 9 height, 10 flags,
+  11..13 scratch.
+* BITBLT: depth 1 (MDS pointer) -> 0x1ccd7 copies 14 words to the stack (pointer relative to the
+  MDS), flags &= 0x9e00; depth 14 = restart; other depths -> trap 2 (stack error).
+* COLORBLT on a mono display (0x1b51a): depth 1 -> copy, word13 = word9, normalise both bit
+  addresses (word += bit asr 4, bit &= 15), flags &= 0xfe00, negate both Bpl when backward;
+  depth 14 = restart; otherwise stack error.
+* BITBLTX (0x1b4fb): runs the core directly on whatever is on the stack, without any depth check
+  or flag masking (Pilot's software ColorBlt pushes the 11-word record and executes 0xc2).
+* All three empty the stack when the core returns.
+* Core: width (unsigned) 0 or height (unsigned) 0 -> nothing. It works on 32-bit host dwords:
+  a pair of Mesa words at an even address, lower word in the low half. Odd word addresses are
+  aligned down with bit += 16 (source only when not gray/constant). Per line it checks every
+  page of the destination range (vacant -> page fault, protected -> write-protect fault, else
+  marks referenced/dirty) and of the source range (vacant -> page fault) before touching it, so
+  a fault never leaves a half-written line; after every line it rewrites dst/src word+bit
+  (aligned word, bit 0..31), the remaining height (word 9), toggles flags bit 0, and for gray
+  advances the pattern (src.word += 1, wrapping; GrayParm high byte := pattern index). A fault
+  restarts the instruction at the next line.
+* Flag bits: 0x8000 backward, 0x4000 source and 0x2000 destination in "display format" (each
+  word byte-swapped: the bits form a plain MSB-first byte stream, i.e. a Windows DIB row; the
+  display bitmap is always in this format), 0x1000 gray, 0x0800 complement source, 0x0600
+  destination function (replace/and/or/xor), 0x00c0 constant source (all ones), 0x0020 and
+  0x0010 checkerboard masks (0xaaaaaaaa, inverted when bit 0x0001 is set; both inverted after
+  every line). With d4 = the 0x20 mask and d8 = the 0x10 mask, replace stores
+  `s ^ (s & d4) ^ (~s & d8)`, and/or/xor additionally XOR `~s & d4` / `s & d4` / `s & d4`. The
+  masks act on the first and last dword of each line, and on all dwords of gray/constant blits
+  and of forward memory-to-display blits (src normal, dst display format); the other middle
+  loops ignore them.
+* Gray/constant source: a table of one dword per brick line is built before the first line from
+  the words at src.word - yOffset (yOffset = GrayParm bits 8..11, line count = (GrayParm &
+  0xff) + 1, one word wide). Each entry is the word doubled; for a display-format destination
+  it is byte-rotated (rol 8) and, when GrayParm bit 12 is set, replaced by its low byte
+  replicated (8-bit display) or all ones if non-zero (other display types); then XORed with the
+  complement mask. Constant source: a single all-ones entry. Per line the entry is rotated left
+  by (src.bit - dst.bit) & 31 (in host byte order) and applied to every dword of the line.
+* Forward lines merge source dwords with SHLD by (src.bit - dst.bit) & 31; backward lines (only
+  when the line spans more than one dword) go right to left with SHRD by
+  (dstLastBit - srcLastBit) & 31. The middle-dword loops of backward blits convert the source
+  with the destination's format (they assume both formats are equal), and with a zero shift they
+  copy raw dwords without any format conversion.
+* After a BitBlt whose destination intersects the mapped display GVWMAIN computes the touched
+  scan lines to schedule the host window refresh (host optimisation, not Mesa-visible).
 
 ## Start-up and boot (gvwmain.c / init.c)
 * If the GVWin directory contains `OutLoad` (a world-swap snapshot written when GVWin exits
@@ -274,3 +301,6 @@ The timeout tick: a Windows timer (WM_TIMER 0x113) handled by the processor agen
 * **Byte order**: GVWIN001.DSK (and GVWBASE.DAT) store each 16-bit word little-endian —
   GVWMAIN reads pages directly into its x86 little-endian Mesa memory. The germ file
   GVWIN.GRM, in contrast, is big-endian and is byte-swapped while loading.
+* Disk **verify** (command 3, GVWMAIN 0x494c + completion 0x539c) is inverted relative to its
+  name: pages are compared with memory using memcmp and the loop stops at the first page that
+  is *equal*; the IOCB then completes with status 8. If no page matches, verify succeeds.

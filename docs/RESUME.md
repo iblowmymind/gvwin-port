@@ -2,27 +2,32 @@
 
 Primary source is reverse engineering of GVWMAIN.EXE (2.2); Dwarf / mesa-emulator-unix are
 secondary cross-checks only. RE findings: docs/gvwmain-re.md. RE tools (not in repo):
-/home/user/re/mq.py (Watcom MQ loader), /home/user/re/gvdis.py (disassembler w/ relocs),
-/home/user/re/handlers.lst, fast.lst, optable.txt. Media: /home/user/media/{cd21,cd22,x21,x22}.
+/home/user/re/mq.py (Watcom MQ loader), gvdis.py (GVWMAIN disassembler with relocations),
+nvdis.py (NATIVINS), g16.py + ne.py (GVEXTRAS 16-bit), nvrun.py / nvinstall.py (Unicorn harness
+that runs the real NATIVINS install code), listings handlers.lst, fast.lst, optable.txt,
+nativins_app.lst, bbcore.lst. Media: /home/user/media/{cd21,cd22,x21,x22}.
 (If the container was recycled: re-download ISOs (URLs in the original request), re-extract with
 `cargo run --bin gvexpand`, recreate the RE tools from the descriptions in docs/gvwmain-re.md.)
 
-## Done
-- Front end modules (INI, KEYBD.DAT keyboard, display conversion, host print, config), ISO/SZDD.
-- RE: engine, all main+ESC opcodes, XFER, traps/faults, scheduler, timer tick, VMFIND, BitBlt
-  entry/quirks, boot (germ load, Boot.Request modes), memory layout, agent table, processor,
-  disk (incl. max disk size 65535 cyl * 32 pages = 1,073,725,440 bytes), display FCB.
-- crates/mesa: consts.rs, mem.rs (tested), machine.rs (traps, faults, XFER, frames, processes,
-  interrupts/timeouts) — compiles.
+## Status
+- crates/mesa: complete CPU (all opcodes/ESCs, XFER, traps, faults, scheduler, timer), boot,
+  agents (processor, disk, display, keyboard, mouse, beep, parallel, network stub, stream stub,
+  tty, floppy not-ready), BitBlt core ported from GVWMAIN (randomised reference test).
+- A disk made by running the real NATIVINS install code (Workspace Essentials, 20 MB:
+  /home/user/work/ref1/GVWIN001.DSK) boots through the germ and Pilot to **MP 8000** and shows
+  the GlobalView Logon Option Sheet (test: crates/mesa/tests/germ_agents.rs with
+  GVWIN_DISK=..., GVWIN_SECONDS=45, GVWIN_SCREENSHOT=out.pgm). Booting writes to the disk: test
+  on a copy.
+
+## Debugging aids (env vars)
+GVWIN_TRACE_DISK, GVWIN_TRACE_AGENTS, GVWIN_TRACE_MP; in germ_agents.rs: GVWIN_SAMPLE (PC
+histogram + opcode trace), GVWIN_UNTIL_MP=<code> with GVWIN_RING_FROM=<insn> (ring buffer of the
+last 3000 instructions before an MP code). MP 0915 = Pilot gave up and waits for a remote
+debugger (the code before it, e.g. 0938, is set by the crash path).
 
 ## Next steps (in order)
-1. crates/mesa/src/ops.rs (WIP, not in lib.rs): add `pending_opcode: Option<u8>` to Machine and
-   make `step()` use it (BRK); implement `esc()` (ESC table in docs), `vmfind()` (algorithm in
-   docs), BLT family (restartable: update stack in place), `check_xfer_trap_pub`, process ESCs
-   (MW MR NC BC REQ SPP AF FF PI PO POR DI EI XE XF DSK LSK), FP ops (f32; traps via ETT),
-   BITBLT/BITBLTX (bitblt.rs), Guam ESCs (0x81,0x82,0x87,0x89,0x8a,0x8b,0x8d).
-2. run loop + germ loader + Boot.Request (docs "Start-up and boot"); port Dwarf unit tests.
-3. RE remaining agents (keyboard 5, mouse 7, beep 6, stream 9, floppy 2, network 3,
-   parallel 4 (LaserJet path!), tty 11, display commands) and implement them.
-4. Disk builder (RE NATIVINS.DLL MQ image at 0x1c9a8), PCL->PDF, WinHelp, host services,
-   front-end window loop, build-disk script, boot test.
+1. Front end window loop (minifb): display refresh, keyboard/mouse into the agents, logon.
+2. COLORBLT for 4-bit/8-bit displays (GVWMAIN 0x1bb36 / 0x1c08e) and colour display formats.
+3. Rust disk builder (pilotfs) replicating NATIVINS byte for byte (compare with the Unicorn
+   reference), all 2.1 packages + 2.2 upgrade, printer fonts, WorkstationProfile flags.
+4. Stream agent / host services, parallel port -> PCL -> PDF (LaserJet path), WinHelp.
