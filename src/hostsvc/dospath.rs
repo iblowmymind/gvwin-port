@@ -1,0 +1,77 @@
+//! DOS paths (as Pilot's PC services send them, e.g. `C:\GVWIN\README.TXT`) to host paths.
+//! On Windows they are used as they are. Elsewhere each drive letter maps to a host directory:
+//! GVWIN.INI `[Drives]` `C=/home/me` (a port-specific section); by default C: is the user's
+//! home directory and the other letters are unmapped.
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Default)]
+pub struct Drives {
+    map: HashMap<char, PathBuf>,
+}
+
+impl Drives {
+    pub fn new(entries: impl IntoIterator<Item = (char, PathBuf)>) -> Drives {
+        let mut map: HashMap<char, PathBuf> = entries.into_iter().map(|(c, p)| (c.to_ascii_uppercase(), p)).collect();
+        if !cfg!(windows) && !map.contains_key(&'C') {
+            if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+                map.insert('C', PathBuf::from(h));
+            }
+        }
+        Drives { map }
+    }
+
+    /// Host path for a DOS path; None if its drive is not mapped.
+    pub fn host(&self, dos: &str) -> Option<PathBuf> {
+        if cfg!(windows) {
+            return Some(PathBuf::from(dos));
+        }
+        let b = dos.as_bytes();
+        let (drive, rest) = if b.len() >= 2 && b[1] == b':' { ((b[0] as char).to_ascii_uppercase(), &dos[2..]) } else { ('C', dos) };
+        let mut p = self.map.get(&drive)?.clone();
+        for part in rest.split(['\\', '/']).filter(|s| !s.is_empty() && *s != ".") {
+            if part == ".." {
+                p.pop();
+                continue;
+            }
+            p.push(find_case_insensitive(&p, part));
+        }
+        Some(p)
+    }
+
+    pub fn drives(&self) -> Vec<char> {
+        let mut v: Vec<char> = self.map.keys().copied().collect();
+        v.sort();
+        v
+    }
+}
+
+/// DOS names are case-insensitive: use an existing entry that matches regardless of case.
+fn find_case_insensitive(dir: &std::path::Path, name: &str) -> String {
+    if dir.join(name).exists() {
+        return name.to_string();
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.eq_ignore_ascii_case(name) {
+                return n;
+            }
+        }
+    }
+    name.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn map() {
+        if cfg!(windows) {
+            return;
+        }
+        let d = Drives::new([('d', PathBuf::from("/data"))]);
+        assert_eq!(d.host(r"D:\X\..\Y\Z.TXT"), Some(PathBuf::from("/data/Y/Z.TXT")));
+        assert_eq!(d.host(r"Q:\A"), None);
+    }
+}

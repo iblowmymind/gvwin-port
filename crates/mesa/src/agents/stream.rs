@@ -38,7 +38,7 @@ const DELETED: u32 = 3;
 
 /// The PC side of one stream connection.
 pub trait StreamService {
-    /// A complete record (the Mesa side ended it, or 64 KB arrived) and the sub-sequence type
+    /// A complete record (the Mesa side ended it, or 32 MB arrived) and the sub-sequence type
     /// if Pilot set one. Returns the records to send back.
     fn receive(&mut self, record: &[u8], sst: Option<u8>) -> Vec<Vec<u8>>;
     /// True once the service wants to delete its end of the stream (after its replies).
@@ -50,6 +50,11 @@ pub trait StreamService {
     /// Records the service sends on its own (notifications), polled regularly.
     fn poll(&mut self) -> Vec<Vec<u8>> {
         Vec::new()
+    }
+    /// True: each reply is put with end-of-record (StrPut endRecord); false: put without it and
+    /// pushed with StrSendNow (LAUNCHER does this).
+    fn end_records(&self) -> bool {
+        true
     }
 }
 
@@ -325,16 +330,22 @@ impl StreamAgent {
                 }
                 wrl(m, iocb + io::P_POS, ppos + n as u32);
                 c.out_pos += n;
+                let mut now = false;
                 if c.out_pos == rec.len() {
                     if trace {
                         eprintln!("stream: server {:#x} -> {:02x?}", c.server, rec);
                     }
-                    let pf = rdl(m, iocb + io::P_FLAGS);
-                    wrl(m, iocb + io::P_FLAGS, pf | 2);
+                    if c.svc.end_records() {
+                        let pf = rdl(m, iocb + io::P_FLAGS);
+                        wrl(m, iocb + io::P_FLAGS, pf | 2);
+                    } else {
+                        now = true; // StrSendNow
+                    }
                     c.out.pop_front();
                     c.out_pos = 0;
                 }
-                if rd(m, iocb + io::P_NOW) == 1
+                if now
+                    || rd(m, iocb + io::P_NOW) == 1
                     || rdl(m, iocb + io::P_FLAGS) != 0
                     || rdl(m, iocb + io::P_POS) == rlen
                 {

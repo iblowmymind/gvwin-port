@@ -38,7 +38,7 @@ fn request_close(m: &mut Machine, shared: &Rc<RefCell<Shared>>) {
     }
 }
 
-struct FrontHost(Rc<RefCell<Shared>>, HelpConfig);
+struct FrontHost(Rc<RefCell<Shared>>, HelpConfig, hostsvc::dospath::Drives);
 
 #[derive(Clone)]
 struct HelpConfig {
@@ -83,6 +83,7 @@ impl Host for FrontHost {
     fn stream_service(&mut self, server: u32) -> Option<Box<dyn StreamService>> {
         match server {
             hostsvc::server::CUTPASTE => Some(Box::new(hostsvc::cutpaste::CutPasteService::new(Box::new(hostsvc::cutpaste::HostClipboard)))),
+            hostsvc::server::LAUNCHER => Some(Box::new(hostsvc::launcher::LauncherService::new(self.2.clone()))),
             hostsvc::server::WINDOW => Some(Box::new(WindowService::new(self.0.borrow().win.clone()))),
             hostsvc::server::HELP => Some(Box::new(HelpService::new(
                 self.1.help_file.clone(),
@@ -261,7 +262,7 @@ fn run(cfg: Config) -> Result<(), String> {
         help_file: cfg.help_file.clone(),
         sysmsg_file: cfg.help_sysmsg_file.clone(),
         tutorial: cfg.ini.get("Tutorial", "TutorialCmdLine").unwrap_or_default().to_string(),
-    })))
+    }, drives(&cfg))))
         .map_err(|e| format!("{}: {e}", cfg.disk_path.display()))?;
     m.agents = Some(Box::new(ga));
     m.display_type = display_type;
@@ -322,6 +323,17 @@ fn flush_print_jobs(cfg: &Config, shared: &Rc<RefCell<Shared>>) {
             Err(e) => eprintln!("print: {e}"),
         }
     }
+}
+
+/// `[Drives]` of GVWIN.INI: drive letter = host directory (PC services' DOS paths).
+fn drives(cfg: &Config) -> hostsvc::dospath::Drives {
+    let mut v = Vec::new();
+    for c in 'A'..='Z' {
+        if let Some(p) = cfg.ini.get("Drives", &c.to_string()) {
+            v.push((c, std::path::PathBuf::from(p.trim())));
+        }
+    }
+    hostsvc::dospath::Drives::new(v)
 }
 
 fn outload_path(cfg: &Config) -> std::path::PathBuf {
