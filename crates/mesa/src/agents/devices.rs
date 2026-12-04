@@ -527,15 +527,16 @@ pub struct DisplayAgent {
 }
 impl DisplayAgent {
     pub fn new(display_type: u16, width: u16, height: u16, first_real_page: u32) -> Self {
+        // GVWMAIN display set-up: entry 0 white, the others black
         let mut clt = [0u32; 256];
         clt[0] = 0xFFFFFF;
-        clt[255] = 0x000000;
         DisplayAgent { display_type, width, height, first_real_page, clt, complemented: false, cursor: [0; 16] }
     }
     /// Words per scan line in display memory (byte colour lines are padded to 512 pixels).
     pub fn words_per_line(&self) -> usize {
         match self.display_type {
-            2 => ((self.width as usize + 511) / 512) * 512 / 2,
+            // byte colour: lines padded to a multiple of 512 bytes (GVWMAIN 0x16cd8)
+            2 => ((self.width as usize + 511) & !511) / 2,
             1 => (self.width as usize + 3) / 4,
             _ => (self.width as usize + 15) / 16,
         }
@@ -550,6 +551,10 @@ impl DisplayAgent {
             wr(m, f + i, 0);
         }
         wrl(m, f + 2, self.first_real_page);
+        if self.display_type == 2 {
+            // the byte-colour bitmap starts out filled with 0xff
+            m.mem.fill_display(0xFFFF);
+        }
         wr(m, f + 37, self.display_type);
         wr(m, f + 38, self.width);
         wr(m, f + 39, self.height);

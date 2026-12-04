@@ -167,7 +167,7 @@ impl Machine {
             self.stack[13] = self.stack[9];
             for (w, b) in [(0usize, 2usize), (4, 6)] {
                 let bit = self.stack[b];
-                let word = self.bb_long(w).wrapping_add(((bit as i16) >> 4) as i32 as u32);
+                let word = self.bb_long(w).wrapping_add((bit >> 4) as u32);
                 self.bb_set_long(w, word);
                 self.stack[b] = bit & 0xF;
             }
@@ -180,6 +180,253 @@ impl Machine {
             return Err(self.trap0(S_STACK_ERROR));
         }
         self.bitblt_core()
+    }
+
+    /// COLORBLT on a byte-per-pixel display (GVWMAIN 0x1c08e). Display-format operands are
+    /// 8-bit pixmaps whose "bit" fields count pixels: mono -> byte expands with the colours in
+    /// words 11/12 (background / foreground, low bytes), byte -> mono reduces (non-zero = 1),
+    /// byte -> byte is a BitBlt with every bit count multiplied by 8.
+    pub(crate) fn op_colorblt_byte(&mut self) -> R<()> {
+        if self.sp == 1 {
+            self.bb_fetch_record()?;
+            self.stack[13] = self.stack[9];
+            self.stack[10] &= 0xfe00;
+            let f = self.stack[10];
+            if f & F_BACKWARD != 0 {
+                self.stack[3] = self.stack[3].wrapping_neg();
+                self.stack[7] = self.stack[7].wrapping_neg();
+            }
+            if f & !F_BACKWARD >= 0x6000 {
+                for i in [2usize, 6, 3, 8] {
+                    self.stack[i] = self.stack[i].wrapping_shl(3);
+                }
+                if f & F_GRAY == 0 {
+                    self.stack[7] = self.stack[7].wrapping_shl(3);
+                }
+            }
+        } else if self.sp != 14 {
+            return Err(self.trap0(S_STACK_ERROR));
+        }
+        let f = self.stack[10];
+        if f & F_DST_DISPLAY == 0 {
+            self.bb_normalise(0, 2);
+            if f & F_SRC_DISPLAY != 0 {
+                self.blt_byte_to_mono()?;
+                self.sp = 0;
+                Ok(())
+            } else {
+                self.bb_normalise(4, 6);
+                self.bitblt_core()
+            }
+        } else {
+            self.bb_normalise(4, 6);
+            if f & F_SRC_DISPLAY == 0 {
+                self.blt_mono_to_byte()?;
+                self.sp = 0;
+                Ok(())
+            } else {
+                self.bb_normalise(0, 2);
+                self.bitblt_core()
+            }
+        }
+    }
+
+    /// word += bit >> 4, bit &= 15 (unsigned, as GVWMAIN's movzx/sar).
+    fn bb_normalise(&mut self, w: usize, b: usize) {
+        let bit = self.stack[b];
+        let word = self.bb_long(w).wrapping_add((bit >> 4) as u32);
+        self.bb_set_long(w, word);
+        self.stack[b] = bit & 0xF;
+    }
+
+    fn rd_byte(&mut self, byte_addr: u32) -> R<u8> {
+        let w = self.rd(byte_addr >> 1)?;
+        Ok(if byte_addr & 1 == 0 { w as u8 } else { (w >> 8) as u8 })
+    }
+    fn wr_byte(&mut self, byte_addr: u32, v: u8) -> R<()> {
+        let a = byte_addr >> 1;
+        let w = self.rd(a)?;
+        let n = if byte_addr & 1 == 0 { (w & 0xff00) | v as u16 } else { (w & 0x00ff) | ((v as u16) << 8) };
+        self.wr(a, n)
+    }
+
+    /// Mono (normal format) source onto an 8-bit pixmap (GVWMAIN 0x1c27a).
+    fn blt_mono_to_byte(&mut self) -> R<()> {
+        let width = self.stack[8] as i32;
+        if width == 0 || self.stack[9] == 0 {
+            return Ok(());
+        }
+        let w = width - 1;
+        let flags = self.stack[10];
+        let gray = flags & F_GRAY != 0;
+        let func = (flags >> 9) & 3;
+        let cm: u32 = if flags & F_COMPLEMENT != 0 { !0 } else { 0 };
+        let bg = self.stack[11] as u8;
+        let fg = self.stack[12] as u8;
+        let mut table = [0u32; 256];
+        let mut hm = 0usize;
+        let mut gy = 0usize;
+        if gray {
+            let parm = self.stack[7];
+            hm = (parm & 0xff) as usize;
+            gy = (parm >> 8) as usize;
+            let base = self.bb_long(4).wrapping_sub(gy as u32);
+            for (i, slot) in table.iter_mut().enumerate().take(hm + 1) {
+                let pw = self.rd(base.wrapping_add(i as u32))? as u32;
+                *slot = ((pw << 16) | pw) ^ cm;
+            }
+        }
+        loop {
+            let pix = self.stack[2] as u32;
+            let boff = pix & 1;
+            let d = self.bb_long(0).wrapping_add(pix >> 1);
+            let mut s = self.bb_long(4);
+            let mut sbit = self.stack[6] as u32;
+            if !gray && s & 1 != 0 {
+                s = s.wrapping_sub(1);
+                sbit += 16;
+            }
+            self.bb_probe(d, d.wrapping_add((boff + w as u32) >> 1), true)?;
+            if !gray {
+                let sl = s.wrapping_add((((sbit as i32 + w) >> 4) & !1) as u32);
+                self.bb_probe(s, sl, false)?;
+            }
+            let mut b = d.wrapping_mul(2).wrapping_add(boff);
+            let mut esi = 0x8000_0000u32 >> (sbit & 31);
+            let mut ebp = if gray { table[gy] } else { self.ld32(s)?.rotate_left(16) ^ cm };
+            for _ in 0..=w {
+                let on = ebp & esi != 0;
+                match func {
+                    0 => self.wr_byte(b, if on { fg } else { bg })?,
+                    1 => {
+                        if !on {
+                            self.wr_byte(b, 0)?
+                        }
+                    }
+                    2 => {
+                        if on {
+                            self.wr_byte(b, fg)?
+                        }
+                    }
+                    _ => {
+                        if on {
+                            let v = self.rd_byte(b)?;
+                            self.wr_byte(b, v ^ fg)?
+                        }
+                    }
+                }
+                b = b.wrapping_add(1);
+                esi = esi.rotate_right(1);
+                if !gray && esi == 0x8000_0000 {
+                    s = s.wrapping_add(2);
+                    ebp = self.ld32(s)?.rotate_left(16) ^ cm;
+                }
+            }
+            // next line (GVWMAIN 0x1c7c3)
+            let h = self.stack[9].wrapping_sub(1);
+            if h == 0 {
+                return Ok(());
+            }
+            self.stack[9] = h;
+            let e = boff as i32 + self.stack[3] as i16 as i32;
+            self.bb_set_long(0, d.wrapping_add((e >> 1) as u32));
+            self.stack[2] = (e & 1) as u16;
+            if !gray {
+                let mut s0 = self.bb_long(4);
+                let mut sb = self.stack[6] as u32;
+                if s0 & 1 != 0 {
+                    s0 = s0.wrapping_sub(1);
+                    sb += 16;
+                }
+                let e = sb as i32 + self.stack[7] as i16 as i32;
+                self.bb_set_long(4, s0.wrapping_add(((e >> 4) & !1) as u32));
+                self.stack[6] = (e & 31) as u16;
+            } else {
+                gy += 1;
+                let mut sw = self.bb_long(4).wrapping_add(1);
+                if gy > hm {
+                    sw = sw.wrapping_sub(gy as u32);
+                    gy = 0;
+                }
+                self.bb_set_long(4, sw);
+                self.stack[7] = (self.stack[7] & 0xff) | ((gy as u16) << 8);
+            }
+        }
+    }
+
+    /// 8-bit pixmap source onto a mono (normal format) bitmap (GVWMAIN 0x1c89e): a source
+    /// pixel is 1 when non-zero; the complement flag is ignored.
+    fn blt_byte_to_mono(&mut self) -> R<()> {
+        let width = self.stack[8] as i32;
+        if width == 0 || self.stack[9] == 0 {
+            return Ok(());
+        }
+        let w = width - 1;
+        let func = (self.stack[10] >> 9) & 3;
+        loop {
+            let mut d = self.bb_long(0);
+            let mut dbit = self.stack[2] as u32;
+            if d & 1 != 0 {
+                d = d.wrapping_sub(1);
+                dbit += 16;
+            }
+            let pix = self.stack[6] as u32;
+            let boff = pix & 1;
+            let s = self.bb_long(4).wrapping_add(pix >> 1);
+            let dl = d.wrapping_add((((dbit as i32 + w) >> 4) & !1) as u32);
+            self.bb_probe(d, dl, true)?;
+            self.bb_probe(s, s.wrapping_add((boff + w as u32) >> 1), false)?;
+            let mut ebx = d;
+            let mut ebp = self.ld32(ebx)?.rotate_left(16);
+            let mut src = s.wrapping_mul(2).wrapping_add(boff);
+            let mut esi = 0x8000_0000u32 >> (dbit & 31);
+            for _ in 0..=w {
+                let on = self.rd_byte(src)? != 0;
+                match func {
+                    0 => {
+                        if on {
+                            ebp |= esi
+                        } else {
+                            ebp &= !esi
+                        }
+                    }
+                    1 => {
+                        if !on {
+                            ebp &= !esi
+                        }
+                    }
+                    2 => {
+                        if on {
+                            ebp |= esi
+                        }
+                    }
+                    _ => {
+                        if on {
+                            ebp ^= esi
+                        }
+                    }
+                }
+                src = src.wrapping_add(1);
+                esi = esi.rotate_right(1);
+                if esi == 0x8000_0000 {
+                    self.st32(ebx, ebp.rotate_right(16))?;
+                    ebx = ebx.wrapping_add(2);
+                    ebp = self.ld32(ebx)?.rotate_left(16);
+                }
+            }
+            self.st32(ebx, ebp.rotate_right(16))?;
+            let h = self.stack[9].wrapping_sub(1);
+            if h == 0 {
+                return Ok(());
+            }
+            self.stack[9] = h;
+            let e = dbit as i32 + self.stack[3] as i16 as i32;
+            self.bb_set_long(0, d.wrapping_add(((e >> 4) & !1) as u32));
+            self.stack[2] = (e & 31) as u16;
+            let e = boff as i32 + self.stack[7] as i16 as i32;
+            self.bb_set_long(4, s.wrapping_add((e >> 1) as u32));
+            self.stack[6] = (e & 1) as u16;
+        }
     }
 
     /// ESC 0xc2 BITBLTX: the record has been pushed onto the stack; GVWMAIN (0x1b4fb) runs the
@@ -248,8 +495,8 @@ impl Machine {
                         v = v.rotate_left(8);
                         if hi & 0x10 != 0 {
                             if self.display_type == 2 {
-                                let lo = v & 0xff;
-                                v = lo * 0x0101_0101;
+                                // mov al,ah / rol 16 / mov al,ah: the word's low byte
+                                v = (pw & 0xff) * 0x0101_0101;
                             } else if v != 0 {
                                 v = !0;
                             }

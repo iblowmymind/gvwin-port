@@ -73,7 +73,9 @@ fn main() {
 
 fn run(cfg: Config) -> Result<(), String> {
     let germ = std::fs::read(&cfg.germ_path).map_err(|e| format!("{}: {e}", cfg.germ_path.display()))?;
-    let display_type: u16 = if cfg.color { 1 } else { 0 };
+    // [Display] Mode 1 (four bit planes) is shown in byte colour, a superset (the planar
+    // COLORBLT is not implemented)
+    let display_type: u16 = if cfg.color { 2 } else { 0 };
     let (w, h) = (cfg.width as u16, cfg.height as u16);
     let dpages = DisplayAgent::pages_for(display_type, w, h);
     let mut m = Machine::new(Memory::new(cfg.real_pages, cfg.virtual_pages, dpages, io_region_pages()));

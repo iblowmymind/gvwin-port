@@ -191,6 +191,29 @@ The 5 argument words are replaced by 2 result words: `found` (BOOLEAN, lower) an
 * After a BitBlt whose destination intersects the mapped display GVWMAIN computes the touched
   scan lines to schedule the host window refresh (host optimisation, not Mesa-visible).
 
+## COLORBLT on a byte-colour display (0x1c08e)
+* Depth 1: copy the record, word13 = word9, flags &= 0xfe00, negate both Bpl when backward;
+  when (flags without 0x8000) >= 0x6000 (source and destination both 8-bit pixmaps) multiply
+  dst.bit, src.bit, dstBpl, width and (unless gray) srcBpl by 8 (16-bit shifts). Depth 14 =
+  restart; other depths -> stack error. For 8-bit pixmap operands the "bit" field counts pixels
+  (bytes) and Bpl is in pixels; scan lines are (width + 511) & ~511 bytes.
+* Destination mono (flags 0x2000 clear): normalise dst; source 8-bit (0x4000) -> 0x1c89e
+  (byte -> mono: a source pixel is 1 when non-zero; replace/and/or/xor on the bits; the
+  complement flag is ignored); else normalise src and run the BitBlt core.
+* Destination 8-bit: normalise src; source mono -> 0x1c27a (mono -> byte: background colour =
+  low byte of word 11, foreground = low byte of word 12; replace stores fg/bg, and stores 0 where
+  the source is 0, or stores fg where it is 1, xor XORs fg where it is 1; complement applies to
+  the source; gray sources use a doubled-word pattern table, yOffset = whole GrayParm high
+  byte); both 8-bit -> normalise dst and run the core on the x8-scaled record (the core's
+  display-format rules apply; gray fills with GrayParm bit 12 replicate the pattern word's low
+  byte = a colour index). GVWMAIN compares the function with 0x600 after scaling it to 0..12, so
+  its intended "xor: fg ^= bg" never happens.
+* Line advance for 8-bit operands: pixel offset + Bpl, word += offset asr 1, offset &= 1 (the
+  record's pixel field becomes 0/1 with the word advanced).
+* Display set-up (0x16cd8): bytes per line = (width + 0x1ff) & ~0x1ff, bitmap filled with 0xff,
+  CLT entry 0 = white, all others black (count 2). The 4-bit mode (0x16a18, COLORBLT 0x1bb36)
+  uses four bit planes of size (bytesPerLine/2)*height words each.
+
 ## Start-up and boot (gvwmain.c / init.c)
 * If the GVWin directory contains `OutLoad` (a world-swap snapshot written when GVWin exits
   with "save", restored at 0x10..0x188: 0x2c-byte header, 0x70 bytes machine data (engine

@@ -434,10 +434,10 @@ impl Machine {
             }
             0xc0 => {
                 // GVWMAIN patches the COLORBLT slot by display type (0x1b494)
-                if self.display_type == 0 {
-                    self.op_colorblt_mono()
-                } else {
-                    self.op_colorblt_mono() // TODO: 4-bit (0x1bb36) / 8-bit (0x1c08e) handlers
+                match self.display_type {
+                    2 => self.op_colorblt_byte(),
+                    // TODO: four-bit-plane display (0x1bb36)
+                    _ => self.op_colorblt_mono(),
                 }
             }
             0xc2 => self.op_bitbltx(),

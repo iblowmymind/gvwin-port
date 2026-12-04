@@ -239,6 +239,13 @@ impl Memory {
         }
     }
 
+    /// Fill the display bitmap (real pages) with a word value.
+    pub fn fill_display(&mut self, v: u16) {
+        let b = (self.display_first_real as usize) << 8;
+        let n = (self.display_pages * WORDS_PER_PAGE) as usize;
+        self.words[b..b + n].fill(v);
+    }
+
     /// Test/germ helper: write a word with flags preserved (like Dwarf's germ loader).
     pub fn load_word(&mut self, va: u32, w: u16) -> bool {
         let vp = (va >> 8) as usize;
