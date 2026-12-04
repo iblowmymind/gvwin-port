@@ -57,6 +57,8 @@ pub trait AgentBus {
     fn set_mp(&mut self, _mp: u16) {}
     /// The processor has no runnable process; wait for an interrupt (at most `max_ms`).
     fn idle(&mut self, _m: &mut Machine, _max_ms: u32) {}
+    /// Downcast support for the front end.
+    fn as_any(&mut self) -> &mut dyn std::any::Any;
 }
 
 pub struct NullAgents;
@@ -65,6 +67,9 @@ impl AgentBus for NullAgents {
         Some(agent)
     }
     fn poll(&mut self, _m: &mut Machine) {}
+    fn as_any(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
 }
 
 pub struct Machine {
