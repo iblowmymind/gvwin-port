@@ -6,3 +6,7 @@ pub mod consts;
 pub mod mem;
 pub mod machine;
 pub use machine::{AgentBus, Ex, Machine, NullAgents, StopReason, R};
+pub mod bitblt;
+pub mod esc;
+pub mod ops;
+pub mod boot;

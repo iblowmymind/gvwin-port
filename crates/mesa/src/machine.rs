@@ -94,6 +94,8 @@ pub struct Machine {
     /// GVWMAIN counts control transfers; when the budget is used up the host is polled
     pub transfer_budget: i32,
     pub vmfind_hint: u32,
+    /// opcode to execute instead of fetching (BRK)
+    pub pending_opcode: Option<u8>,
     pub fp_sticky: u16,
     pub fp_trap_mask: u16,
     /// display type for BitBlt pattern quirks (0 mono, 1 4-bit, 2 byte colour)
@@ -101,6 +103,7 @@ pub struct Machine {
     pub insns: u64,
     pub agents: Option<Box<dyn AgentBus>>,
     pub it_base: std::time::Instant,
+    pub last_tick: std::time::Instant,
 }
 
 pub const TRANSFER_BUDGET: i32 = 2000;
@@ -130,12 +133,14 @@ impl Machine {
             transferred: false,
             transfer_budget: TRANSFER_BUDGET,
             vmfind_hint: 0,
+            pending_opcode: None,
             fp_sticky: 0,
             fp_trap_mask: 0x1f,
             display_type: 0,
             insns: 0,
             agents: Some(Box::new(NullAgents)),
             it_base: std::time::Instant::now(),
+            last_tick: std::time::Instant::now(),
         }
     }
 
@@ -472,7 +477,7 @@ impl Machine {
         self.check_xfer_trap(dst, xtype)
     }
 
-    fn check_xfer_trap(&mut self, _dst: u32, _xtype: XferType) -> R<()> {
+    pub(crate) fn check_xfer_trap(&mut self, _dst: u32, _xtype: XferType) -> R<()> {
         if self.xts != 0 {
             let bit = self.xts & 1;
             self.xts >>= 1;
@@ -902,6 +907,6 @@ impl Machine {
 
     /// Interval timer in 16-microsecond pulses... GVWMAIN asks the host for the time (RRIT).
     pub fn interval_timer(&self) -> u32 {
-        (self.it_base.elapsed().as_micros() / 16) as u32
+        (self.it_base.elapsed().as_micros() * 5 / 4) as u32
     }
 }

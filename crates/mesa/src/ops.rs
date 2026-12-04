@@ -1,11 +1,9 @@
-//! WORK IN PROGRESS — not yet included in lib.rs (missing: pending_opcode field, vmfind, esc,
-//! blt/bltl/bltc, check_xfer_trap_pub). See docs/RESUME.md.
 //! Instruction execution: main and ESC opcodes as dispatched by GVWMAIN.EXE's tables at
 //! 0x28e28 / 0x29628 (docs/gvwmain-re.md). Opcodes GVWMAIN does not implement raise the same
 //! traps (sOpcodeTrap / ESC trap through the ETT) so Pilot's software emulation runs.
 
 use crate::consts::*;
-use crate::machine::{Ex, Machine, StopReason, XferType, R};
+use crate::machine::{Ex, Machine, XferType, R};
 
 #[inline(always)]
 fn field_mask(spec: u8) -> u16 {
@@ -115,7 +113,10 @@ impl Machine {
 
     /// Execute one instruction. Must be called with saved_pc/saved_sp set.
     pub fn step(&mut self) -> R<()> {
-        let op = self.code_byte()?;
+        let op = match self.pending_opcode.take() {
+            Some(o) => o,
+            None => self.code_byte()?,
+        };
         self.insns += 1;
         match op {
             0x01..=0x0c => self.ll((op - 0x01) as u32),
@@ -1048,23 +1049,10 @@ impl Machine {
         }
     }
 
-    /// BRK re-execution of the opcode saved in the break byte.
+    /// BRK: execute the opcode saved in the break byte; its operands follow the BRK byte.
     fn exec_with_opcode(&mut self, op: u8) -> R<()> {
-        // Re-dispatch as if `op` had been read from the code stream: PC already advanced by
-        // one byte (the BRK), which is where the real opcode's operands start.
-        let saved = self.pc;
-        self.pc = saved.wrapping_sub(1);
-        // patch: emulate by running step on a synthetic stream is not possible; instead the
-        // break byte replaced the first byte only, so decode operands from the stream.
-        self.pc = saved;
-        self.step_with(op)
-    }
-    fn step_with(&mut self, op: u8) -> R<()> {
-        // Temporarily route through `step` by faking the fetched opcode.
         self.pending_opcode = Some(op);
-        let r = self.step();
-        self.pending_opcode = None;
-        r
+        self.step()
     }
 
     #[inline(always)]
@@ -1106,8 +1094,6 @@ impl Machine {
 
     // ------------------------------------------------------------ control transfers
     fn save_pc(&mut self) -> R<()> {
-        let a = self.lfa(LO_PC as u32 & 0xFFFF_FFFF);
-        let _ = a;
         let a = self.lf_addr(LO_PC);
         self.wr(a, self.pc)
     }
@@ -1134,7 +1120,7 @@ impl Machine {
         self.wr_mds(nlf.wrapping_sub(3), self.lf)?;
         self.lf = nlf;
         self.pc = npc.wrapping_add(1);
-        self.check_xfer_trap_pub()
+        self.check_xfer_trap(0, XferType::LocalCall)
     }
     fn ret(&mut self) -> R<()> {
         let a = self.lf_addr(LO_RETURNLINK);
