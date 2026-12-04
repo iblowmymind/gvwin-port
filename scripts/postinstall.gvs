@@ -24,15 +24,15 @@ sleep 30
 click 435 33             # Edit Font Directory
 sleep 15
 click 555 33             # Save Font Directory
-sleep 30                 # "Saving font directory... done", then "Processing fonts ..."
-shot fonts-processing.png
-wait-change 20 2 600 14  # the status line changes when font cataloging is complete
-sleep 10
-shot fonts-done.png
+sleep 30                 # "Saving font directory... done"
+shot fonts-saved.png
 press 867 11             # desktop menu
 release 702 71           # End Session
 sleep 15
 click 569 415            # At Logoff: EXIT
 sleep 2
+click 700 500            # Active Queues: FINISH QUEUES (font cataloging runs before logoff)
+sleep 2
+shot logoff.png
 click 741 371            # Start
 wait-exit
