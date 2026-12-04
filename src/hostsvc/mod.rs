@@ -5,11 +5,14 @@ pub mod cutpaste;
 pub mod dospath;
 pub mod help;
 pub mod launcher;
+pub mod pcfile;
 pub mod window;
 
 /// Stream server IDs the GVWin service programs accept (StrAccept argument).
 pub mod server {
     /// GVWHELP.EXE: on-line help (WinHelp), tutorial, about box.
+    /// PCFILACC.EXE: PC File Access.
+    pub const PCFILE: u32 = 1;
     /// CUTPASTE.EXE: Cut & Paste with the Windows clipboard.
     pub const CUTPASTE: u32 = 0x65;
     pub const HELP: u32 = 0x69;

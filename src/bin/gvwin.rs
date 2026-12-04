@@ -83,6 +83,7 @@ impl Host for FrontHost {
     fn stream_service(&mut self, server: u32) -> Option<Box<dyn StreamService>> {
         match server {
             hostsvc::server::CUTPASTE => Some(Box::new(hostsvc::cutpaste::CutPasteService::new(Box::new(hostsvc::cutpaste::HostClipboard)))),
+            hostsvc::server::PCFILE => Some(Box::new(hostsvc::pcfile::PcFileService::new(self.2.clone()))),
             hostsvc::server::LAUNCHER => Some(Box::new(hostsvc::launcher::LauncherService::new(self.2.clone()))),
             hostsvc::server::WINDOW => Some(Box::new(WindowService::new(self.0.borrow().win.clone()))),
             hostsvc::server::HELP => Some(Box::new(HelpService::new(
