@@ -5,3 +5,20 @@ version = 4
 [[package]]
 name = "gvwin"
 version = "0.1.0"
+dependencies = [
+ "mesa",
+ "pcl2pdf",
+ "pilotfs",
+]
+
+[[package]]
+name = "mesa"
+version = "0.1.0"
+
+[[package]]
+name = "pcl2pdf"
+version = "0.1.0"
+
+[[package]]
+name = "pilotfs"
+version = "0.1.0"

@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/mesa", "crates/pilotfs", "crates/pcl2pdf"]
+resolver = "2"
+
 [package]
 name = "gvwin"
 version = "0.1.0"
@@ -6,6 +10,9 @@ description = "Xerox GlobalView for Windows 2.2 re-implemented in Rust"
 license = "BSD-3-Clause"
 
 [dependencies]
+mesa = { path = "crates/mesa" }
+pilotfs = { path = "crates/pilotfs" }
+pcl2pdf = { path = "crates/pcl2pdf" }
 
 [profile.release]
 debug = 1
