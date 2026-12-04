@@ -8,6 +8,7 @@
 //! * `crates/pcl2pdf` – LaserJet (PCL, Xerox printer fonts) output -> PDF.
 //! * this crate      – host integration, window/UI, binaries.
 pub mod frontend;
+pub mod hostsvc;
 pub mod iso9660;
 pub mod packdesc;
 pub mod szdd;

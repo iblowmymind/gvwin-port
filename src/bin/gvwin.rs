@@ -8,7 +8,8 @@ use gvwin::frontend::display::{self, DisplayKind};
 use gvwin::frontend::hostprint::{self, PrintMode};
 use gvwin::frontend::keyboard::{pc_key, KeyTable, PcKey};
 use gvwin::frontend::png;
-use mesa::agents::{idx, io_region_pages, AgentConfig, DisplayAgent, GuamAgents, Host};
+use gvwin::hostsvc::{self, help::{HelpRequest, HelpService}};
+use mesa::agents::{idx, io_region_pages, AgentConfig, DisplayAgent, GuamAgents, Host, StreamService};
 use mesa::boot::BootDevice;
 use mesa::mem::Memory;
 use mesa::{Ex, Machine, StopReason};
@@ -24,8 +25,59 @@ struct Shared {
     jobs: Vec<Vec<u8>>,
 }
 
-struct FrontHost(Rc<RefCell<Shared>>);
+struct FrontHost(Rc<RefCell<Shared>>, HelpConfig);
+
+#[derive(Clone)]
+struct HelpConfig {
+    help_file: std::path::PathBuf,
+    sysmsg_file: std::path::PathBuf,
+    tutorial: String,
+}
+
+/// Carry out a request of the on-line help service: the help viewer is our own `gvhelp`
+/// program next to this executable (GVWin used the Windows WinHelp engine).
+fn run_help(req: HelpRequest) -> bool {
+    eprintln!("help: {req:?}");
+    let viewer = std::env::current_exe().ok().map(|p| p.with_file_name(if cfg!(windows) { "gvhelp.exe" } else { "gvhelp" }));
+    let mut cmd = match &req {
+        HelpRequest::Index(f) | HelpRequest::Context(f, _) => {
+            let Some(v) = viewer.filter(|v| v.exists()) else { return false };
+            let mut c = std::process::Command::new(v);
+            c.arg(f);
+            if let HelpRequest::Context(_, ctx) = req {
+                c.arg("--context").arg(ctx.to_string());
+            }
+            c
+        }
+        HelpRequest::About => {
+            let Some(v) = viewer.filter(|v| v.exists()) else { return true };
+            let mut c = std::process::Command::new(v);
+            c.arg("--about");
+            c
+        }
+        HelpRequest::Tutorial(line) => {
+            let mut parts = line.split_whitespace();
+            let Some(prog) = parts.next() else { return false };
+            let mut c = std::process::Command::new(prog);
+            c.args(parts);
+            c
+        }
+    };
+    cmd.spawn().is_ok()
+}
+
 impl Host for FrontHost {
+    fn stream_service(&mut self, server: u32) -> Option<Box<dyn StreamService>> {
+        match server {
+            hostsvc::server::HELP => Some(Box::new(HelpService::new(
+                self.1.help_file.clone(),
+                self.1.sysmsg_file.clone(),
+                self.1.tutorial.clone(),
+                Box::new(run_help),
+            ))),
+            _ => None,
+        }
+    }
     fn maintenance_panel(&mut self, code: u16) {
         self.0.borrow_mut().mp = code;
     }
@@ -130,7 +182,11 @@ fn run(cfg: Config) -> Result<(), String> {
         height: h,
         gmt_offset_secs: 0,
     };
-    let ga = GuamAgents::new(&mut m, &acfg, Box::new(FrontHost(shared.clone())))
+    let ga = GuamAgents::new(&mut m, &acfg, Box::new(FrontHost(shared.clone(), HelpConfig {
+        help_file: cfg.help_file.clone(),
+        sysmsg_file: cfg.help_sysmsg_file.clone(),
+        tutorial: cfg.ini.get("Tutorial", "TutorialCmdLine").unwrap_or_default().to_string(),
+    })))
         .map_err(|e| format!("{}: {e}", cfg.disk_path.display()))?;
     m.agents = Some(Box::new(ga));
     m.load_germ(&germ)?;
@@ -228,7 +284,17 @@ fn run_headless(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTa
     let mut last_writes = (0u64, Instant::now());
     let mut region: Option<Vec<u32>> = None;
     let mut last_check = Instant::now();
+    // GVWIN_LIVE_SHOT=FILE.png: refresh a screenshot every 15 s (watching unattended runs)
+    let live_shot = std::env::var_os("GVWIN_LIVE_SHOT").map(std::path::PathBuf::from);
+    let mut last_live = Instant::now();
     while Instant::now() < end {
+        if let Some(p) = &live_shot {
+            if last_live.elapsed() > Duration::from_secs(15) {
+                last_live = Instant::now();
+                screen.render(m);
+                let _ = std::fs::write(p, png::encode(&screen.pixels, screen.width, screen.height));
+            }
+        }
         let w = agents(m).disk.writes;
         if w != last_writes.0 {
             last_writes = (w, Instant::now());

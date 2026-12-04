@@ -3,9 +3,11 @@
 //! `fcbPtrs` array at the start of the region.
 
 pub mod devices;
+pub mod stream;
 
 use crate::machine::{AgentBus, Machine};
 pub use devices::*;
+pub use stream::{StreamAgent, StreamService};
 
 /// Host-side services the agents need (window, sound, printer, files...). The front end
 /// implements this; every method has a harmless default.
@@ -31,6 +33,11 @@ pub trait Host {
     }
     /// Maintenance panel code.
     fn maintenance_panel(&mut self, _code: u16) {}
+    /// Pilot connects to a PC service (stream agent): return the service for this server ID
+    /// (GVWin: the Windows program registered with STREAM.DLL for it), None if there is none.
+    fn stream_service(&mut self, _server: u32) -> Option<Box<dyn StreamService>> {
+        None
+    }
 }
 pub struct NoHost;
 impl Host for NoHost {}
@@ -158,7 +165,7 @@ impl AgentBus for GuamAgents {
             idx::BEEP => self.beep.call(m, f, h),
             idx::MOUSE => self.mouse.call(m, f, h),
             idx::PROCESSOR => self.processor.call(m, f),
-            idx::STREAM => self.stream.call(m, f),
+            idx::STREAM => self.stream.call(m, f, h),
             idx::TTY => self.tty.call(m, f),
             idx::DISPLAY => self.display.call(m, f, h),
             // keyboard, serial and unregistered agents: GVWMAIN returns 2 (leave the loop)
@@ -171,6 +178,7 @@ impl AgentBus for GuamAgents {
         self.keyboard.update(m, self.fcb[idx::KEYBOARD]);
         self.mouse.update(m, self.fcb[idx::MOUSE]);
         self.disk.poll(m, self.fcb[idx::DISK]);
+        self.stream.service(m, self.fcb[idx::STREAM]);
     }
 
     fn set_mp(&mut self, mp: u16) {

@@ -1,0 +1,19 @@
+//! Native replacements for GVWin's host-service programs (the PC side of the stream agent).
+//! Each was a separate 16-bit Windows application registered with STREAM.DLL for a server ID;
+//! here they are [`mesa::agents::StreamService`] objects created by the front end's host.
+pub mod help;
+
+/// Stream server IDs the GVWin service programs accept (StrAccept argument).
+pub mod server {
+    /// GVWHELP.EXE: on-line help (WinHelp), tutorial, about box.
+    pub const HELP: u32 = 0x69;
+}
+
+/// Little-endian dword at `off` (the services exchange x86 structures through the stream).
+pub(crate) fn le32(b: &[u8], off: usize) -> u32 {
+    let mut v = [0u8; 4];
+    for (i, x) in v.iter_mut().enumerate() {
+        *x = b.get(off + i).copied().unwrap_or(0);
+    }
+    u32::from_le_bytes(v)
+}

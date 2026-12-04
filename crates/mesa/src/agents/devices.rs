@@ -504,31 +504,6 @@ impl MouseAgent {
     }
 }
 
-// ------------------------------------------------------------------ stream (9)
-/// CoProcessor stream agent; services are attached by the host layer (hostsvc). Until a
-/// service is registered for a server ID, connects fail like an absent PC service.
-#[derive(Default)]
-pub struct StreamAgent;
-impl StreamAgent {
-    pub fn init(&mut self, m: &mut Machine, f: u32) {
-        for i in 0..12 {
-            wr(m, f + i, 0);
-        }
-        wr(m, f + 10, 1); // agentStopped
-    }
-    pub fn call(&mut self, m: &mut Machine, f: u32) {
-        if rd(m, f + 9) != 0 {
-            wr(m, f + 10, 1);
-            return;
-        }
-        wr(m, f + 10, 0);
-        if rdl(m, f) == 0 {
-            return;
-        }
-        wr(m, f + 6, 2); // headResult := error
-    }
-}
-
 // ------------------------------------------------------------------ tty (11)
 #[derive(Default)]
 pub struct TtyAgent;
