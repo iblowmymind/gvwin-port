@@ -1,42 +1,48 @@
 # Where work stopped (resume notes)
 
-Primary source is reverse engineering of GVWMAIN.EXE (2.2); Dwarf / mesa-emulator-unix are
-secondary cross-checks only. RE findings: docs/gvwmain-re.md. RE tools (not in repo):
-/home/user/re/mq.py (Watcom MQ loader), gvdis.py (GVWMAIN disassembler with relocations),
-nvdis.py (NATIVINS), g16.py + ne.py (GVEXTRAS 16-bit), nvrun.py / nvinstall.py (Unicorn harness
-that runs the real NATIVINS install code), listings handlers.lst, fast.lst, optable.txt,
-nativins_app.lst, bbcore.lst. Media: /home/user/media/{cd21,cd22,x21,x22}.
-(If the container was recycled: re-download ISOs (URLs in the original request), re-extract with
-`cargo run --bin gvexpand`, recreate the RE tools from the descriptions in docs/gvwmain-re.md.)
+Primary source is reverse engineering of the GVWin 2.2 binaries (GVWMAIN.EXE, NATIVINS.DLL,
+STREAM.DLL and the host-service programs); Dwarf / mesa-emulator-unix are secondary
+cross-checks only. RE findings: docs/gvwmain-re.md, docs/nativins-re.md, docs/stream-re.md,
+docs/hostsvc-re.md. RE tools (not in the repository, /home/user/re): mq.py (Watcom MQ loader),
+gvdis.py (GVWMAIN disassembler with relocations), nvdis.py (NATIVINS), ne.py / ne16.py / g16.py
+(16-bit NE modules), nvrun.py / nvinstall.py (Unicorn harness running the real NATIVINS install
+code, used as the oracle for gvbuild), listings *.lst, svc/*.lst (host-service programs).
+Media: /home/user/media/{cd21,cd22,x21,x22,gv21.iso,gv22.iso}. If the container was recycled:
+re-download the ISOs (scripts/build-disk.sh does it) and recreate the tools from the docs.
 
 ## Status
-- crates/mesa: complete CPU (all opcodes/ESCs, XFER, traps, faults, scheduler, timer), boot,
-  agents (processor, disk, display, keyboard, mouse, beep, parallel, network stub, stream stub,
-  tty, floppy not-ready), BitBlt core ported from GVWMAIN (randomised reference test).
-- A disk made by running the real NATIVINS install code (Workspace Essentials, 20 MB:
-  /home/user/work/ref1/GVWIN001.DSK) boots through the germ and Pilot to **MP 8000** and shows
-  the GlobalView Logon Option Sheet (test: crates/mesa/tests/germ_agents.rs with
-  GVWIN_DISK=..., GVWIN_SECONDS=45, GVWIN_SCREENSHOT=out.pgm). Booting writes to the disk: test
-  on a copy.
+* crates/mesa: complete Mesa CPU (PrincOps 4.0 + Guam ESCs), BitBlt core and byte COLORBLT
+  ported from GVWMAIN, all agents (disk, display mono/byte colour, keyboard, mouse, beep,
+  parallel = LaserJet print job, processor, stream with a native host-services hub, tty,
+  network stub, floppy not-ready), SUSPEND / quick restart (snapshot.rs, file OUTLOAD).
+* crates/pilotfs: Pilot volume creation and the NATIVINS install/fetch code run in an x86-32
+  interpreter (x86.rs, nativins.rs); dynamic disk container GVWDSK (page.rs).
+* crates/pcl2pdf: LaserJet PCL (Xerox soft fonts, raster, rules) -> PDF.
+* crates/winhelp: WinHelp 3.x reader (topics, phrases, links, contexts, keywords, fonts,
+  bitmaps, metafile screen shots).
+* src/bin: gvwin (front end, window or headless + scripts), gvbuild (disk builder: 2.1 + 2.2
+  + all packages + printer fonts + developer flags; installs Xerox TrueType fonts), gvhelp
+  (help viewer), gvdisk (raw <-> dynamic), gvexpand (SZDD).
+* src/hostsvc: help service (server 0x69) verified with GlobalView's Help menu.
+* scripts/build-disk.sh + scripts/postinstall.gvs: full unattended build. The post-install
+  run (Font Loader > Save Font Directory, logoff) is being verified (see below).
 
-- Front end `gvwin` (src/bin/gvwin.rs, minifb): boots, shows the display, mouse/keyboard work;
-  logging on (Start twice without a network) reaches the GlobalView desktop. Headless mode
-  (`--headless --seconds N --screenshot x.png`, GVWIN_TEST_KEYS=k1,k2 injects level-V keys).
-  Interactive testing in this container: Xvfb :7 + xdotool (installed with apt).
+## In progress
+1. Post-install run: fonts saved; the logoff with EXIT + FINISH QUEUES did not finish in the
+   first attempt (no disk writes for 15 min after Start) - rerun in /home/user/work/out2 with
+   GVWIN_LIVE_SHOT to see the screen.
+2. Quick restart test in /home/user/work/qr1 (logoff with the default "Exit with Quick
+   Restart" must write OUTLOAD and stop; the next start must resume).
+3. Host services RE: a Sonnet reader is documenting WNDCTRL (0x6c, Pilot connects at boot),
+   CUTPASTE, LAUNCHER, DRAGDROP, INSTALAG, GVDDE, GDIPRT, PCFILACC into
+   /home/user/re/svc/PROTOCOLS.md; verify against the listings, then implement natively in
+   src/hostsvc and document in docs/hostsvc-re.md.
+4. LaserJet path: capture a real print job (GVWIN_KEEP_PCL=1 keeps SPOOL/last-job.pcl) and
+   check pcl2pdf against it.
+5. Four-bit-plane COLORBLT (0x1bb36) - optional, Mode 1 is shown in byte colour.
 
 ## Debugging aids (env vars)
-GVWIN_TRACE_DISK, GVWIN_TRACE_AGENTS, GVWIN_TRACE_MP; in germ_agents.rs: GVWIN_SAMPLE (PC
-histogram + opcode trace), GVWIN_UNTIL_MP=<code> with GVWIN_RING_FROM=<insn> (ring buffer of the
-last 3000 instructions before an MP code). MP 0915 = Pilot gave up and waits for a remote
-debugger (the code before it, e.g. 0938, is set by the crash path).
-
-## Next steps (in order)
-1. Boot the full 2.1 install (/home/user/work/full21, 1020 MB, built by the Unicorn oracle with
-   NV_NO_PAGE_LIMIT=1: `python3 /home/user/re/nvinstall.py /home/user/media/x21/GVWORKS <dir>
-   1020 all`) and see how GlobalView processes the fetched packages; then the 2.2 upgrade.
-2. Capture a real LP LJ2/LJ4 print job (GVWIN_KEEP_PCL=1 keeps SPOOL/last-job.pcl) and check
-   pcl2pdf against it.
-3. Rust disk builder (pilotfs) replicating NATIVINS (MakeVolume 0x5108/0x5464, Install*, Fetch*),
-   validated byte for byte against the oracle; printer fonts; WorkstationProfile Developer flags;
-   build script.
-4. Four-bit-plane COLORBLT (0x1bb36), stream agent / host services, WinHelp.
+GVWIN_TRACE_DISK, GVWIN_TRACE_AGENTS, GVWIN_TRACE_MP, GVWIN_TRACE_CLT, GVWIN_TRACE_STREAM,
+GVWIN_LIVE_SHOT=file.png (headless: screenshot every 15 s), GVWIN_KEEP_PCL, WINHELP_DEBUG;
+in crates/mesa/tests/germ_agents.rs: GVWIN_SAMPLE, GVWIN_UNTIL_MP / GVWIN_RING_FROM.
+MP 0915 = Pilot gave up and waits for a remote debugger.

@@ -65,6 +65,22 @@ impl Memory {
         m
     }
 
+    /// Everything a snapshot needs: words, map, flags, display virtual page.
+    pub fn raw_state(&self) -> (&[u16], &[u32], &[u8], Option<u32>) {
+        (&self.words, &self.page_real, &self.page_flags, self.display_first_virtual)
+    }
+    /// Restore what `raw_state` returned (same configuration only).
+    pub fn set_raw_state(&mut self, words: Vec<u16>, map: Vec<u32>, flags: Vec<u8>, dfv: Option<u32>) -> Result<(), String> {
+        if words.len() != self.words.len() || map.len() != self.page_real.len() || flags.len() != self.page_flags.len() {
+            return Err("memory configuration differs from the snapshot".into());
+        }
+        self.words = words;
+        self.page_real = map;
+        self.page_flags = flags;
+        self.display_first_virtual = dfv;
+        Ok(())
+    }
+
     /// Virtual long-pointer address of the IORegion.
     pub fn io_region_va(&self) -> u32 {
         (0x100 - self.io_pages) * WORDS_PER_PAGE

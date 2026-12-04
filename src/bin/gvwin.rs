@@ -12,7 +12,7 @@ use gvwin::hostsvc::{self, help::{HelpRequest, HelpService}};
 use mesa::agents::{idx, io_region_pages, AgentConfig, DisplayAgent, GuamAgents, Host, StreamService};
 use mesa::boot::BootDevice;
 use mesa::mem::Memory;
-use mesa::{Ex, Machine, StopReason};
+use mesa::{snapshot, Ex, Machine, StopReason};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -189,9 +189,12 @@ fn run(cfg: Config) -> Result<(), String> {
     })))
         .map_err(|e| format!("{}: {e}", cfg.disk_path.display()))?;
     m.agents = Some(Box::new(ga));
-    m.load_germ(&germ)?;
-    m.set_boot_request(BootDevice::Disk, &cfg.boot_switches);
-    m.start().map_err(|e| format!("start: {e:?}"))?;
+    m.display_type = display_type;
+    if !resume(&cfg, &mut m) {
+        m.load_germ(&germ)?;
+        m.set_boot_request(BootDevice::Disk, &cfg.boot_switches);
+        m.start().map_err(|e| format!("start: {e:?}"))?;
+    }
 
     let keys = std::fs::read_to_string(cfg.gvwin_dir.join("KEYBD.DAT"))
         .map(|t| KeyTable::parse(&t))
@@ -246,13 +249,113 @@ fn flush_print_jobs(cfg: &Config, shared: &Rc<RefCell<Shared>>) {
     }
 }
 
-/// Runs the machine for about `slice`; Err on an emulator stop.
-fn run_slice(m: &mut Machine, slice: Duration) -> Result<bool, String> {
+fn outload_path(cfg: &Config) -> std::path::PathBuf {
+    cfg.gvwin_dir.join("OUTLOAD")
+}
+
+fn fingerprint(cfg: &Config, m: &Machine) -> snapshot::Fingerprint {
+    let meta = std::fs::metadata(&cfg.disk_path).ok();
+    snapshot::Fingerprint {
+        real_pages: m.mem.real_pages,
+        virtual_pages: m.mem.virtual_pages,
+        display_pages: m.mem.display_pages,
+        io_pages: m.mem.io_pages,
+        display_type: m.display_type,
+        width: cfg.width as u16,
+        height: cfg.height as u16,
+        disk_len: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        disk_mtime: meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    }
+}
+
+/// SUSPEND ("Exit with Quick Restart"): write OUTLOAD and stop, like GVWMAIN 0x18a98 / 0x7bc.
+/// Returns false (and Pilot gets 1) if the snapshot could not be written.
+fn suspend(cfg: &Config, m: &mut Machine) -> bool {
+    agents(m).disk.flush();
+    let fp = fingerprint(cfg, m);
+    let a = agents(m);
+    let st = snapshot::AgentState { clt: a.display.clt.to_vec(), complemented: a.display.complemented, cursor: a.display.cursor };
+    let path = outload_path(cfg);
+    let res = std::fs::File::create(&path).and_then(|f| {
+        let mut w = std::io::BufWriter::new(f);
+        snapshot::save(m, &fp, &st, &mut w)?;
+        use std::io::Write;
+        w.flush()
+    });
+    match res {
+        Ok(()) => {
+            eprintln!("quick restart: machine saved to {}", path.display());
+            true
+        }
+        Err(e) => {
+            eprintln!("quick restart: {}: {e}", path.display());
+            let _ = std::fs::remove_file(&path);
+            false
+        }
+    }
+}
+
+/// Resume from OUTLOAD if it was made with this configuration and disk; the file is deleted
+/// either way (GVWMAIN 0x18c).
+fn resume(cfg: &Config, m: &mut Machine) -> bool {
+    let path = outload_path(cfg);
+    let Ok(f) = std::fs::File::open(&path) else { return false };
+    let mut r = std::io::BufReader::new(f);
+    let ok = match snapshot::peek_fingerprint(&mut r) {
+        Ok(fp) if fp == fingerprint(cfg, m) => {
+            let f = std::fs::File::open(&path).map_err(|e| e.to_string());
+            match f.and_then(|f| snapshot::restore(m, &mut std::io::BufReader::new(f)).map_err(|e| e.to_string())) {
+                Ok(st) => {
+                    let a = agents(m);
+                    for (i, c) in st.clt.iter().enumerate().take(256) {
+                        a.display.clt[i] = *c;
+                    }
+                    a.display.complemented = st.complemented;
+                    a.display.cursor = st.cursor;
+                    eprintln!("quick restart: resumed from {}", path.display());
+                    true
+                }
+                Err(e) => {
+                    eprintln!("quick restart: {}: {e}; booting", path.display());
+                    false
+                }
+            }
+        }
+        Ok(_) => {
+            eprintln!("quick restart: {} does not match the configuration or the disk; booting", path.display());
+            false
+        }
+        Err(e) => {
+            eprintln!("quick restart: {}: {e}; booting", path.display());
+            false
+        }
+    };
+    let _ = std::fs::remove_file(&path);
+    ok
+}
+
+/// Runs the machine for about `slice`; Ok(false) when GlobalView ended the session (stop
+/// emulator, or a quick-restart snapshot was written); Err on an emulator failure.
+fn run_slice(cfg: &Config, m: &mut Machine, slice: Duration) -> Result<bool, String> {
     let t = Instant::now();
     while t.elapsed() < slice {
         match m.run(200_000) {
             None => {}
             Some(Ex::Stop(StopReason::StopEmulator { .. })) => return Ok(false),
+            Some(Ex::Stop(StopReason::Suspend)) => {
+                if suspend(cfg, m) {
+                    return Ok(false);
+                }
+                // could not save: SUSPEND returns 1 and Pilot continues
+                if m.sp < m.stack.len() {
+                    m.stack[m.sp] = 1;
+                    m.sp += 1;
+                }
+            }
             Some(e) => return Err(format!("emulator stopped: {e:?} (MP {})", m.mp)),
         }
     }
@@ -370,7 +473,7 @@ fn run_headless(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTa
         if scripted && pc >= cmds.len() {
             break;
         }
-        if !run_slice(m, Duration::from_millis(if scripted { 20 } else { 100 }))? {
+        if !run_slice(cfg, m, Duration::from_millis(if scripted { 20 } else { 100 }))? {
             stopped = true;
             break;
         }
@@ -407,7 +510,7 @@ fn run_window(
     let mut frame = 0u64;
     let mut was_active = false;
     while win.is_open() {
-        if !run_slice(m, Duration::from_millis(15))? {
+        if !run_slice(cfg, m, Duration::from_millis(15))? {
             break;
         }
         flush_print_jobs(cfg, shared);

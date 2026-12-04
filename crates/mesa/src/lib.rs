@@ -11,3 +11,4 @@ pub mod esc;
 pub mod ops;
 pub mod boot;
 pub mod agents;
+pub mod snapshot;
