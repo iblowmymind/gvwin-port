@@ -343,6 +343,30 @@ fn run(o: Opts) -> Result<(), String> {
             std::fs::copy(&src, run_dir.join(target)).map_err(|e| format!("{target}: {e}"))?;
         }
     }
+    // the Xerox TrueType fonts (Windows side of GVWin: the help viewer draws with them)
+    let fonts_dir = run_dir.join("FONTS");
+    let mut nfonts = 0;
+    for d in &sources {
+        let Ok(rd) = std::fs::read_dir(d) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_ascii_uppercase();
+            if !(name.starts_with('X') && (name.ends_with(".TT_") || name.ends_with(".TTF"))) {
+                continue;
+            }
+            let data = std::fs::read(e.path()).map_err(|e| e.to_string())?;
+            let data = gvwin::szdd::expand(&data).unwrap_or(data);
+            if data.get(..4) != Some(&[0, 1, 0, 0]) {
+                continue;
+            }
+            std::fs::create_dir_all(&fonts_dir).map_err(|e| e.to_string())?;
+            let stem = name.rsplit_once('.').map(|(a, _)| a).unwrap_or(&name).to_string();
+            std::fs::write(fonts_dir.join(format!("{stem}.TTF")), data).map_err(|e| e.to_string())?;
+            nfonts += 1;
+        }
+    }
+    if nfonts > 0 {
+        eprintln!("{nfonts} Xerox TrueType fonts -> {}", fonts_dir.display());
+    }
     let ini = run_dir.join("GVWIN.INI");
     if !ini.exists() {
         let template = sources.iter().rev().find_map(|d| packdesc::resolve(d, "GVWININI.TEM"));

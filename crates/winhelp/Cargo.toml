@@ -1,0 +1,8 @@
+[package]
+name = "winhelp"
+version = "0.1.0"
+edition = "2021"
+description = "Reader for Windows 3.x Help (.HLP) files, the format of GVWin's on-line help"
+license = "BSD-3-Clause"
+
+[dependencies]

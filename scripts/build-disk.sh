@@ -27,7 +27,7 @@ if [ -z "$cd22" ]; then
   cd22="$out/.work/301E57641_GVWin_2.2.iso"
   [ -f "$cd22" ] || curl -fL -o "$cd22" "$mirror/301E57641_GVWin_2.2.iso"
 fi
-(cd "$here" && cargo build --release --bin gvbuild --bin gvwin)
+(cd "$here" && cargo build --release --bin gvbuild --bin gvwin --bin gvhelp)
 "$here/target/release/gvbuild" --cd "$cd21" --upgrade "$cd22" --lang US \
   --out "$out/GVWIN001.DSK" --work "$out/.work"
 "$here/target/release/gvwin" --dir "$out" --headless --mono --size 1024x768 \
