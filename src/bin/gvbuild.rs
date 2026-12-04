@@ -24,13 +24,15 @@ struct Opts {
     size: u32,
     out: PathBuf,
     work: PathBuf,
+    developer: bool,
+    printer_fonts: bool,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: gvbuild --cd <2.1 iso|iso.gz|dir> [--upgrade <2.2 iso|iso.gz|dir>] [--lang US]\n\
          \t[--packages all|GVWORKS,DSA,...] [--modules all|\"A,B\"] [--size MB (default: maximum, {} MB)]\n\
-         \t[--out GVWIN001.DSK] [--work DIR]",
+         \t[--out GVWIN001.DSK] [--work DIR] [--developer on|off] [--printer-fonts on|off] (both default on)",
         makevol::max_megabytes()
     );
     std::process::exit(2)
@@ -55,6 +57,8 @@ fn parse_args() -> Opts {
         size: makevol::max_megabytes(),
         out: PathBuf::from("GVWIN001.DSK"),
         work: std::env::temp_dir().join("gvbuild"),
+        developer: true,
+        printer_fonts: true,
     };
     let mut i = 0;
     while i < a.len() {
@@ -68,6 +72,8 @@ fn parse_args() -> Opts {
             "--size" => o.size = v.parse().unwrap_or_else(|_| usage()),
             "--out" => o.out = v.into(),
             "--work" => o.work = v.into(),
+            "--printer-fonts" => o.printer_fonts = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+            "--developer" => o.developer = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
             _ => usage(),
         }
         i += 2;
@@ -154,8 +160,35 @@ fn check(step: &str, r: Result<Outcome, String>, nv: &Nativins) -> Result<(), St
     }
 }
 
-fn stage(nv: &mut Nativins, dir: &Path, name: &str) -> Result<u32, String> {
+/// Files changed while staging: WorkstationProfile gets System / Application Loader developer
+/// mode (same byte length, so the serialized file's sizes stay valid).
+struct Patches {
+    developer: bool,
+    work: PathBuf,
+}
+
+fn patched(p: &Path, name: &str, patches: &Patches) -> Result<PathBuf, String> {
+    if patches.developer && name.eq_ignore_ascii_case("1WRKSTAT.PRO") {
+        let mut d = std::fs::read(p).map_err(|e| e.to_string())?;
+        let (from, to) = (b"Developer: FALSE", b"Developer:  TRUE");
+        let mut n = 0;
+        let mut i = 0;
+        while let Some(k) = d[i..].windows(from.len()).position(|w| w == from) {
+            d[i + k..i + k + from.len()].copy_from_slice(to);
+            i += k + from.len();
+            n += 1;
+        }
+        let out = patches.work.join("1WRKSTAT.PRO");
+        std::fs::write(&out, d).map_err(|e| e.to_string())?;
+        eprintln!("  WorkstationProfile: {n} Developer entries set to TRUE");
+        return Ok(out);
+    }
+    Ok(p.to_path_buf())
+}
+
+fn stage(nv: &mut Nativins, dir: &Path, name: &str, patches: &Patches) -> Result<u32, String> {
     let p = packdesc::resolve(dir, name).ok_or(format!("{name} not on the CD ({})", dir.display()))?;
+    let p = patched(&p, name, patches)?;
     nv.map_file(&name.to_ascii_lowercase(), p);
     nv.put_str(&format!("C:\\GVWIN\\{}", name.to_ascii_lowercase())).map_err(|e| format!("{e:?}"))
 }
@@ -167,7 +200,7 @@ fn load_nativins(root: &Path) -> Result<Nativins, String> {
 }
 
 /// One Setup run against the disk: optional new volume + install chunks, boot file, fetches.
-fn session(nv: &mut Nativins, out: &Path, work: &[(PathBuf, Action)], new_disk: Option<(PathBuf, u32)>) -> Result<(), String> {
+fn session(nv: &mut Nativins, out: &Path, work: &[(PathBuf, Action)], new_disk: Option<(PathBuf, u32)>, patches: &Patches) -> Result<(), String> {
     nv.map_file("gvwin001.dsk", out.to_path_buf());
     let dp = nv.put_str("C:\\GVWIN001.DSK").map_err(|e| format!("{e:?}"))?;
     if let Some((base, size)) = new_disk {
@@ -180,7 +213,7 @@ fn session(nv: &mut Nativins, out: &Path, work: &[(PathBuf, Action)], new_disk: 
             let r = nv.call(entry::INSTALL_INIT, dp, 0, 0, 0, &[]);
             check("InstallInit", r, nv)?;
             for (d, f) in &installs {
-                let p = stage(nv, d, f)?;
+                let p = stage(nv, d, f, patches)?;
                 let r = nv.call(entry::INSTALL_FILE, p, 0, 0, 0, &[]);
                 check(&format!("InstallFile {f}"), r, nv)?;
             }
@@ -191,7 +224,7 @@ fn session(nv: &mut Nativins, out: &Path, work: &[(PathBuf, Action)], new_disk: 
             eprintln!("  installed {} chunks", installs.len());
         }
     } else if let Some((d, f)) = work.iter().find_map(|(d, a)| if let Action::BootFile(f) = a { Some((d, f)) } else { None }) {
-        let p = stage(nv, d, f)?;
+        let p = stage(nv, d, f, patches)?;
         let local = nv.alloc(16).map_err(|e| format!("{e:?}"))?;
         let r = nv.call(entry::INSTALL_BOOT_FILE, dp, p, local, 0, &[]);
         check(&format!("InstallBootFile {f}"), r, nv)?;
@@ -202,7 +235,7 @@ fn session(nv: &mut Nativins, out: &Path, work: &[(PathBuf, Action)], new_disk: 
         let r = nv.call(entry::FETCH_INIT, dp, 0, 0, 0, &[]);
         check("FetchInit", r, nv)?;
         for (d, f, rename) in &fetches {
-            let p = stage(nv, d, f)?;
+            let p = stage(nv, d, f, patches)?;
             let n = match rename {
                 Some(n) => nv.put_str(n).map_err(|e| format!("{e:?}"))?,
                 None => 0,
@@ -230,8 +263,31 @@ fn run(o: Opts) -> Result<(), String> {
     let base = packdesc::resolve(gvworks, "GVWBASE.DAT").ok_or("GVWBASE.DAT missing (is this the 2.1 CD?)")?;
     let work = collect_actions(&dirs, &o.modules)?;
     let mut nv = load_nativins(&cd)?;
-    session(&mut nv, &o.out, &work, Some((base, o.size)))?;
+    let patches = Patches { developer: o.developer, work: o.work.clone() };
+    session(&mut nv, &o.out, &work, Some((base, o.size)), &patches)?;
     let mut insns = nv.instructions();
+
+    // printer fonts (Desktop Printing): every serialized file in the font folders of the CD that
+    // no package fetched; they are cataloged afterwards in the Loader's font directory
+    if o.printer_fonts {
+        let mut fonts: Vec<(PathBuf, Action)> = Vec::new();
+        for dir in ["PRNTFONT", "ARABIC", "HEBREW", "CHINJAPN"] {
+            let Some(d) = child(&cd, dir) else { continue };
+            let mut names: Vec<_> = std::fs::read_dir(&d).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
+            names.sort();
+            for p in names {
+                let Ok(data) = std::fs::read(&p) else { continue };
+                let name = p.file_name().unwrap().to_string_lossy().to_string();
+                let fetched = work.iter().any(|(_, a)| packdesc::resolve(&d, &action_file(a)).is_some_and(|q| q == p));
+                if data.len() >= 512 && data[0] == 0x17 && data[1] == 0xee && !fetched {
+                    fonts.push((d.clone(), Action::Fetch(name, None)));
+                }
+            }
+        }
+        eprintln!("printer fonts: {} files", fonts.len());
+        session(&mut nv, &o.out, &fonts, None, &patches)?;
+        insns = nv.instructions();
+    }
 
     // 2.2 upgrade
     if let Some(up) = &o.upgrade {
@@ -241,7 +297,7 @@ fn run(o: Opts) -> Result<(), String> {
         let dirs = package_dirs(&root, &o.packages);
         let work = collect_actions(&dirs, &o.modules)?;
         let mut nv = load_nativins(&root)?;
-        session(&mut nv, &o.out, &work, None)?;
+        session(&mut nv, &o.out, &work, None, &patches)?;
         insns += nv.instructions();
     }
     eprintln!("done: {} ({insns} x86 instructions)", o.out.display());
