@@ -289,46 +289,71 @@ impl NetworkAgent {
 #[derive(Default)]
 pub struct ParallelAgent {
     pub bytes_out: u64,
+    pub job_open: bool,
 }
+/// GVWMAIN 0x8ae8 (call), 0x8624 (init), 0x88b0 (data). The "parallel port" is a printer job
+/// on the host spooler: FCB words 0-1 IOCB chain, 2 interrupt selector, 3 stopAgent,
+/// 4 agentStopped, 5 port availability. IOCB words 0-1 buffer, 2 byte count, 5 kind (0 control,
+/// else data), 6-7 next, 8 status (0 pending, 1 done, 2 failed), 9 bytes transferred. A control
+/// IOCB carries two bytes: 'o' opens a print job, 'c' closes it; data opens a job if needed.
+/// Bytes are taken in Mesa order (high byte of each word first).
 impl ParallelAgent {
     pub fn init(&mut self, m: &mut Machine, f: u32) {
-        wrl(m, f, 0);
-        wr(m, f + 2, 0);
-        wr(m, f + 3, 0);
-        wr(m, f + 4, 0);
-        wr(m, f + 5, 1); // numberOfPorts
+        for i in 0..6 {
+            wr(m, f + i, 0);
+        }
+        wr(m, f + 5, 1);
     }
     pub fn call(&mut self, m: &mut Machine, f: u32, host: &mut dyn Host) {
+        wr(m, f + 4, 0);
         if rd(m, f + 3) != 0 {
             wr(m, f + 4, 1);
             return;
         }
-        wr(m, f + 4, 0);
         let mut iocb = rdl(m, f);
         let mut guard = 0;
-        while iocb != 0 && guard < 1000 {
+        while iocb != 0 && guard < 10_000 {
             guard += 1;
             if rd(m, iocb + 8) == 0 {
                 let buf = rdl(m, iocb);
                 let len = rd(m, iocb + 2) as u32;
-                let port = rd(m, iocb + 3);
-                let mode = rd(m, iocb + 4); // 0 put, 1 get
-                let what = rd(m, iocb + 5); // 0 control, 1 data
-                let mut n = 0;
-                if mode == 0 && what == 1 {
+                let status = if rd(m, iocb + 5) == 0 {
+                    if len == 2 {
+                        match (rd(m, buf) >> 8) as u8 {
+                            b'o' => {
+                                if self.job_open {
+                                    host.print_close();
+                                }
+                                self.job_open = host.print_open();
+                                if self.job_open { 1 } else { 2 }
+                            }
+                            b'c' => {
+                                let ok = self.job_open && host.print_close();
+                                self.job_open = false;
+                                if ok { 1 } else { 2 }
+                            }
+                            _ => 2,
+                        }
+                    } else {
+                        2
+                    }
+                } else {
+                    if !self.job_open {
+                        self.job_open = host.print_open();
+                    }
                     let mut data = Vec::with_capacity(len as usize);
                     for i in 0..len {
                         let w = rd(m, buf + i / 2);
                         data.push(if i & 1 == 0 { (w >> 8) as u8 } else { w as u8 });
                     }
-                    host.parallel_out(port, &data);
-                    self.bytes_out += len as u64;
-                    n = len;
-                } else if mode == 0 {
-                    n = len;
-                }
-                wr(m, iocb + 9, n as u16);
-                wr(m, iocb + 8, 1);
+                    let ok = self.job_open && host.print_data(&data);
+                    if ok {
+                        self.bytes_out += len as u64;
+                    }
+                    wr(m, iocb + 9, if ok { len as u16 } else { 0 });
+                    if ok { 1 } else { 2 }
+                };
+                wr(m, iocb + 8, status);
                 m.raise_interrupt(rd(m, f + 2));
             }
             iocb = rdl(m, iocb + 6);

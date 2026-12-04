@@ -18,8 +18,17 @@ pub trait Host {
     fn warp_mouse(&mut self, _x: i16, _y: i16) {}
     /// Beep at `freq` Hz, 0 = stop.
     fn beep(&mut self, _freq: u16) {}
-    /// Bytes written to the parallel port (the LaserJet desktop-printing path).
-    fn parallel_out(&mut self, _port: u16, _data: &[u8]) {}
+    /// The parallel-port printer path (LaserJet desktop printing): GVWMAIN opens a job on the
+    /// Windows spooler, writes the PCL stream to it and closes it. Return false on failure.
+    fn print_open(&mut self) -> bool {
+        true
+    }
+    fn print_data(&mut self, _data: &[u8]) -> bool {
+        true
+    }
+    fn print_close(&mut self) -> bool {
+        true
+    }
     /// Maintenance panel code.
     fn maintenance_panel(&mut self, _code: u16) {}
 }

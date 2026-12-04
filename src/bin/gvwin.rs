@@ -6,6 +6,7 @@
 use gvwin::frontend::config::Config;
 use gvwin::frontend::display::{self, DisplayKind};
 use gvwin::frontend::keyboard::{pc_key, KeyTable, PcKey};
+use gvwin::frontend::hostprint::{self, PrintMode};
 use gvwin::frontend::png;
 use mesa::agents::{idx, io_region_pages, AgentConfig, DisplayAgent, GuamAgents, Host};
 use mesa::boot::BootDevice;
@@ -19,6 +20,8 @@ use std::time::{Duration, Instant};
 struct Shared {
     mp: u16,
     printer: Vec<u8>,
+    /// completed print jobs (PCL), handed to the host printing path by the main loop
+    jobs: Vec<Vec<u8>>,
 }
 
 struct FrontHost(Rc<RefCell<Shared>>);
@@ -26,8 +29,19 @@ impl Host for FrontHost {
     fn maintenance_panel(&mut self, code: u16) {
         self.0.borrow_mut().mp = code;
     }
-    fn parallel_out(&mut self, _port: u16, data: &[u8]) {
+    fn print_open(&mut self) -> bool {
+        self.0.borrow_mut().printer.clear();
+        true
+    }
+    fn print_data(&mut self, data: &[u8]) -> bool {
         self.0.borrow_mut().printer.extend_from_slice(data);
+        true
+    }
+    fn print_close(&mut self) -> bool {
+        let mut sh = self.0.borrow_mut();
+        let job = std::mem::take(&mut sh.printer);
+        sh.jobs.push(job);
+        true
     }
 }
 
@@ -106,19 +120,34 @@ fn run(cfg: Config) -> Result<(), String> {
         pixels: vec![0; cfg.width * cfg.height],
     };
 
-    let result = if cfg.headless { run_headless(&cfg, &mut m) } else { run_window(&cfg, &mut m, &mut screen, &keys, &shared) };
+    let result = if cfg.headless { run_headless(&cfg, &mut m, &shared) } else { run_window(&cfg, &mut m, &mut screen, &keys, &shared) };
     if let Some(path) = &cfg.screenshot {
         screen.render(&mut m);
         std::fs::write(path, png::encode(&screen.pixels, screen.width, screen.height)).map_err(|e| e.to_string())?;
     }
-    let printed = std::mem::take(&mut shared.borrow_mut().printer);
-    if !printed.is_empty() {
-        let p = cfg.spool_dir.join("parallel.pcl");
-        let _ = std::fs::create_dir_all(&cfg.spool_dir);
-        let _ = std::fs::write(&p, printed);
-        eprintln!("printer output saved to {}", p.display());
-    }
+    flush_print_jobs(&cfg, &shared);
     result
+}
+
+/// Hand completed LaserJet jobs to the host: PCL -> PDF -> spool directory -> print service.
+fn flush_print_jobs(cfg: &Config, shared: &Rc<RefCell<Shared>>) {
+    let jobs = std::mem::take(&mut shared.borrow_mut().jobs);
+    for job in jobs {
+        if std::env::var_os("GVWIN_KEEP_PCL").is_some() {
+            let _ = std::fs::create_dir_all(&cfg.spool_dir);
+            let _ = std::fs::write(cfg.spool_dir.join("last-job.pcl"), &job);
+        }
+        let pdf = pcl2pdf::convert(&job);
+        match hostprint::spool(&pdf, &cfg.spool_dir) {
+            Ok(path) => {
+                eprintln!("print job: {} bytes of PCL -> {}", job.len(), path.display());
+                if let Err(e) = hostprint::deliver(&path, &PrintMode::from_ini(&cfg.print_mode)) {
+                    eprintln!("print: {e}");
+                }
+            }
+            Err(e) => eprintln!("print: {e}"),
+        }
+    }
 }
 
 /// Runs the machine for about `slice`; Err on an emulator stop.
@@ -134,7 +163,7 @@ fn run_slice(m: &mut Machine, slice: Duration) -> Result<bool, String> {
     Ok(true)
 }
 
-fn run_headless(cfg: &Config, m: &mut Machine) -> Result<(), String> {
+fn run_headless(cfg: &Config, m: &mut Machine, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
     let start = Instant::now();
     let end = start + Duration::from_secs(cfg.max_seconds.unwrap_or(60));
     let mut test_keys: Vec<u8> = std::env::var("GVWIN_TEST_KEYS").ok().map(|s| s.split(',').filter_map(|k| k.parse().ok()).collect()).unwrap_or_default();
@@ -148,6 +177,7 @@ fn run_headless(cfg: &Config, m: &mut Machine) -> Result<(), String> {
         if !run_slice(m, Duration::from_millis(100))? {
             break;
         }
+        flush_print_jobs(cfg, shared);
     }
     eprintln!("MP {}", m.mp);
     Ok(())
@@ -170,6 +200,7 @@ fn run_window(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTabl
         if !run_slice(m, Duration::from_millis(15))? {
             break;
         }
+        flush_print_jobs(cfg, shared);
         // input
         if debug && frame % 60 == 0 {
             let kf = agents(m).fcb[idx::KEYBOARD];
