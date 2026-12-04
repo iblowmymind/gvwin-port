@@ -418,6 +418,9 @@ impl Machine {
                 let rp = self.long_at(2);
                 let vp = self.long_at(4);
                 self.sp -= 6;
+                if std::env::var_os("GVWIN_TRACE_MP").is_some() {
+                    eprintln!("MAPDISPLAY vp {vp:#x} rp {rp:#x} total {total} per_block {per_block} @insn {}", self.insns);
+                }
                 self.mem.map_display(vp, rp, total, per_block);
                 Ok(())
             }
