@@ -30,7 +30,7 @@ fn main() {
     for (i, t) in h.topics.iter().enumerate() {
         if only.is_some_and(|o| o != i) { continue; }
         println!("== topic {i} @{:#x} {:?} macros {:?}", t.offset, t.title, t.macros);
-        if only.is_none() && i > 3 { continue; }
+        if only.is_none() && i > 3 && std::env::var_os("ALL").is_none() { continue; }
         for p in &t.paragraphs {
             let mut s = String::new();
             for it in &p.items {
