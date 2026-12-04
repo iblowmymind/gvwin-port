@@ -7,3 +7,5 @@ pub mod page;
 pub mod makevol;
 
 pub use page::{PageStore, RawDisk, PAGE};
+pub mod nativins;
+pub mod x86;

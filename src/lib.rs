@@ -9,6 +9,7 @@
 //! * this crate      – host integration, window/UI, binaries.
 pub mod frontend;
 pub mod iso9660;
+pub mod packdesc;
 pub mod szdd;
 pub use mesa;
 pub use pcl2pdf;
