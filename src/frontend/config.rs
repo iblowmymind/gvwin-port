@@ -1,0 +1,165 @@
+//! Runtime configuration: GVWIN.INI (same keys as the original) + command line.
+//!
+//! Original GVWIN.INI keys honoured: [GVWin] nRealPages, nVirtualPages; [Disk] DiskPath;
+//! [Floppy] BootDrive; [Window] FullScreen, TitleBar, Width, Height; [Display] Mode
+//! (-1/1=like hardware, 0=B&W, 1=16 colour, 2=256 colour); [Network] Network_Type; [Help]
+//! HelpFile, HelpSystemMessageFile; [Tutorial] TutorialCmdLine; [AutoRun] CommandLine*;
+//! [PSPrint] Banner; package registration codes.
+//! Extensions of this port (ignored by the original): [Display] Scale, ColorDepth;
+//! [Window] Width/Height above 1280x1024; [Print] Mode=dialog|direct|file|printer:<name>,
+//! SpoolDir; [Files] Root=<host dir exposed through PC File Access>.
+use super::ini::Ini;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub gvwin_dir: PathBuf,
+    pub ini_path: PathBuf,
+    pub ini: Ini,
+    pub disk_path: PathBuf,
+    pub germ_path: PathBuf,
+    pub real_pages: u32,
+    pub virtual_pages: u32,
+    pub width: usize,
+    pub height: usize,
+    pub color: bool,
+    pub scale: usize,
+    pub fullscreen: bool,
+    pub title_bar: bool,
+    pub network: String,
+    pub floppy_image: Option<PathBuf>,
+    pub boot_switches: String,
+    pub print_mode: String,
+    pub spool_dir: PathBuf,
+    pub help_file: PathBuf,
+    pub help_sysmsg_file: PathBuf,
+    pub headless: bool,
+    pub max_seconds: Option<u64>,
+    pub screenshot: Option<PathBuf>,
+}
+
+fn resolve(dir: &Path, p: &str) -> PathBuf {
+    // Map DOS style "C:\gvwin001.dsk" to the GVWin directory when the drive does not exist.
+    let p = p.trim();
+    let pb = PathBuf::from(p);
+    if pb.exists() || pb.is_absolute() && !p.contains('\\') {
+        return pb;
+    }
+    let name = p.rsplit(['\\', '/']).next().unwrap_or(p);
+    let cand = dir.join(name);
+    if cand.exists() {
+        return cand;
+    }
+    // case-insensitive lookup in dir
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+                return e.path();
+            }
+        }
+    }
+    cand
+}
+
+impl Config {
+    pub fn usage() -> &'static str {
+        "usage: gvwin [options]\n\
+         \t--dir <gvwin-dir>      GVWin directory (contains GVWIN.INI, GVWIN.GRM, KEYBD.DAT, help files)\n\
+         \t--disk <file>          virtual disk (default: [Disk] DiskPath, GVWIN001.DSK)\n\
+         \t--germ <file>          germ (default: GVWIN.GRM in the GVWin dir)\n\
+         \t--size <W>x<H>         workspace size in pixels (any size; original max 1280x1024)\n\
+         \t--color | --mono       display type\n\
+         \t--scale <n>            integer window scaling\n\
+         \t--fullscreen           borderless window covering the screen\n\
+         \t--floppy <img>         1.44MB floppy image\n\
+         \t--switches <s>         Pilot boot switches\n\
+         \t--headless             no window (for scripted installs/tests)\n\
+         \t--seconds <n>          stop after n seconds of emulated time (headless)\n\
+         \t--screenshot <png>     write the final screen to a PNG file\n\
+         \t/l=disk                accepted for compatibility with the original GVWIN.EXE\n"
+    }
+
+    pub fn from_args(args: &[String]) -> Result<Config, String> {
+        let mut dir: Option<PathBuf> = None;
+        let mut disk: Option<PathBuf> = None;
+        let mut germ: Option<PathBuf> = None;
+        let mut size: Option<(usize, usize)> = None;
+        let mut color: Option<bool> = None;
+        let mut scale: Option<usize> = None;
+        let mut fullscreen: Option<bool> = None;
+        let mut floppy = None;
+        let mut switches: Option<String> = None;
+        let mut headless = false;
+        let mut max_seconds = None;
+        let mut screenshot = None;
+        let mut i = 0;
+        let next = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i).cloned().ok_or_else(|| format!("missing value for {}", args[*i - 1]))
+        };
+        while i < args.len() {
+            let a = args[i].as_str();
+            match a {
+                "--dir" => dir = Some(next(&mut i)?.into()),
+                "--disk" => disk = Some(next(&mut i)?.into()),
+                "--germ" => germ = Some(next(&mut i)?.into()),
+                "--size" => {
+                    let v = next(&mut i)?;
+                    let (w, h) = v.split_once(['x', 'X']).ok_or("size must be WxH")?;
+                    size = Some((w.parse().map_err(|_| "bad width")?, h.parse().map_err(|_| "bad height")?));
+                }
+                "--color" => color = Some(true),
+                "--mono" => color = Some(false),
+                "--scale" => scale = Some(next(&mut i)?.parse().map_err(|_| "bad scale")?),
+                "--fullscreen" => fullscreen = Some(true),
+                "--floppy" => floppy = Some(PathBuf::from(next(&mut i)?)),
+                "--switches" => switches = Some(next(&mut i)?),
+                "--headless" => headless = true,
+                "--seconds" => max_seconds = Some(next(&mut i)?.parse().map_err(|_| "bad seconds")?),
+                "--screenshot" => screenshot = Some(PathBuf::from(next(&mut i)?)),
+                "-h" | "--help" => return Err(Self::usage().into()),
+                _ if a.to_ascii_lowercase().starts_with("/l=") => {}
+                _ => return Err(format!("unknown argument {a}\n{}", Self::usage())),
+            }
+            i += 1;
+        }
+        let gvwin_dir = dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let ini_path = resolve(&gvwin_dir, "GVWIN.INI");
+        let ini = Ini::load(&ini_path).unwrap_or_default();
+        let disk_path = disk.unwrap_or_else(|| resolve(&gvwin_dir, ini.get_or("Disk", "DiskPath", "GVWIN001.DSK")));
+        let germ_path = germ.unwrap_or_else(|| resolve(&gvwin_dir, "GVWIN.GRM"));
+        let mode = ini.get_int("Display", "Mode", 2);
+        let ini_color = match ini.get("Display", "ColorDepth") {
+            Some(v) => v.trim() != "1",
+            None => mode != 0,
+        };
+        let w = ini.get_int("Window", "Width", 1152).max(64) as usize;
+        let h = ini.get_int("Window", "Height", 864).max(64) as usize;
+        let (width, height) = size.unwrap_or((w, h));
+        Ok(Config {
+            real_pages: ini.get_int("GVWin", "nRealPages", 8192).clamp(256, 65536) as u32,
+            virtual_pages: ini.get_int("GVWin", "nVirtualPages", 65536).clamp(256, 1 << 22) as u32,
+            width: (width + 15) & !15,
+            height,
+            color: color.unwrap_or(ini_color),
+            scale: scale.unwrap_or(ini.get_int("Display", "Scale", 1).max(1) as usize),
+            fullscreen: fullscreen.unwrap_or(ini.get_bool("Window", "FullScreen", false)),
+            title_bar: ini.get_bool("Window", "TitleBar", true),
+            network: ini.get_or("Network", "Network_Type", "None").to_string(),
+            floppy_image: floppy,
+            boot_switches: switches.unwrap_or_default(),
+            print_mode: ini.get_or("Print", "Mode", "dialog").to_string(),
+            spool_dir: ini.get("Print", "SpoolDir").map(PathBuf::from).unwrap_or_else(|| gvwin_dir.join("SPOOL")),
+            help_file: resolve(&gvwin_dir, ini.get_or("Help", "HelpFile", "gvwin.hlp")),
+            help_sysmsg_file: resolve(&gvwin_dir, ini.get_or("Help", "HelpSystemMessageFile", "gvsysmsg.hlp")),
+            headless,
+            max_seconds,
+            screenshot,
+            gvwin_dir,
+            ini_path,
+            disk_path,
+            germ_path,
+            ini,
+        })
+    }
+}
