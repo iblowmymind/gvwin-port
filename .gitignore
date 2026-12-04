@@ -4,3 +4,4 @@
 *.dsk
 *.iso
 *.iso.gz
+*.whl
