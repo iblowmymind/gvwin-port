@@ -1,0 +1,38 @@
+# gvwin input script run by build-disk.sh on a fresh disk (1024x768 monochrome workspace):
+# log on once (creates the workspace), catalog the printer fonts in the Font Loader
+# (Loader > Show Printer Fonts > Edit Font Directory > Save Font Directory), log off with Exit.
+wait-mp 8000
+sleep 10
+click 672 459            # Name field
+type gvwin
+click 672 490            # Password field
+type gvwin
+click 791 371            # Start
+sleep 30                 # "Cannot find your home File Service": Start again for a local workspace
+click 791 371
+sleep 60
+wait-quiet 30            # first logon: workspace creation, applications start
+dclick 978 720           # Directory icon
+sleep 15
+dclick 17 91             # Workstation
+sleep 15
+dclick 17 157            # Loader
+sleep 30
+press 673 33             # Loader window menu
+release 612 77           # Show Printer Fonts
+sleep 30
+click 435 33             # Edit Font Directory
+sleep 15
+click 555 33             # Save Font Directory
+sleep 30                 # "Saving font directory... done", then "Processing fonts ..."
+shot fonts-processing.png
+wait-change 20 2 600 14  # the status line changes when font cataloging is complete
+sleep 10
+shot fonts-done.png
+press 867 11             # desktop menu
+release 702 71           # End Session
+sleep 15
+click 569 415            # At Logoff: EXIT
+sleep 2
+click 741 371            # Start
+wait-exit

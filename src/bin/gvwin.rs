@@ -149,7 +149,7 @@ fn run(cfg: Config) -> Result<(), String> {
     };
 
     let result = if cfg.headless {
-        run_headless(&cfg, &mut m, &shared)
+        run_headless(&cfg, &mut m, &mut screen, &keys, &shared)
     } else {
         run_window(&cfg, &mut m, &mut screen, &keys, &shared)
     };
@@ -203,26 +203,117 @@ fn run_slice(m: &mut Machine, slice: Duration) -> Result<bool, String> {
     Ok(true)
 }
 
-fn run_headless(cfg: &Config, m: &mut Machine, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
+fn push_key(m: &mut Machine, keys: &KeyTable, k: PcKey, down: bool) {
+    if let Some((key, _)) = keys.lookup(k) {
+        agents(m).keyboard.push(key, down);
+    }
+}
+
+fn run_headless(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTable, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
+    use gvwin::frontend::script::{self, Cmd};
     let start = Instant::now();
     let end = start + Duration::from_secs(cfg.max_seconds.unwrap_or(60));
+    let cmds = match &cfg.script {
+        Some(p) => script::parse(&std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?)?,
+        None => Vec::new(),
+    };
+    let scripted = !cmds.is_empty();
+    let mut pc = 0usize;
+    let mut until = Instant::now();
     let mut test_keys: Vec<u8> = std::env::var("GVWIN_TEST_KEYS")
         .ok()
         .map(|s| s.split(',').filter_map(|k| k.parse().ok()).collect())
         .unwrap_or_default();
+    let mut stopped = false;
+    let mut last_writes = (0u64, Instant::now());
+    let mut region: Option<Vec<u32>> = None;
+    let mut last_check = Instant::now();
     while Instant::now() < end {
+        let w = agents(m).disk.writes;
+        if w != last_writes.0 {
+            last_writes = (w, Instant::now());
+        }
         if !test_keys.is_empty() && start.elapsed() > Duration::from_secs(20) {
             for k in test_keys.drain(..) {
                 agents(m).keyboard.push(k, true);
                 agents(m).keyboard.push(k, false);
             }
         }
-        if !run_slice(m, Duration::from_millis(100))? {
+        // script: run commands until one has to wait
+        while scripted && pc < cmds.len() && Instant::now() >= until && agents(m).keyboard.pending() == 0 {
+            match &cmds[pc] {
+                Cmd::WaitMp(c) => {
+                    if m.mp != *c {
+                        break;
+                    }
+                }
+                Cmd::Sleep(s) => until = Instant::now() + Duration::from_secs_f64(*s),
+                Cmd::Move(x, y) => agents(m).mouse.pointer(*x, *y),
+                Cmd::Button(b, down) => push_key(m, keys, PcKey { vk: [0, 1, 2, 0, 4][*b as usize], scan: 0, extended: false }, *down),
+                Cmd::Type(t) => {
+                    for c in t.chars() {
+                        if let Some((k, shift)) = script::char_key(c) {
+                            let sh = script::named_key("shift").unwrap();
+                            if shift {
+                                push_key(m, keys, sh, true);
+                            }
+                            push_key(m, keys, k, true);
+                            push_key(m, keys, k, false);
+                            if shift {
+                                push_key(m, keys, sh, false);
+                            }
+                        }
+                    }
+                }
+                Cmd::Key(k, down) => push_key(m, keys, *k, *down),
+                Cmd::Shot(f) => {
+                    screen.render(m);
+                    std::fs::write(f, png::encode(&screen.pixels, screen.width, screen.height)).map_err(|e| e.to_string())?;
+                }
+                Cmd::WaitExit => break,
+                Cmd::WaitChange(x, y, w, h) => {
+                    if last_check.elapsed() < Duration::from_secs(2) && region.is_some() {
+                        break;
+                    }
+                    last_check = Instant::now();
+                    screen.render(m);
+                    let mut cur = Vec::new();
+                    for yy in *y..(*y + *h) {
+                        for xx in *x..(*x + *w) {
+                            cur.push(screen.pixels.get(yy as usize * screen.width + xx as usize).copied().unwrap_or(0));
+                        }
+                    }
+                    match &region {
+                        None => {
+                            region = Some(cur);
+                            break;
+                        }
+                        Some(r) if *r == cur => break,
+                        _ => region = None,
+                    }
+                }
+                Cmd::WaitQuiet(s) => {
+                    if last_writes.1.elapsed() < Duration::from_secs_f64(*s) {
+                        break;
+                    }
+                }
+            }
+            eprintln!("script: {:?}", cmds[pc]);
+            pc += 1;
+        }
+        if scripted && pc >= cmds.len() {
+            break;
+        }
+        if !run_slice(m, Duration::from_millis(if scripted { 20 } else { 100 }))? {
+            stopped = true;
             break;
         }
         flush_print_jobs(cfg, shared);
     }
     eprintln!("MP {}", m.mp);
+    if scripted && pc < cmds.len() && !(stopped && cmds[pc] == Cmd::WaitExit) {
+        return Err(format!("script stopped at step {} ({:?}) after {:?}", pc, cmds[pc], start.elapsed()));
+    }
     Ok(())
 }
 

@@ -300,6 +300,53 @@ fn run(o: Opts) -> Result<(), String> {
         session(&mut nv, &o.out, &work, None, &patches)?;
         insns += nv.instructions();
     }
+    // the files GVWMAIN needs next to the disk (2.2 versions override 2.1)
+    let run_dir = o.out.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).unwrap_or(Path::new(".")).to_path_buf();
+    let mut sources = vec![cd.clone()];
+    if let Some(up) = &o.upgrade {
+        let cd2 = stage_cd(up, &o.work)?;
+        if let Some(r) = child(&cd2, &o.lang) {
+            sources.push(r);
+        }
+    }
+    for (name, target) in [
+        ("GVWIN.GRM", "GVWIN.GRM"),
+        ("KEYBD.DAT", "KEYBD.DAT"),
+        ("GVWIN.HLP", "GVWIN.HLP"),
+        ("GVSYSMSG.HLP", "GVSYSMSG.HLP"),
+        ("TIMEZONE.TXT", "TIMEZONE.TXT"),
+    ] {
+        if let Some(src) = sources.iter().rev().find_map(|d| packdesc::resolve(d, name)) {
+            std::fs::copy(&src, run_dir.join(target)).map_err(|e| format!("{target}: {e}"))?;
+        }
+    }
+    let ini = run_dir.join("GVWIN.INI");
+    if !ini.exists() {
+        let template = sources.iter().rev().find_map(|d| packdesc::resolve(d, "GVWININI.TEM"));
+        let mut text = match template {
+            Some(t) => String::from_utf8_lossy(&std::fs::read(t).map_err(|e| e.to_string())?).replace('\r', ""),
+            None => String::from("[GVWin]\nnRealPages=8192\nnVirtualPages=65536\n\n[Window]\nWorkspaceWidth=1024\nWorkspaceHeight=768\n\n[Display]\nMode=2\n\n[Disk]\nDiskPath=C:\\gvwin001.dsk\n"),
+        };
+        let disk_name = o.out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or("GVWIN001.DSK".into());
+        text = text
+            .lines()
+            .map(|l| {
+                let t = l.trim_start();
+                if t.to_ascii_lowercase().starts_with("diskpath=") {
+                    format!("DiskPath={disk_name}")
+                } else if t.to_ascii_lowercase().starts_with("mode=") {
+                    "Mode=2".to_string()
+                } else if t.to_ascii_lowercase().starts_with("fullscreen=") {
+                    "FullScreen=FALSE".to_string()
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&ini, text + "\n").map_err(|e| e.to_string())?;
+    }
+    eprintln!("run directory: {}", run_dir.display());
     eprintln!("done: {} ({insns} x86 instructions)", o.out.display());
     Ok(())
 }

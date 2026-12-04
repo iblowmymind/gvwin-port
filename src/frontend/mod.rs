@@ -4,3 +4,4 @@ pub mod hostprint;
 pub mod ini;
 pub mod keyboard;
 pub mod png;
+pub mod script;

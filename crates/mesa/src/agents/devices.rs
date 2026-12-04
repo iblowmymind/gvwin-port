@@ -425,6 +425,10 @@ impl KeyboardAgent {
             }
         }
     }
+    /// Transitions not yet applied.
+    pub fn pending(&self) -> usize {
+        self.queue.len()
+    }
     pub fn release_all(&mut self) {
         self.queue.clear();
         self.keys = [0xFFFF; 7];
