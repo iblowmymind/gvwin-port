@@ -82,6 +82,7 @@ fn run_help(req: HelpRequest) -> bool {
 impl Host for FrontHost {
     fn stream_service(&mut self, server: u32) -> Option<Box<dyn StreamService>> {
         match server {
+            hostsvc::server::CUTPASTE => Some(Box::new(hostsvc::cutpaste::CutPasteService::new(Box::new(hostsvc::cutpaste::HostClipboard)))),
             hostsvc::server::WINDOW => Some(Box::new(WindowService::new(self.0.borrow().win.clone()))),
             hostsvc::server::HELP => Some(Box::new(HelpService::new(
                 self.1.help_file.clone(),

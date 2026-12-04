@@ -57,7 +57,7 @@ fn wmf_picture(wmf: &[u8], w_himetric: u16, h_himetric: u16) -> Option<Picture> 
         }
         let rec = wmf.get(p + 6..(p + size).min(wmf.len()))?;
         if func == 0x0f43 && rec.len() > 22 + 40 {
-            if let Some(dib) = dib(&rec[22..]) {
+            if let Some(dib) = decode_dib(&rec[22..]) {
                 // a pasted screen shot: shown at its own resolution, which reads better than
                 // WinHelp's scaling to the metafile's physical size
                 if std::env::var_os("GVHELP_SCALE_METAFILES").is_none() {
@@ -80,7 +80,7 @@ fn wmf_picture(wmf: &[u8], w_himetric: u16, h_himetric: u16) -> Option<Picture> 
 }
 
 /// A packed DIB (BITMAPINFOHEADER, colour table, bottom-up rows).
-fn dib(b: &[u8]) -> Option<Picture> {
+pub fn decode_dib(b: &[u8]) -> Option<Picture> {
     let rd32 = |o: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?)) };
     let hsize = rd32(0)? as usize;
     let width = rd32(4)? as i32;

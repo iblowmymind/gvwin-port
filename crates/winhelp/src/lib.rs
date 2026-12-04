@@ -877,6 +877,11 @@ impl HlpFile {
     }
 }
 
+/// Unicode text to the Windows ANSI code page (cp1252); unmappable characters become '?'.
+pub fn to_ansi(s: &str) -> Vec<u8> {
+    s.chars().map(unicode_to_ansi).collect()
+}
+
 fn unicode_to_ansi(c: char) -> u8 {
     let u = c as u32;
     if u < 0x80 || (0xa0..0x100).contains(&u) {
