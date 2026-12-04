@@ -47,7 +47,11 @@ impl Ini {
     }
 
     fn section_index_or_insert(&mut self, name: &str) -> usize {
-        if let Some(i) = self.sections.iter().position(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        if let Some(i) = self
+            .sections
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
             return i;
         }
         self.sections.push((name.to_string(), Vec::new()));
@@ -69,11 +73,16 @@ impl Ini {
     }
 
     pub fn get_int(&self, section: &str, key: &str, default: i64) -> i64 {
-        self.get(section, key).and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+        self.get(section, key)
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default)
     }
 
     pub fn get_bool(&self, section: &str, key: &str, default: bool) -> bool {
-        match self.get(section, key).map(|v| v.trim().to_ascii_uppercase()) {
+        match self
+            .get(section, key)
+            .map(|v| v.trim().to_ascii_uppercase())
+        {
             Some(v) if v == "TRUE" || v == "1" || v == "YES" || v == "ON" => true,
             Some(v) if v == "FALSE" || v == "0" || v == "NO" || v == "OFF" => false,
             _ => default,
@@ -93,7 +102,11 @@ impl Ini {
         self.sections
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(section))
-            .map(|(_, kv)| kv.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect())
+            .map(|(_, kv)| {
+                kv.iter()
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 

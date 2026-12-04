@@ -5,8 +5,8 @@
 //! keyboard/mouse agents through KEYBD.DAT, and the Pilot cursor is drawn at the host pointer.
 use gvwin::frontend::config::Config;
 use gvwin::frontend::display::{self, DisplayKind};
-use gvwin::frontend::keyboard::{pc_key, KeyTable, PcKey};
 use gvwin::frontend::hostprint::{self, PrintMode};
+use gvwin::frontend::keyboard::{pc_key, KeyTable, PcKey};
 use gvwin::frontend::png;
 use mesa::agents::{idx, io_region_pages, AgentConfig, DisplayAgent, GuamAgents, Host};
 use mesa::boot::BootDevice;
@@ -46,7 +46,12 @@ impl Host for FrontHost {
 }
 
 fn agents(m: &mut Machine) -> &mut GuamAgents {
-    m.agents.as_mut().unwrap().as_any().downcast_mut::<GuamAgents>().unwrap()
+    m.agents
+        .as_mut()
+        .unwrap()
+        .as_any()
+        .downcast_mut::<GuamAgents>()
+        .unwrap()
 }
 
 struct Screen {
@@ -64,9 +69,26 @@ impl Screen {
         let stride = a.display.words_per_line();
         let (lut, invert, cursor) = (a.display.clt, a.display.complemented, a.display.cursor);
         let (cx, cy) = (a.mouse.host_x as i32, a.mouse.host_y as i32);
-        display::convert(self.kind, self.width, self.height, stride, &self.words, &lut, invert, &mut self.pixels);
+        display::convert(
+            self.kind,
+            self.width,
+            self.height,
+            stride,
+            &self.words,
+            &lut,
+            invert,
+            &mut self.pixels,
+        );
         let ink = if invert { 0xFFFFFF } else { 0x000000 };
-        display::draw_cursor(&mut self.pixels, self.width, self.height, &cursor, cx, cy, ink);
+        display::draw_cursor(
+            &mut self.pixels,
+            self.width,
+            self.height,
+            &cursor,
+            cx,
+            cy,
+            ink,
+        );
     }
 }
 
@@ -86,13 +108,19 @@ fn main() {
 }
 
 fn run(cfg: Config) -> Result<(), String> {
-    let germ = std::fs::read(&cfg.germ_path).map_err(|e| format!("{}: {e}", cfg.germ_path.display()))?;
+    let germ =
+        std::fs::read(&cfg.germ_path).map_err(|e| format!("{}: {e}", cfg.germ_path.display()))?;
     // [Display] Mode 1 (four bit planes) is shown in byte colour, a superset (the planar
     // COLORBLT is not implemented)
     let display_type: u16 = if cfg.color { 2 } else { 0 };
     let (w, h) = (cfg.width as u16, cfg.height as u16);
     let dpages = DisplayAgent::pages_for(display_type, w, h);
-    let mut m = Machine::new(Memory::new(cfg.real_pages, cfg.virtual_pages, dpages, io_region_pages()));
+    let mut m = Machine::new(Memory::new(
+        cfg.real_pages,
+        cfg.virtual_pages,
+        dpages,
+        io_region_pages(),
+    ));
     let shared = Rc::new(RefCell::new(Shared::default()));
     let acfg = AgentConfig {
         disk_path: cfg.disk_path.clone(),
@@ -120,10 +148,18 @@ fn run(cfg: Config) -> Result<(), String> {
         pixels: vec![0; cfg.width * cfg.height],
     };
 
-    let result = if cfg.headless { run_headless(&cfg, &mut m, &shared) } else { run_window(&cfg, &mut m, &mut screen, &keys, &shared) };
+    let result = if cfg.headless {
+        run_headless(&cfg, &mut m, &shared)
+    } else {
+        run_window(&cfg, &mut m, &mut screen, &keys, &shared)
+    };
     if let Some(path) = &cfg.screenshot {
         screen.render(&mut m);
-        std::fs::write(path, png::encode(&screen.pixels, screen.width, screen.height)).map_err(|e| e.to_string())?;
+        std::fs::write(
+            path,
+            png::encode(&screen.pixels, screen.width, screen.height),
+        )
+        .map_err(|e| e.to_string())?;
     }
     flush_print_jobs(&cfg, &shared);
     result
@@ -140,7 +176,11 @@ fn flush_print_jobs(cfg: &Config, shared: &Rc<RefCell<Shared>>) {
         let pdf = pcl2pdf::convert(&job);
         match hostprint::spool(&pdf, &cfg.spool_dir) {
             Ok(path) => {
-                eprintln!("print job: {} bytes of PCL -> {}", job.len(), path.display());
+                eprintln!(
+                    "print job: {} bytes of PCL -> {}",
+                    job.len(),
+                    path.display()
+                );
                 if let Err(e) = hostprint::deliver(&path, &PrintMode::from_ini(&cfg.print_mode)) {
                     eprintln!("print: {e}");
                 }
@@ -166,7 +206,10 @@ fn run_slice(m: &mut Machine, slice: Duration) -> Result<bool, String> {
 fn run_headless(cfg: &Config, m: &mut Machine, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
     let start = Instant::now();
     let end = start + Duration::from_secs(cfg.max_seconds.unwrap_or(60));
-    let mut test_keys: Vec<u8> = std::env::var("GVWIN_TEST_KEYS").ok().map(|s| s.split(',').filter_map(|k| k.parse().ok()).collect()).unwrap_or_default();
+    let mut test_keys: Vec<u8> = std::env::var("GVWIN_TEST_KEYS")
+        .ok()
+        .map(|s| s.split(',').filter_map(|k| k.parse().ok()).collect())
+        .unwrap_or_default();
     while Instant::now() < end {
         if !test_keys.is_empty() && start.elapsed() > Duration::from_secs(20) {
             for k in test_keys.drain(..) {
@@ -183,11 +226,21 @@ fn run_headless(cfg: &Config, m: &mut Machine, shared: &Rc<RefCell<Shared>>) -> 
     Ok(())
 }
 
-fn run_window(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTable, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
+fn run_window(
+    cfg: &Config,
+    m: &mut Machine,
+    screen: &mut Screen,
+    keys: &KeyTable,
+    shared: &Rc<RefCell<Shared>>,
+) -> Result<(), String> {
     use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
     let scale = cfg.scale.max(1);
-    let opts = WindowOptions { borderless: cfg.fullscreen || !cfg.title_bar, ..WindowOptions::default() };
-    let mut win = Window::new("GlobalView", cfg.width * scale, cfg.height * scale, opts).map_err(|e| e.to_string())?;
+    let opts = WindowOptions {
+        borderless: cfg.fullscreen || !cfg.title_bar,
+        ..WindowOptions::default()
+    };
+    let mut win = Window::new("GlobalView", cfg.width * scale, cfg.height * scale, opts)
+        .map_err(|e| e.to_string())?;
     win.set_cursor_visibility(false);
     let mut scaled = Vec::new();
     let mut toggled = std::collections::HashSet::new();
@@ -205,17 +258,37 @@ fn run_window(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTabl
         if debug && frame % 60 == 0 {
             let kf = agents(m).fcb[idx::KEYBOARD];
             let kw: Vec<u16> = (0..7).map(|i| m.mem.peek(kf + i).unwrap_or(0)).collect();
-            eprintln!("frame {frame} mouse {:?} keys {:?} kbd {:04x?} mp {} insns {}", win.get_mouse_pos(MouseMode::Clamp), win.get_keys(), kw, m.mp, m.insns);
+            eprintln!(
+                "frame {frame} mouse {:?} keys {:?} kbd {:04x?} mp {} insns {}",
+                win.get_mouse_pos(MouseMode::Clamp),
+                win.get_keys(),
+                kw,
+                m.mp,
+                m.insns
+            );
         }
         frame += 1;
         if let Some((x, y)) = win.get_mouse_pos(MouseMode::Clamp) {
-            agents(m).mouse.pointer((x as usize / scale) as i16, (y as usize / scale) as i16);
+            agents(m)
+                .mouse
+                .pointer((x as usize / scale) as i16, (y as usize / scale) as i16);
         }
-        for (i, (b, vk)) in [(MouseButton::Left, 1u8), (MouseButton::Right, 2), (MouseButton::Middle, 4)].into_iter().enumerate() {
+        for (i, (b, vk)) in [
+            (MouseButton::Left, 1u8),
+            (MouseButton::Right, 2),
+            (MouseButton::Middle, 4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let down = win.get_mouse_down(b);
             if down != buttons[i] {
                 buttons[i] = down;
-                let k = PcKey { vk: vk as i32, scan: 0, extended: false };
+                let k = PcKey {
+                    vk: vk as i32,
+                    scan: 0,
+                    extended: false,
+                };
                 if let Some((key, _)) = keys.lookup(k) {
                     if debug {
                         eprintln!("button vk {vk} -> key {key} down={down}");
@@ -224,14 +297,23 @@ fn run_window(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTabl
                 }
             }
         }
-        let mut events: Vec<(Key, bool)> = win.get_keys_pressed(KeyRepeat::No).into_iter().map(|k| (k, true)).collect();
+        let mut events: Vec<(Key, bool)> = win
+            .get_keys_pressed(KeyRepeat::No)
+            .into_iter()
+            .map(|k| (k, true))
+            .collect();
         events.extend(win.get_keys_released().into_iter().map(|k| (k, false)));
         for (k, down) in events {
             if debug {
-                eprintln!("key {k:?} down={down} -> {:?}", pc_key(k).and_then(|p| keys.lookup(p)));
+                eprintln!(
+                    "key {k:?} down={down} -> {:?}",
+                    pc_key(k).and_then(|p| keys.lookup(p))
+                );
             }
             let Some(pk) = pc_key(k) else { continue };
-            let Some((key, toggle)) = keys.lookup(pk) else { continue };
+            let Some((key, toggle)) = keys.lookup(pk) else {
+                continue;
+            };
             if toggle {
                 // GVWMAIN reports a toggle key as held while its lock state is on
                 if down {
@@ -251,7 +333,11 @@ fn run_window(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTabl
             agents(m).keyboard.release_all();
             for (i, b) in buttons.iter_mut().enumerate() {
                 if std::mem::take(b) {
-                    let k = PcKey { vk: [1, 2, 4][i], scan: 0, extended: false };
+                    let k = PcKey {
+                        vk: [1, 2, 4][i],
+                        scan: 0,
+                        extended: false,
+                    };
                     if let Some((key, _)) = keys.lookup(k) {
                         agents(m).keyboard.push(key, false);
                     }
@@ -261,13 +347,24 @@ fn run_window(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTabl
         was_active = active;
         // display
         screen.render(m);
-        display::upscale(&screen.pixels, screen.width, screen.height, scale, &mut scaled);
-        win.update_with_buffer(&scaled, screen.width * scale, screen.height * scale).map_err(|e| e.to_string())?;
+        display::upscale(
+            &screen.pixels,
+            screen.width,
+            screen.height,
+            scale,
+            &mut scaled,
+        );
+        win.update_with_buffer(&scaled, screen.width * scale, screen.height * scale)
+            .map_err(|e| e.to_string())?;
         let mp = shared.borrow().mp;
         if mp != last_mp {
             last_mp = mp;
-            win.set_title(&if mp >= 8000 { "GlobalView".to_string() } else { format!("GlobalView - {mp:04}") });
+            win.set_title(&if mp >= 8000 {
+                "GlobalView".to_string()
+            } else {
+                format!("GlobalView - {mp:04}")
+            });
         }
     }
-        Ok(())
+    Ok(())
 }

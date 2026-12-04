@@ -19,6 +19,8 @@ pub struct Module {
 pub enum Action {
     Install(String),
     Fetch(String, Option<String>),
+    /// `Fetch User <file>`: a new boot file (InstallBootFile on an existing disk)
+    BootFile(String),
 }
 
 impl Module {
@@ -33,6 +35,8 @@ impl Module {
                 out.push(Action::Install(t[1].to_string()));
             } else if t.len() >= 3 && t[0] == "Data" && t[1] == "User" {
                 out.push(Action::Fetch(t[2].to_string(), None));
+            } else if t.len() == 3 && t[0] == "Fetch" && t[1] == "User" {
+                out.push(Action::BootFile(t[2].to_string()));
             } else if t.len() >= 5 && t[0] == "DecodeRename" && t[1] == "Fetch" && t[2] == "User" {
                 out.push(Action::Fetch(t[3].to_string(), Some(t[4..].join(" "))));
             }
@@ -77,7 +81,12 @@ pub fn resolve(dir: &Path, name: &str) -> Option<PathBuf> {
     let entries: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
         .ok()?
         .flatten()
-        .map(|e| (e.file_name().to_string_lossy().to_ascii_uppercase(), e.path()))
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().to_ascii_uppercase(),
+                e.path(),
+            )
+        })
         .collect();
     let find = |n: &str| entries.iter().find(|(f, _)| f == n).map(|(_, p)| p.clone());
     let n = name.to_ascii_uppercase();

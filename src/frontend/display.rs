@@ -57,7 +57,11 @@ pub fn convert(
     invert: bool,
     out: &mut [u32],
 ) {
-    let (black, white) = if invert { (0xFFFFFF, 0x000000) } else { (0x000000, 0xFFFFFF) };
+    let (black, white) = if invert {
+        (0xFFFFFF, 0x000000)
+    } else {
+        (0x000000, 0xFFFFFF)
+    };
     for y in 0..height {
         let base = y * stride * 2;
         let dst = &mut out[y * width..(y + 1) * width];
@@ -65,7 +69,11 @@ pub fn convert(
             DisplayKind::Monochrome => {
                 for (x, px) in dst.iter_mut().enumerate() {
                     let b = byte_at(words, base + x / 8);
-                    *px = if (b >> (7 - (x & 7))) & 1 != 0 { black } else { white };
+                    *px = if (b >> (7 - (x & 7))) & 1 != 0 {
+                        black
+                    } else {
+                        white
+                    };
                 }
             }
             DisplayKind::Color4 => {
@@ -86,7 +94,15 @@ pub fn convert(
 
 /// Draw the 16x16 Pilot cursor (MSB = leftmost pixel, 1 = ink) with its top-left corner at
 /// (x, y), as GVWMAIN's Windows cursor with hot spot (0, 0) appears.
-pub fn draw_cursor(out: &mut [u32], width: usize, height: usize, pattern: &[u16; 16], x: i32, y: i32, ink: u32) {
+pub fn draw_cursor(
+    out: &mut [u32],
+    width: usize,
+    height: usize,
+    pattern: &[u16; 16],
+    x: i32,
+    y: i32,
+    ink: u32,
+) {
     for (row, &bits) in pattern.iter().enumerate() {
         let py = y + row as i32;
         if py < 0 || py >= height as i32 {
@@ -137,15 +153,42 @@ mod tests {
         lut[2] = 0x445566;
         // bytes 0x80, 0x01: pixel 0 and pixel 15 black
         let mut out = vec![0; 16];
-        convert(DisplayKind::Monochrome, 16, 1, 1, &[0x0180], &lut, false, &mut out);
+        convert(
+            DisplayKind::Monochrome,
+            16,
+            1,
+            1,
+            &[0x0180],
+            &lut,
+            false,
+            &mut out,
+        );
         assert_eq!(out[0], 0);
         assert_eq!(out[1], 0xFFFFFF);
         assert_eq!(out[15], 0);
         let mut out = vec![0; 3];
-        convert(DisplayKind::Color8, 3, 1, 2, &[0x0201, 0x0002], &lut, false, &mut out);
+        convert(
+            DisplayKind::Color8,
+            3,
+            1,
+            2,
+            &[0x0201, 0x0002],
+            &lut,
+            false,
+            &mut out,
+        );
         assert_eq!(out, vec![0x112233, 0x445566, 0x445566]);
         let mut out = vec![0; 4];
-        convert(DisplayKind::Color4, 4, 1, 1, &[0x2012], &lut, false, &mut out);
+        convert(
+            DisplayKind::Color4,
+            4,
+            1,
+            1,
+            &[0x2012],
+            &lut,
+            false,
+            &mut out,
+        );
         assert_eq!(out, vec![0x112233, 0x445566, 0x445566, 0]);
         let mut big = Vec::new();
         upscale(&[1, 2], 2, 1, 2, &mut big);

@@ -31,8 +31,14 @@ impl PrintMode {
 /// Write the PDF into `spool_dir` with a unique name and return its path.
 pub fn spool(pdf: &[u8], spool_dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(spool_dir)?;
-    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let p = spool_dir.join(format!("gvwin-print-{}-{:03}.pdf", ts.as_secs(), ts.subsec_millis()));
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let p = spool_dir.join(format!(
+        "gvwin-print-{}-{:03}.pdf",
+        ts.as_secs(),
+        ts.subsec_millis()
+    ));
     std::fs::write(&p, pdf)?;
     Ok(p)
 }
@@ -41,7 +47,9 @@ pub fn spool(pdf: &[u8], spool_dir: &Path) -> std::io::Result<PathBuf> {
 pub fn deliver(pdf_path: &Path, mode: &PrintMode) -> Result<(), String> {
     let p = pdf_path.to_string_lossy().to_string();
     let run = |cmd: &mut Command| -> Result<(), String> {
-        cmd.spawn().map(|_| ()).map_err(|e| format!("{:?}: {e}", cmd))
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("{:?}: {e}", cmd))
     };
     match mode {
         PrintMode::FileOnly => Ok(()),
@@ -49,7 +57,9 @@ pub fn deliver(pdf_path: &Path, mode: &PrintMode) -> Result<(), String> {
             if cfg!(windows) {
                 // The shell "printto"/"print" verbs of the registered PDF handler.
                 let script = match printer {
-                    Some(pr) => format!("Start-Process -FilePath '{p}' -Verb PrintTo -ArgumentList '\"{pr}\"'"),
+                    Some(pr) => format!(
+                        "Start-Process -FilePath '{p}' -Verb PrintTo -ArgumentList '\"{pr}\"'"
+                    ),
                     None => format!("Start-Process -FilePath '{p}' -Verb Print"),
                 };
                 run(Command::new("powershell").args(["-NoProfile", "-Command", &script]))

@@ -106,7 +106,9 @@ impl Config {
         let mut i = 0;
         let next = |i: &mut usize| -> Result<String, String> {
             *i += 1;
-            args.get(*i).cloned().ok_or_else(|| format!("missing value for {}", args[*i - 1]))
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {}", args[*i - 1]))
         };
         while i < args.len() {
             let a = args[i].as_str();
@@ -117,7 +119,10 @@ impl Config {
                 "--size" => {
                     let v = next(&mut i)?;
                     let (w, h) = v.split_once(['x', 'X']).ok_or("size must be WxH")?;
-                    size = Some((w.parse().map_err(|_| "bad width")?, h.parse().map_err(|_| "bad height")?));
+                    size = Some((
+                        w.parse().map_err(|_| "bad width")?,
+                        h.parse().map_err(|_| "bad height")?,
+                    ));
                 }
                 "--color" => color = Some(true),
                 "--mono" => color = Some(false),
@@ -126,7 +131,9 @@ impl Config {
                 "--floppy" => floppy = Some(PathBuf::from(next(&mut i)?)),
                 "--switches" => switches = Some(next(&mut i)?),
                 "--headless" => headless = true,
-                "--seconds" => max_seconds = Some(next(&mut i)?.parse().map_err(|_| "bad seconds")?),
+                "--seconds" => {
+                    max_seconds = Some(next(&mut i)?.parse().map_err(|_| "bad seconds")?)
+                }
                 "--screenshot" => screenshot = Some(PathBuf::from(next(&mut i)?)),
                 "-h" | "--help" => return Err(Self::usage().into()),
                 _ if a.to_ascii_lowercase().starts_with("/l=") => {}
@@ -137,7 +144,8 @@ impl Config {
         let gvwin_dir = dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let ini_path = resolve(&gvwin_dir, "GVWIN.INI");
         let ini = Ini::load(&ini_path).unwrap_or_default();
-        let disk_path = disk.unwrap_or_else(|| resolve(&gvwin_dir, ini.get_or("Disk", "DiskPath", "GVWIN001.DSK")));
+        let disk_path = disk
+            .unwrap_or_else(|| resolve(&gvwin_dir, ini.get_or("Disk", "DiskPath", "GVWIN001.DSK")));
         let germ_path = germ.unwrap_or_else(|| resolve(&gvwin_dir, "GVWIN.GRM"));
         // Mode 0 = black and white; -1 ("like hardware"), 1 and 2 all run in 256 colours: the
         // byte-colour bitmap is converted through the 256-entry CLT, so it works the same on a
@@ -147,12 +155,26 @@ impl Config {
             Some(v) => v.trim() != "1",
             None => mode != 0,
         };
-        let w = ini.get_int("Window", "WorkspaceWidth", ini.get_int("Window", "Width", 1024)).max(64) as usize;
-        let h = ini.get_int("Window", "WorkspaceHeight", ini.get_int("Window", "Height", 768)).max(64) as usize;
+        let w = ini
+            .get_int(
+                "Window",
+                "WorkspaceWidth",
+                ini.get_int("Window", "Width", 1024),
+            )
+            .max(64) as usize;
+        let h = ini
+            .get_int(
+                "Window",
+                "WorkspaceHeight",
+                ini.get_int("Window", "Height", 768),
+            )
+            .max(64) as usize;
         let (width, height) = size.unwrap_or((w, h));
         Ok(Config {
             real_pages: ini.get_int("GVWin", "nRealPages", 8192).clamp(256, 65536) as u32,
-            virtual_pages: ini.get_int("GVWin", "nVirtualPages", 65536).clamp(256, 1 << 22) as u32,
+            virtual_pages: ini
+                .get_int("GVWin", "nVirtualPages", 65536)
+                .clamp(256, 1 << 22) as u32,
             width: (width + 15) & !15,
             height,
             color: color.unwrap_or(ini_color),
@@ -163,9 +185,15 @@ impl Config {
             floppy_image: floppy,
             boot_switches: switches.unwrap_or_default(),
             print_mode: ini.get_or("Print", "Mode", "dialog").to_string(),
-            spool_dir: ini.get("Print", "SpoolDir").map(PathBuf::from).unwrap_or_else(|| gvwin_dir.join("SPOOL")),
+            spool_dir: ini
+                .get("Print", "SpoolDir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| gvwin_dir.join("SPOOL")),
             help_file: resolve(&gvwin_dir, ini.get_or("Help", "HelpFile", "gvwin.hlp")),
-            help_sysmsg_file: resolve(&gvwin_dir, ini.get_or("Help", "HelpSystemMessageFile", "gvsysmsg.hlp")),
+            help_sysmsg_file: resolve(
+                &gvwin_dir,
+                ini.get_or("Help", "HelpSystemMessageFile", "gvsysmsg.hlp"),
+            ),
             headless,
             max_seconds,
             screenshot,

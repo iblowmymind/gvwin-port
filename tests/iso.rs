@@ -9,7 +9,12 @@ fn read_gvwin_cds() {
     }
     let mut img = gvwin::iso9660::open_path(&p).unwrap();
     assert!(img.entries.len() > 900);
-    let e = img.entries.iter().find(|e| e.path == "GVWORKS/PACKDESC.TXT").unwrap().clone();
+    let e = img
+        .entries
+        .iter()
+        .find(|e| e.path == "GVWORKS/PACKDESC.TXT")
+        .unwrap()
+        .clone();
     let txt = img.read(&e).unwrap();
     assert!(String::from_utf8_lossy(&txt).contains("PACKAGE WORKSPLS"));
 }

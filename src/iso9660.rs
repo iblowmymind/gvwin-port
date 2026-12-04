@@ -21,7 +21,11 @@ pub struct IsoImage<R: Read + Seek> {
 /// Open an image file; `.gz` images are inflated into memory first.
 pub fn open_path(path: &std::path::Path) -> std::io::Result<IsoImage<std::io::Cursor<Vec<u8>>>> {
     let data = std::fs::read(path)?;
-    let data = if data.len() > 2 && data[0] == 0x1f && data[1] == 0x8b { gunzip(&data)? } else { data };
+    let data = if data.len() > 2 && data[0] == 0x1f && data[1] == 0x8b {
+        gunzip(&data)?
+    } else {
+        data
+    };
     IsoImage::new(std::io::Cursor::new(data))
 }
 
@@ -47,7 +51,8 @@ pub fn gunzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
     if flg & 2 != 0 {
         p += 2;
     }
-    miniz_oxide::inflate::decompress_to_vec(&data[p..data.len() - 8]).map_err(|e| bad(&format!("inflate: {e:?}")))
+    miniz_oxide::inflate::decompress_to_vec(&data[p..data.len() - 8])
+        .map_err(|e| bad(&format!("inflate: {e:?}")))
 }
 
 impl<R: Read + Seek> IsoImage<R> {
@@ -62,7 +67,10 @@ impl<R: Read + Seek> IsoImage<R> {
         let root = &pvd[156..156 + 34];
         let extent = u32::from_le_bytes(root[2..6].try_into().unwrap());
         let size = u32::from_le_bytes(root[10..14].try_into().unwrap());
-        let mut img = IsoImage { r, entries: Vec::new() };
+        let mut img = IsoImage {
+            r,
+            entries: Vec::new(),
+        };
         img.walk(extent, size, "", 0)?;
         Ok(img)
     }
@@ -98,7 +106,11 @@ impl<R: Read + Seek> IsoImage<R> {
                 n.pop();
             }
             let e = IsoEntry {
-                path: if prefix.is_empty() { n } else { format!("{prefix}/{n}") },
+                path: if prefix.is_empty() {
+                    n
+                } else {
+                    format!("{prefix}/{n}")
+                },
                 is_dir: rec[25] & 2 != 0,
                 extent: u32::from_le_bytes(rec[2..6].try_into().unwrap()),
                 size: u32::from_le_bytes(rec[10..14].try_into().unwrap()),
@@ -131,7 +143,11 @@ impl<R: Read + Seek> IsoImage<R> {
             if let Some(par) = p.parent() {
                 std::fs::create_dir_all(par)?;
             }
-            let data = if expand { crate::szdd::expand(&data).unwrap_or(data) } else { data };
+            let data = if expand {
+                crate::szdd::expand(&data).unwrap_or(data)
+            } else {
+                data
+            };
             std::fs::write(p, data)?;
         }
         Ok(files.len())

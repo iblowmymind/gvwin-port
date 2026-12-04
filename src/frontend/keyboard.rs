@@ -41,11 +41,19 @@ impl KeyTable {
     pub fn parse(text: &str) -> KeyTable {
         let mut t = KeyTable::default();
         for line in text.lines() {
-            let f: Vec<i32> = line.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+            let f: Vec<i32> = line
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
             if f.len() < 5 {
                 continue;
             }
-            let e = Entry { key: f[1] as u8, ext_key: f[2] as u8, toggle: f[3] != 0, ignore: f[4] != 0 };
+            let e = Entry {
+                key: f[1] as u8,
+                ext_key: f[2] as u8,
+                toggle: f[3] != 0,
+                ignore: f[4] != 0,
+            };
             if f[0] > 0 {
                 t.by_vk.insert(f[0], e);
             } else if f[0] < 0 {
@@ -71,15 +79,29 @@ impl KeyTable {
         if let Some(e) = self.by_vk.get(&k.vk) {
             if !e.ignore {
                 let key = if k.extended { e.ext_key } else { e.key };
-                return if key == 0 { None } else { Some((key, e.toggle)) };
+                return if key == 0 {
+                    None
+                } else {
+                    Some((key, e.toggle))
+                };
             }
         }
-        let e = if k.extended { self.by_scan_ext.get(&k.scan).or_else(|| self.by_scan.get(&k.scan)) } else { self.by_scan.get(&k.scan) }?;
+        let e = if k.extended {
+            self.by_scan_ext
+                .get(&k.scan)
+                .or_else(|| self.by_scan.get(&k.scan))
+        } else {
+            self.by_scan.get(&k.scan)
+        }?;
         if e.ignore {
             return None;
         }
         let key = if k.extended { e.ext_key } else { e.key };
-        if key == 0 { None } else { Some((key, e.toggle)) }
+        if key == 0 {
+            None
+        } else {
+            Some((key, e.toggle))
+        }
     }
 }
 
@@ -109,42 +131,112 @@ pub fn pc_key(k: minifb::Key) -> Option<PcKey> {
     use minifb::Key::*;
     let (vk, scan, ext) = match k {
         Escape => (0x1B, 1, false),
-        Key1 => (0x31, 2, false), Key2 => (0x32, 3, false), Key3 => (0x33, 4, false),
-        Key4 => (0x34, 5, false), Key5 => (0x35, 6, false), Key6 => (0x36, 7, false),
-        Key7 => (0x37, 8, false), Key8 => (0x38, 9, false), Key9 => (0x39, 10, false),
-        Key0 => (0x30, 11, false), Minus => (0xBD, 12, false), Equal => (0xBB, 13, false),
-        Backspace => (0x08, 14, false), Tab => (0x09, 15, false),
-        Q => (0x51, 16, false), W => (0x57, 17, false), E => (0x45, 18, false), R => (0x52, 19, false),
-        T => (0x54, 20, false), Y => (0x59, 21, false), U => (0x55, 22, false), I => (0x49, 23, false),
-        O => (0x4F, 24, false), P => (0x50, 25, false), LeftBracket => (0xDB, 26, false),
-        RightBracket => (0xDD, 27, false), Enter => (0x0D, 28, false), LeftCtrl => (0x11, 29, false),
-        A => (0x41, 30, false), S => (0x53, 31, false), D => (0x44, 32, false), F => (0x46, 33, false),
-        G => (0x47, 34, false), H => (0x48, 35, false), J => (0x4A, 36, false), K => (0x4B, 37, false),
-        L => (0x4C, 38, false), Semicolon => (0xBA, 39, false), Apostrophe => (0xDE, 40, false),
-        Backquote => (0xC0, 41, false), LeftShift => (0x10, 42, false), Backslash => (0xDC, 43, false),
-        Z => (0x5A, 44, false), X => (0x58, 45, false), C => (0x43, 46, false), V => (0x56, 47, false),
-        B => (0x42, 48, false), N => (0x4E, 49, false), M => (0x4D, 50, false), Comma => (0xBC, 51, false),
-        Period => (0xBE, 52, false), Slash => (0xBF, 53, false), RightShift => (0x10, 54, false),
-        NumPadAsterisk => (0x6A, 55, false), LeftAlt => (0x12, 56, false), Space => (0x20, 57, false),
+        Key1 => (0x31, 2, false),
+        Key2 => (0x32, 3, false),
+        Key3 => (0x33, 4, false),
+        Key4 => (0x34, 5, false),
+        Key5 => (0x35, 6, false),
+        Key6 => (0x36, 7, false),
+        Key7 => (0x37, 8, false),
+        Key8 => (0x38, 9, false),
+        Key9 => (0x39, 10, false),
+        Key0 => (0x30, 11, false),
+        Minus => (0xBD, 12, false),
+        Equal => (0xBB, 13, false),
+        Backspace => (0x08, 14, false),
+        Tab => (0x09, 15, false),
+        Q => (0x51, 16, false),
+        W => (0x57, 17, false),
+        E => (0x45, 18, false),
+        R => (0x52, 19, false),
+        T => (0x54, 20, false),
+        Y => (0x59, 21, false),
+        U => (0x55, 22, false),
+        I => (0x49, 23, false),
+        O => (0x4F, 24, false),
+        P => (0x50, 25, false),
+        LeftBracket => (0xDB, 26, false),
+        RightBracket => (0xDD, 27, false),
+        Enter => (0x0D, 28, false),
+        LeftCtrl => (0x11, 29, false),
+        A => (0x41, 30, false),
+        S => (0x53, 31, false),
+        D => (0x44, 32, false),
+        F => (0x46, 33, false),
+        G => (0x47, 34, false),
+        H => (0x48, 35, false),
+        J => (0x4A, 36, false),
+        K => (0x4B, 37, false),
+        L => (0x4C, 38, false),
+        Semicolon => (0xBA, 39, false),
+        Apostrophe => (0xDE, 40, false),
+        Backquote => (0xC0, 41, false),
+        LeftShift => (0x10, 42, false),
+        Backslash => (0xDC, 43, false),
+        Z => (0x5A, 44, false),
+        X => (0x58, 45, false),
+        C => (0x43, 46, false),
+        V => (0x56, 47, false),
+        B => (0x42, 48, false),
+        N => (0x4E, 49, false),
+        M => (0x4D, 50, false),
+        Comma => (0xBC, 51, false),
+        Period => (0xBE, 52, false),
+        Slash => (0xBF, 53, false),
+        RightShift => (0x10, 54, false),
+        NumPadAsterisk => (0x6A, 55, false),
+        LeftAlt => (0x12, 56, false),
+        Space => (0x20, 57, false),
         CapsLock => (0x14, 58, false),
-        F1 => (0x70, 59, false), F2 => (0x71, 60, false), F3 => (0x72, 61, false), F4 => (0x73, 62, false),
-        F5 => (0x74, 63, false), F6 => (0x75, 64, false), F7 => (0x76, 65, false), F8 => (0x77, 66, false),
-        F9 => (0x78, 67, false), F10 => (0x79, 68, false), NumLock => (0x90, 69, false),
+        F1 => (0x70, 59, false),
+        F2 => (0x71, 60, false),
+        F3 => (0x72, 61, false),
+        F4 => (0x73, 62, false),
+        F5 => (0x74, 63, false),
+        F6 => (0x75, 64, false),
+        F7 => (0x76, 65, false),
+        F8 => (0x77, 66, false),
+        F9 => (0x78, 67, false),
+        F10 => (0x79, 68, false),
+        NumLock => (0x90, 69, false),
         ScrollLock => (0x91, 70, false),
-        NumPad7 => (0x67, 71, false), NumPad8 => (0x68, 72, false), NumPad9 => (0x69, 73, false),
-        NumPadMinus => (0x6D, 74, false), NumPad4 => (0x64, 75, false), NumPad5 => (0x65, 76, false),
-        NumPad6 => (0x66, 77, false), NumPadPlus => (0x6B, 78, false), NumPad1 => (0x61, 79, false),
-        NumPad2 => (0x62, 80, false), NumPad3 => (0x63, 81, false), NumPad0 => (0x60, 82, false),
-        NumPadDot => (0x6E, 83, false), F11 => (0x7A, 87, false), F12 => (0x7B, 88, false),
-        NumPadEnter => (0x0D, 28, true), RightCtrl => (0x11, 29, true), NumPadSlash => (0x6F, 53, true),
-        RightAlt => (0x12, 56, true), Home => (0x24, 71, true), Up => (0x26, 72, true),
-        PageUp => (0x21, 73, true), Left => (0x25, 75, true), Right => (0x27, 77, true),
-        End => (0x23, 79, true), Down => (0x28, 80, true), PageDown => (0x22, 81, true),
-        Insert => (0x2D, 82, true), Delete => (0x2E, 83, true),
+        NumPad7 => (0x67, 71, false),
+        NumPad8 => (0x68, 72, false),
+        NumPad9 => (0x69, 73, false),
+        NumPadMinus => (0x6D, 74, false),
+        NumPad4 => (0x64, 75, false),
+        NumPad5 => (0x65, 76, false),
+        NumPad6 => (0x66, 77, false),
+        NumPadPlus => (0x6B, 78, false),
+        NumPad1 => (0x61, 79, false),
+        NumPad2 => (0x62, 80, false),
+        NumPad3 => (0x63, 81, false),
+        NumPad0 => (0x60, 82, false),
+        NumPadDot => (0x6E, 83, false),
+        F11 => (0x7A, 87, false),
+        F12 => (0x7B, 88, false),
+        NumPadEnter => (0x0D, 28, true),
+        RightCtrl => (0x11, 29, true),
+        NumPadSlash => (0x6F, 53, true),
+        RightAlt => (0x12, 56, true),
+        Home => (0x24, 71, true),
+        Up => (0x26, 72, true),
+        PageUp => (0x21, 73, true),
+        Left => (0x25, 75, true),
+        Right => (0x27, 77, true),
+        End => (0x23, 79, true),
+        Down => (0x28, 80, true),
+        PageDown => (0x22, 81, true),
+        Insert => (0x2D, 82, true),
+        Delete => (0x2E, 83, true),
         Pause => (0x13, 69, false),
         _ => return None,
     };
-    Some(PcKey { vk, scan, extended: ext })
+    Some(PcKey {
+        vk,
+        scan,
+        extended: ext,
+    })
 }
 
 /// Xerox level-V keyboard: the bit for key number `n` lives in word `n/16`, bit `15 - n%16`
@@ -158,7 +250,9 @@ pub struct LevelVState {
 
 impl Default for LevelVState {
     fn default() -> Self {
-        LevelVState { words: [0xFFFF; KEYBOARD_WORDS] }
+        LevelVState {
+            words: [0xFFFF; KEYBOARD_WORDS],
+        }
     }
 }
 
@@ -188,16 +282,37 @@ mod tests {
     fn builtin_lookups() {
         let t = KeyTable::builtin();
         // Esc -> STOP(77), F1 -> CENTER(97), dedicated Delete -> DELETE(62), keypad '.' -> KeypadPeriod(105)
-        assert_eq!(t.lookup(pc_key(minifb::Key::Escape).unwrap()), Some((77, false)));
-        assert_eq!(t.lookup(pc_key(minifb::Key::F1).unwrap()), Some((97, false)));
-        assert_eq!(t.lookup(pc_key(minifb::Key::Delete).unwrap()), Some((62, false)));
-        assert_eq!(t.lookup(pc_key(minifb::Key::NumPadDot).unwrap()), Some((105, false)));
+        assert_eq!(
+            t.lookup(pc_key(minifb::Key::Escape).unwrap()),
+            Some((77, false))
+        );
+        assert_eq!(
+            t.lookup(pc_key(minifb::Key::F1).unwrap()),
+            Some((97, false))
+        );
+        assert_eq!(
+            t.lookup(pc_key(minifb::Key::Delete).unwrap()),
+            Some((62, false))
+        );
+        assert_eq!(
+            t.lookup(pc_key(minifb::Key::NumPadDot).unwrap()),
+            Some((105, false))
+        );
         // 'A' is VK-ignored and resolved through scan code 30 -> A(37)
         assert_eq!(t.lookup(pc_key(minifb::Key::A).unwrap()), Some((37, false)));
         // Right shift via scan 54, keypad '/' via the extended second scan-53 entry
-        assert_eq!(t.lookup(pc_key(minifb::Key::RightShift).unwrap()), Some((76, false)));
-        assert_eq!(t.lookup(pc_key(minifb::Key::NumPadSlash).unwrap()), Some((11, false)));
-        assert_eq!(t.lookup(pc_key(minifb::Key::ScrollLock).unwrap()), Some((92, true)));
+        assert_eq!(
+            t.lookup(pc_key(minifb::Key::RightShift).unwrap()),
+            Some((76, false))
+        );
+        assert_eq!(
+            t.lookup(pc_key(minifb::Key::NumPadSlash).unwrap()),
+            Some((11, false))
+        );
+        assert_eq!(
+            t.lookup(pc_key(minifb::Key::ScrollLock).unwrap()),
+            Some((92, true))
+        );
     }
     #[test]
     fn levelv_bits() {
