@@ -1,14 +1,9 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! GVWin virtual disk (GVWIN001.DSK) construction: a Rust port of the Mesa-side install code of
+//! GVWin Setup (NATIVINS.DLL), see docs/nativins-re.md. Every routine names the NATIVINS
+//! address it reproduces; results are checked byte for byte against the original code run
+//! under the RE oracle.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod page;
+pub mod makevol;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use page::{PageStore, RawDisk, PAGE};
