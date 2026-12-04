@@ -552,9 +552,14 @@ pub struct DisplayAgent {
 }
 impl DisplayAgent {
     pub fn new(display_type: u16, width: u16, height: u16, first_real_page: u32) -> Self {
-        // GVWMAIN display set-up: entry 0 white, the others black
+        // GVWMAIN display set-up (0x167f4 mono: 0 black, 1 white; 0x16cd8 byte colour: entry 0
+        // white, the others black)
         let mut clt = [0u32; 256];
-        clt[0] = 0xFFFFFF;
+        if display_type == 0 {
+            clt[1] = 0xFFFFFF;
+        } else {
+            clt[0] = 0xFFFFFF;
+        }
         DisplayAgent { display_type, width, height, first_real_page, clt, complemented: false, cursor: [0; 16] }
     }
     /// Words per scan line in display memory (byte colour lines are padded to 512 pixels).
