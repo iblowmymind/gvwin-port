@@ -268,27 +268,24 @@ impl Layouter<'_> {
         for p in &topic.paragraphs {
             let (x0, avail) = if let Some((col, gap, w)) = p.column {
                 let col = col as i32;
-                if !in_table || col <= last_col {
-                    // new row
-                    if in_table {
-                        row_top = row_bottom;
-                    } else {
-                        row_top = y;
-                        row_bottom = y;
+                if p.cell_start {
+                    if !in_table || col <= last_col {
+                        // a new row
+                        row_top = if in_table { row_bottom } else { y };
+                        row_bottom = row_top;
+                        col_starts.clear();
+                        col_x = 0.0;
                     }
-                    col_starts.clear();
-                    col_x = 0.0;
-                }
-                if col != last_col {
                     while col_starts.len() <= col as usize {
                         col_starts.push(col_x);
                         col_x += (w + gap) as f32 * UNIT;
                     }
                     y = row_top;
+                    in_table = true;
+                    last_col = col;
                 }
-                in_table = true;
-                last_col = col;
-                (margin as f32 + col_starts[col as usize], w as f32 * UNIT)
+                let cx = col_starts.get(col as usize).copied().unwrap_or(0.0);
+                (margin as f32 + cx, w as f32 * UNIT)
             } else {
                 if in_table {
                     y = row_bottom;

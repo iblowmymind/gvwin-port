@@ -278,6 +278,8 @@ pub struct Paragraph {
     pub non_scroll: bool,
     /// the table column this paragraph is in, if any
     pub column: Option<(u16, i16, i16)>,
+    /// first paragraph of a table cell
+    pub cell_start: bool,
     pub items: Vec<Item>,
 }
 
@@ -722,6 +724,7 @@ impl HlpFile {
                 let _ = r.u8();
                 let (a, b) = cols.get(col as usize).copied().unwrap_or((0, 0));
                 para.column = Some((col as u16, a.min(b), a.max(b)));
+                para.cell_start = true;
             }
             let _ = r.u8();
             let _ = r.u8();
@@ -770,7 +773,7 @@ impl HlpFile {
             } else {
                 0
             };
-            let template = Paragraph { items: Vec::new(), ..para.clone() };
+            let template = Paragraph { items: Vec::new(), cell_start: false, ..para.clone() };
             // text pieces alternate with formatting commands
             loop {
                 if let Some(s) = text.next() {
