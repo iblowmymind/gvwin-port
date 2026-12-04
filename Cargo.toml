@@ -13,6 +13,8 @@ license = "BSD-3-Clause"
 mesa = { path = "crates/mesa" }
 pilotfs = { path = "crates/pilotfs" }
 pcl2pdf = { path = "crates/pcl2pdf" }
+minifb = { version = "0.28", default-features = false, features = ["x11"] }
+arboard = "3.7.0"
 
 [profile.release]
 debug = 1
