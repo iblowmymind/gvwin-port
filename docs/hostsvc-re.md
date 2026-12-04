@@ -9,14 +9,14 @@ docs/stream-re.md. The port replaces each program by a native
 ## Server IDs (StrAccept argument, from each program's data segment)
 | server | program | service | port status |
 |---|---|---|---|
-| 0x01 | PCFILACC.EXE | PC File Access (PC directories as GlobalView file drawers) | RE in progress |
-| 0x65 | CUTPASTE.EXE | Cut & Paste with the Windows clipboard | RE in progress |
+| 0x01 | PCFILACC.EXE | PC File Access (PC directories as GlobalView file drawers) | documented (docs/hostsvc-protocols.md), not yet implemented |
+| 0x65 | CUTPASTE.EXE | Cut & Paste with the Windows clipboard | native (src/hostsvc/cutpaste.rs, host clipboard) |
 | 0x69 | GVWHELP.EXE | On-line help, Quick Tour, About box | native (src/hostsvc/help.rs) |
-| 0x6b | DRAGDROP.EXE | Drag & drop of Windows files onto the desktop | RE in progress |
-| 0x6c | WNDCTRL.EXE | Window control (Pilot connects at every boot); notifies Pilot of window size changes on a stream it creates to server 0x6a | RE in progress |
-| 0x6f | INSTALAG.EXE | Install agent | RE in progress |
-| 0xc8 | LAUNCHER.EXE | Launcher (starting Windows programs) | RE in progress |
-| (create) | GVDDE.EXE | DDE link | RE in progress |
+| 0x6b | DRAGDROP.EXE | Drag & drop of Windows files onto the desktop | documented (docs/hostsvc-protocols.md), not yet implemented |
+| 0x6c | WNDCTRL.EXE | Window control (Pilot connects at every boot: queries 0xa and 0xc, then closes); the close box and size changes are notified on the connection or on a stream to server 0x6a | native (src/hostsvc/window.rs) |
+| 0x6f | INSTALAG.EXE | Install agent | documented (docs/hostsvc-protocols.md), not yet implemented |
+| 0xc8 | LAUNCHER.EXE | Launcher (ShellExecute of a PC file, reports when the program ends) | native (src/hostsvc/launcher.rs, GVWIN.INI [Drives] maps DOS drives) |
+| (create) | GVDDE.EXE | DDE link | documented (docs/hostsvc-protocols.md), not yet implemented |
 PSLINK.EXE and MSLINK.EXE do not import STREAM.DLL. GDIPRT.EXE (GDI printing) does; the port
 prints through the LaserJet path instead (crates/pcl2pdf), as required.
 
