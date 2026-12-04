@@ -609,6 +609,9 @@ impl DisplayAgent {
                 } else if i > 255 {
                     2
                 } else {
+                    if std::env::var_os("GVWIN_TRACE_CLT").is_some() {
+                        eprintln!("setCLT {i} {:04x} {:04x}", rd(m, f + 4), rd(m, f + 5));
+                    }
                     self.clt[i] = clt_from_words(rd(m, f + 4), rd(m, f + 5));
                     host.display_changed(0, 0, self.width, self.height);
                     0
