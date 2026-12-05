@@ -736,20 +736,22 @@ impl Machine {
     fn empty_state(&mut self, pri: u16) -> R<bool> {
         Ok(self.rd(PDA + 8 + (pri as u32 & 7))? == 0)
     }
-    /// The state vector of a preempted process. GVWMAIN (SaveProcess 0x19803) uses
-    /// PDA.state[priority] itself: one vector per priority, never unlinked from a free list
-    /// (a preempted process stays first of its priority on the ready list, so a priority never
-    /// has two preempted processes).
     fn alloc_state(&mut self, pri: u16) -> R<u32> {
-        let off = self.rd(PDA + 8 + (pri as u32 & 7))?;
+        let cell = PDA + 8 + (pri as u32 & 7);
+        let off = self.rd(cell)?;
         if off == 0 {
             return Err(Ex::Error(format!("allocState: no state vector for priority {pri}")));
         }
-        Ok(PDA + off as u32)
+        let state = PDA + off as u32;
+        let next = self.rd(state)?;
+        self.wr(cell, next)?;
+        Ok(state)
     }
-    /// LoadProcess (0x199e2) does not give the vector back either.
-    fn free_state(&mut self, _pri: u16, _state: u32) -> R<()> {
-        Ok(())
+    fn free_state(&mut self, pri: u16, state: u32) -> R<()> {
+        let cell = PDA + 8 + (pri as u32 & 7);
+        let head = self.rd(cell)?;
+        self.wr(state, head)?;
+        self.wr(cell, (state - PDA) as u16)
     }
 
     fn save_process(&mut self, preemption: bool) -> R<()> {

@@ -427,9 +427,15 @@ impl Machine {
             0x8b => {
                 // STOPEMULATOR: exit code = (LONG TOS == 0)
                 let v = if self.sp >= 2 { self.long_at(0) } else { 1 };
+                if std::env::var_os("GVWIN_TRACE_MP").is_some() {
+                    eprintln!("STOPEMULATOR sp {} tos {:x?} @insn {}", self.sp, &self.stack[..self.sp], self.insns);
+                }
                 Err(Ex::Stop(StopReason::StopEmulator { reboot: v == 0 }))
             }
             0x8d => {
+                if std::env::var_os("GVWIN_TRACE_MP").is_some() {
+                    eprintln!("SUSPEND sp {} @insn {}", self.sp, self.insns);
+                }
                 // SUSPEND: GVWMAIN saves the machine (outload) and later resumes after it,
                 // pushing the result word. The host decides; the engine stops here.
                 self.need(0, 1)?;

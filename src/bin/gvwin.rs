@@ -342,8 +342,21 @@ fn drives(cfg: &Config) -> hostsvc::dospath::Drives {
     hostsvc::dospath::Drives::new(v)
 }
 
+/// `name` in the GVWin directory, matching an existing file regardless of case (DOS names).
+fn dir_file(cfg: &Config, name: &str) -> std::path::PathBuf {
+    if let Ok(rd) = std::fs::read_dir(&cfg.gvwin_dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+                return e.path();
+            }
+        }
+    }
+    cfg.gvwin_dir.join(name)
+}
+
+/// The quick-restart snapshot: `OutLoad` in the GVWin directory (GVWMAIN 0x8f8 / 0x10).
 fn outload_path(cfg: &Config) -> std::path::PathBuf {
-    cfg.gvwin_dir.join("OUTLOAD")
+    dir_file(cfg, "OUTLOAD")
 }
 
 fn fingerprint(cfg: &Config, m: &Machine) -> snapshot::Fingerprint {
@@ -372,6 +385,8 @@ fn suspend(cfg: &Config, m: &mut Machine) -> bool {
     let fp = fingerprint(cfg, m);
     let a = agents(m);
     let st = snapshot::AgentState { clt: a.display.clt.to_vec(), complemented: a.display.complemented, cursor: a.display.cursor };
+    // GVWMAIN removes a stale OutLoad.Sav before writing OutLoad
+    let _ = std::fs::remove_file(dir_file(cfg, "OUTLOAD.SAV"));
     let path = outload_path(cfg);
     let res = std::fs::File::create(&path).and_then(|f| {
         let mut w = std::io::BufWriter::new(f);

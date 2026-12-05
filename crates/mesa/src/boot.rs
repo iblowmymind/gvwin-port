@@ -131,6 +131,9 @@ impl Machine {
                 self.transferred = true;
                 // nothing to wake (or interrupts disabled): idle and give the host control
                 // back; spinning here would hang the host loop
+                if self.wp != 0 && self.wdc != 0 && std::env::var_os("GVWIN_TRACE_MP").is_some() {
+                    eprintln!("idle with interrupts disabled: wp {:04x} wdc {} @insn {}", self.wp, self.wdc, self.insns);
+                }
                 if self.wp == 0 || self.wdc != 0 {
                     if let Some(mut a) = self.agents.take() {
                         a.idle(self, 1);
