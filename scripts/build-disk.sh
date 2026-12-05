@@ -20,6 +20,7 @@ mirror=https://www.mirrorservice.org/sites/www.bitsavers.org/bits/Xerox/XSoft/GV
 cd21=$1
 cd22=$2
 mkdir -p "$out/.work"
+out=$(cd "$out" && pwd)
 if [ -z "$cd21" ]; then
   cd21="$out/.work/300E57640_GVWin_2.1.iso.gz"
   [ -f "$cd21" ] || curl -fL -o "$cd21" "$mirror/300E57640_GVWin_2.1.iso.gz"
@@ -42,7 +43,8 @@ for b in "$out"/.work/fontbatch.*; do
   n=$((n + 1))
   "$here/target/release/gvbuild" --cd "$cd21" --work "$out/.work" --add-fonts "$(paste -sd, "$b")" \
     --out "$out/GVWIN001.DSK"
-  "$here/target/release/gvwin" --dir "$out" --headless --mono --size 1024x768 \
-    --seconds 3600 --script "$here/scripts/postinstall.gvs" --screenshot "$out/.work/final-$n.png"
+  # run in .work: the script's own screenshots (fonts-saved.png, logoff.png) land there
+  (cd "$out/.work" && "$here/target/release/gvwin" --dir "$out" --headless --mono --size 1024x768 \
+    --seconds 3600 --script "$here/scripts/postinstall.gvs" --screenshot "$out/.work/final-$n.png")
 done
 echo "GVWin is ready: $here/target/release/gvwin --dir $out"
