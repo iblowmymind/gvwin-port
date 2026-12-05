@@ -28,6 +28,7 @@
 //! attributes 0x01 read-only, 0x08 directory, 0x20 archive. Time is in seconds since 1 Jan 1901
 //! (PCFILACC: Microsoft C 7 `mktime`, epoch 31 Dec 1899, plus 0xFE1D7B00 = -366 days).
 use super::dospath::Drives;
+use super::xccs;
 use mesa::agents::StreamService;
 use std::fs::File;
 use std::io::Write;
@@ -77,7 +78,6 @@ pub const MESSAGES: [&str; 0x24] = [
 ];
 
 mod err {
-    #[allow(dead_code)]
     pub const DISK_FULL: u16 = 0xa;
     pub const NO_ACCESS: u16 = 0xb;
     pub const CANNOT_CREATE: u16 = 0xe;
@@ -131,15 +131,65 @@ fn str_arg(r: &[u8]) -> String {
     winhelp::latin1(s).trim_end_matches('\0').to_string()
 }
 
-/// Entry-record requests (6, 7, 0xa): (time, size, name, second name). The second name
-/// {byte m, name} after the first is the long name of cmd 0xa in long-file-name mode.
-fn entry_arg(r: &[u8]) -> (u32, u32, String, Option<String>) {
+/// Entry-record requests (6, 7, 0xa): (time, size, name bytes, second name bytes). The second
+/// name {byte m, name} after the first is the long name of cmd 0xa in long-file-name mode.
+fn entry_arg(r: &[u8]) -> (u32, u32, Vec<u8>, Option<Vec<u8>>) {
     let le = |o: usize| u32::from_le_bytes([0, 1, 2, 3].map(|i| r.get(o + i).copied().unwrap_or(0)));
+    let strip = |b: &[u8]| -> Vec<u8> { b.split(|&c| c == 0).next().unwrap_or(&[]).to_vec() };
     let n = r.get(0xe).copied().unwrap_or(0) as usize;
-    let name = winhelp::latin1(r.get(0xf..(0xf + n).min(r.len())).unwrap_or(&[]));
-    let long = r.get(0xf + n).map(|&m| winhelp::latin1(r.get(0x10 + n..(0x10 + n + m as usize).min(r.len())).unwrap_or(&[])));
-    let long = long.filter(|s| !s.trim_end_matches('\0').is_empty()).map(|s| s.trim_end_matches('\0').to_string());
-    (le(5), le(9), name.trim_end_matches('\0').to_string(), long)
+    let name = strip(r.get(0xf..(0xf + n).min(r.len())).unwrap_or(&[]));
+    let long = r.get(0xf + n).map(|&m| strip(r.get(0x10 + n..(0x10 + n + m as usize).min(r.len())).unwrap_or(&[])));
+    (le(5), le(9), name, long.filter(|l| !l.is_empty()))
+}
+
+/// A name from a delete or open request: XCCS -> ANSI (PCFILACC 0x10), then code page 1252.
+fn request_name(b: &[u8]) -> String {
+    winhelp::latin1(&xccs::to_ansi(b))
+}
+
+/// DOS and Windows cannot name a file with these; a host name that has them is not listed
+/// (Pilot would send it back as a different path) and a request that has them fails.
+fn bad_name(s: &str) -> bool {
+    s.chars().any(|c| (c as u32) < 0x20 || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+}
+
+/// A wildcard in the last component of a request path: stat/OpenFile fail on it.
+fn wild_name(s: &str) -> bool {
+    s.rsplit(['\\', ':']).next().is_some_and(|l| l.contains(['?', '*']))
+}
+
+/// Free bytes on the file system holding `p`, capped at 32 bits like _dos_getdiskfree's
+/// product (0x2c1e); None if unknown.
+fn free_bytes(p: &std::path::Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64).min(u32::MAX as u64) as u32)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+        }
+        let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+        let (mut a, mut t, mut f) = (0u64, 0u64, 0u64);
+        if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut a, &mut t, &mut f) } == 0 {
+            return None;
+        }
+        Some(a.min(u32::MAX as u64) as u32)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = p;
+        None
+    }
 }
 
 fn pilot_time(t: std::time::SystemTime) -> u32 {
@@ -197,7 +247,10 @@ fn gv_header(p: &std::path::Path) -> Result<Option<(u32, Vec<u8>)>, ()> {
     if data.len() < 0x82 || data[..3] != [0x17, 0xee, 0x00] {
         return Ok(None);
     }
-    let kind = u32::from_be_bytes([data[0xc], data[0xd], data[0xe], data[0xf]]);
+    // computed in 16 bits (0x441c): (byte 0xE << 8) + sign-extended byte 0xF, then widened
+    // with sign extension; bytes 0xC and 0xD are not used
+    let t = ((data[0xe] as u16) << 8).wrapping_add(data[0xf] as i8 as i16 as u16);
+    let kind = t as i16 as i32 as u32;
     let n = (data[0x81] as usize).min(0x81 - 0x1c);
     Ok(Some((kind, data[0x1c..0x1c + n].to_vec())))
 }
@@ -280,7 +333,7 @@ impl PcFileService {
 
     /// chdir to a drive-absolute path; `unmapped` is the error for a drive that cannot be
     /// selected.
-    fn chdir(&mut self, dos: &str, unmapped: u16, failed: u16) -> Result<Vec<Vec<u8>>, u16> {
+    fn chdir(&mut self, dos: &str, unmapped: u16, failed: u16, root_flag: bool) -> Result<Vec<Vec<u8>>, u16> {
         if dos.len() < 3 {
             // chdir("") fails
             return Err(err::BAD_PATH);
@@ -291,12 +344,12 @@ impl PcFileService {
             return Err(failed);
         }
         self.cwd = d;
-        Ok(if self.cwd.ends_with('\\') { vec![vec![1]] } else { Vec::new() })
+        Ok(if root_flag && self.cwd.ends_with('\\') { vec![vec![1]] } else { Vec::new() })
     }
 
-    /// Directory listing of cmds 4 and 5: the pattern may carry a path (0x29d2); attribute
-    /// mask 0x31 (hidden and system files, i.e. dot-files here, are left out; "." and ".."
-    /// are listed as DOS lists them below a root).
+    /// Directory listing of cmds 4 and 5 (long-file-name mode, MyFind/MyNext): the pattern may
+    /// carry a path (0x29d2); "." and ".." are listed below a root. Entries: (ANSI name, host
+    /// name, metadata).
     fn find(&self, pattern: &str) -> Option<(PathBuf, Vec<(Vec<u8>, String, std::fs::Metadata)>)> {
         let pat = if pattern.is_empty() { "*.*" } else { pattern };
         let full = self.join(pat);
@@ -318,11 +371,14 @@ impl PcFileService {
         }
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with('.') || !wildcard(pat, &n) {
+            // long-file-name mode lists hidden files too (MyFind ignores the attribute mask);
+            // names Windows could not have, or that code page 1252 cannot spell, are left out
+            let ansi = winhelp::to_ansi(&n);
+            if bad_name(&n) || winhelp::latin1(&ansi) != n || !wildcard(pat, &n) {
                 continue;
             }
             if let Ok(m) = std::fs::metadata(e.path()) {
-                out.push((winhelp::to_ansi(&n), n, m));
+                out.push((ansi, n, m));
             }
         }
         Some((hdir, out))
@@ -341,7 +397,8 @@ impl PcFileService {
                     return Err(err::BAD_DRIVE);
                 }
                 let p = format!("{}{}", (b[0] as char).to_ascii_uppercase(), &p[1..]);
-                self.chdir(&p, err::BAD_DRIVE, err::BAD_PATH)
+                // long-file-name mode: no {1} at a root for this command (0x2d6c)
+                self.chdir(&p, err::BAD_DRIVE, err::BAD_PATH, false)
             }
             2 => {
                 // enter a directory (0x2e98)
@@ -350,7 +407,7 @@ impl PcFileService {
                     return Err(err::NO_DRIVE_ALLOWED);
                 }
                 let d = self.join(&n);
-                self.chdir(&d, err::DOS_ERROR, err::BAD_PATH)
+                self.chdir(&d, err::DOS_ERROR, err::BAD_PATH, true)
             }
             3 => {
                 // parent directory (0x3096)
@@ -358,7 +415,7 @@ impl PcFileService {
                     return Err(err::POP_ROOT);
                 }
                 let d = format!("{}\\..", self.cwd);
-                self.chdir(&d, err::DOS_ERROR, err::NO_ACCESS)
+                self.chdir(&d, err::DOS_ERROR, err::NO_ACCESS, true)
             }
             4 => {
                 // sorted listing with GlobalView-document recognition (0x328e)
@@ -369,7 +426,8 @@ impl PcFileService {
                 let mut unreadable = false;
                 for (dos, host, meta) in &v {
                     let mut kind = 0;
-                    let mut name = dos.clone();
+                    // names go out in XCCS (0x8d0)
+                    let mut name = xccs::from_ansi(dos);
                     if !meta.is_dir() && meta.len() >= 0x82 {
                         match gv_header(&hdir.join(host)) {
                             Ok(Some((k, long))) => {
@@ -381,7 +439,10 @@ impl PcFileService {
                             Err(()) => unreadable = true,
                         }
                     }
-                    out.push(entry_raw(&name, kind, meta));
+                    // the name and its length byte must fit (the original overflows a 260-byte field)
+                    if name.len() <= 255 {
+                        out.push(entry_raw(&name, kind, meta));
+                    }
                 }
                 if unreadable {
                     out.push(error(err::NOT_FOUND));
@@ -391,11 +452,15 @@ impl PcFileService {
             5 => {
                 // unsorted listing, no header check (0x4974)
                 let Some((_, v)) = self.find(&str_arg(r)) else { return Ok(Vec::new()) };
-                Ok(v.iter().map(|(dos, _, m)| entry_raw(dos, 0, m)).collect())
+                Ok(v.iter().map(|(dos, _, _)| xccs::from_ansi(dos)).zip(v.iter()).filter(|(n, _)| n.len() <= 255).map(|(n, (_, _, m))| entry_raw(&n, 0, m)).collect())
             }
             6 => {
                 // delete a file or an empty directory (0x4c2a)
                 let (time, size, name, _) = entry_arg(r);
+                let name = request_name(&name);
+                if wild_name(&name) {
+                    return Err(err::NOT_FOUND);
+                }
                 if has_drive(&name) && !(name.as_bytes()[0] as char).is_ascii_alphabetic() {
                     return Err(err::BAD_DRIVE);
                 }
@@ -424,6 +489,10 @@ impl PcFileService {
                     return Err(err::ALREADY_OPEN);
                 }
                 let (time, size, name, _) = entry_arg(r);
+                let name = request_name(&name);
+                if wild_name(&name) {
+                    return Err(err::NOT_FOUND);
+                }
                 if has_drive(&name) && !(name.as_bytes()[0] as char).is_ascii_alphabetic() {
                     return Err(err::BAD_DRIVE);
                 }
@@ -471,18 +540,18 @@ impl PcFileService {
                 if self.open.is_some() {
                     return Err(err::ALREADY_OPEN);
                 }
-                let (time, _, name, long) = entry_arg(r);
+                let (time, need, name, long) = entry_arg(r);
+                // the names are not converted in this command (0x5a71)
+                let name = winhelp::latin1(&name);
                 if has_drive(&name) && !(name.as_bytes()[0] as char).is_ascii_alphabetic() {
                     return Err(err::BAD_DRIVE);
                 }
-                // long-file-name mode: the second name is the one created
-                let name = match long {
-                    Some(l) => match name.rfind(['\\', ':']) {
-                        Some(i) => format!("{}{l}", &name[..=i]),
-                        None => l,
-                    },
-                    None => name,
-                };
+                // long-file-name mode: the second name, joined like any name (0x5aae), is the
+                // one created
+                let name = long.map(|l| winhelp::latin1(&l)).unwrap_or(name);
+                if wild_name(&name) || name.rsplit(['\\', ':']).next().is_some_and(bad_name) {
+                    return Err(err::CANNOT_CREATE);
+                }
                 let p = self.host(&self.join(&name))?;
                 let existed = match std::fs::metadata(&p) {
                     Ok(m) if m.is_dir() => return Err(err::ACCESS_DIR),
@@ -490,6 +559,12 @@ impl PcFileService {
                     Ok(_) => true,
                     Err(_) => false,
                 };
+                // free space on the current directory's drive must hold the announced size
+                // (0x5bec; checked here before an existing file is truncated)
+                let free = self.drives.host(&self.cwd).and_then(|d| free_bytes(&d)).unwrap_or(0);
+                if free < need {
+                    return Err(err::DISK_FULL);
+                }
                 let file = File::create(&p).map_err(|_| if existed { err::DOS_ERROR } else { err::CANNOT_CREATE })?;
                 self.open = Some(Open::Write { path: p, file, time });
                 Ok(if existed { vec![vec![2]] } else { Vec::new() })
@@ -592,7 +667,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Sub")).unwrap();
         let mut svc = PcFileService::new(Drives::new([('D', dir.clone())]));
-        assert_eq!(svc.receive(&s(1, "D:\\"), None), vec![vec![1], vec![0]]);
+        // long-file-name mode: cmd 1 sends no {1} at a root
+        assert_eq!(svc.receive(&s(1, "D:\\"), None), vec![vec![0]]);
         assert_eq!(svc.receive(&s(2, "sub"), None), vec![vec![0]]);
         assert_eq!(svc.cwd, "D:\\sub");
         // create a file: {0} for a new one
@@ -668,6 +744,33 @@ mod tests {
         assert_eq!(svc.receive(&e(6, "SUB\\..\\EMPTY"), None)[0], error(0x16));
         std::fs::create_dir(dir.join("EMPTY")).unwrap();
         assert_eq!(svc.receive(&e(6, "EMPTY"), None), vec![vec![0]]);
+        // names: XCCS out (é -> C2 'e'), XCCS in; hidden files listed; impossible names left out
+        std::fs::write(dir.join("caf\u{e9}.txt"), b"x").unwrap();
+        std::fs::write(dir.join(".hidden"), b"x").unwrap();
+        std::fs::write(dir.join("a\\b"), b"x").unwrap();
+        std::fs::write(dir.join("\u{15f}.txt"), b"x").unwrap();
+        let l = svc.receive(&s(4, ""), None);
+        let names: Vec<&[u8]> = l.iter().filter(|r| r[0] == 4).map(|r| &r[0xf..]).collect();
+        assert_eq!(names[0], b"Sub"); // directories first
+        assert!(names.contains(&&b"caf\xc2e.txt"[..]) && names.contains(&&b".hidden"[..]));
+        assert!(!names.iter().any(|n| n.contains(&b'\\') || n.starts_with(b"\xc5")));
+        let ct = pilot_time(std::fs::metadata(dir.join("caf\u{e9}.txt")).unwrap().modified().unwrap());
+        let mut req = e_ts(7, "", ct, 1);
+        req.truncate(0xe);
+        req.push(9);
+        req.extend_from_slice(b"caf\xc2e.txt");
+        assert_eq!(svc.receive(&req, None), vec![vec![0]]);
+        assert_eq!(&svc.receive(&[8], None)[0][5..], b"x");
+        svc.receive(&[0xd], None);
+        // wildcards in a request fail; cmd 0xa uses the second (long) name, joined to the cwd
+        assert_eq!(svc.receive(&e(6, "*.TXT"), None)[0], error(0x16));
+        assert_eq!(svc.receive(&e(0xa, "A?.TXT"), None)[0], error(0xe));
+        let mut req = e(0xa, "LONGNA~1.TXT");
+        req.push(13);
+        req.extend_from_slice(b"Long name.txt");
+        assert_eq!(svc.receive(&req, None), vec![vec![0]]);
+        svc.receive(&[0xd], None);
+        assert!(dir.join("Long name.txt").exists() && !dir.join("LONGNA~1.TXT").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

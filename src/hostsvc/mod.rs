@@ -7,6 +7,7 @@ pub mod help;
 pub mod launcher;
 pub mod pcfile;
 pub mod window;
+pub mod xccs;
 
 /// Stream server IDs the GVWin service programs accept (StrAccept argument).
 pub mod server {

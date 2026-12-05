@@ -305,7 +305,8 @@ impl StreamAgent {
                 wrl(m, iocb + io::W_LEN, 0);
                 wrl(m, iocb + io::W_FLAGS, 0);
                 m.raise_interrupt(sel);
-                if flags & 3 != 0 {
+                // a record ends with end-of-record (bit 1); an SST alone (bit 0) only labels it
+                if flags & 2 != 0 {
                     let rec = std::mem::take(&mut c.input);
                     let sst = c.sst.take();
                     if rec.len() > MAX_RECORD {

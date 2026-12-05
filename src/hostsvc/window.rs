@@ -75,7 +75,9 @@ impl WinCtl {
     /// creates a stream to server 0x6a for the notification. With a connection open the
     /// message is dropped.
     fn notify(&mut self, r: Vec<u8>) {
-        if self.connections == 0 {
+        // StrCreate at once marks a connection open, so a second message before Pilot
+        // answers is dropped too
+        if self.connections == 0 && self.notes.is_empty() {
             self.notes.push_back(r);
         }
     }

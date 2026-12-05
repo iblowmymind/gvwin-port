@@ -19,5 +19,8 @@ miniz_oxide = "0.9.1"
 fontdue = "0.9"
 winhelp = { path = "crates/winhelp" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.release]
 debug = 1

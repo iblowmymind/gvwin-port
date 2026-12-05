@@ -57,15 +57,21 @@ fn find_case_insensitive(dir: &std::path::Path, name: &str) -> String {
     if dir.join(name).exists() {
         return name.to_string();
     }
+    // a unique match regardless of case; with twins that differ only in case (impossible on
+    // DOS) none is chosen, so no command can act on the wrong one
+    let mut found = None;
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
             if n.eq_ignore_ascii_case(name) {
-                return n;
+                if found.is_some() {
+                    return name.to_string();
+                }
+                found = Some(n);
             }
         }
     }
-    name.to_string()
+    found.unwrap_or_else(|| name.to_string())
 }
 
 #[cfg(test)]
