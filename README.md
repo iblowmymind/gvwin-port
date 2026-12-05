@@ -8,25 +8,28 @@ components; the only inputs are the original GVWin 2.1 and 2.2 CDs.
 
 ## Building a ready-to-run GlobalView
 ```bash
-scripts/build-disk.sh
+scripts/build-disk.sh                     # a few minutes
+scripts/build-disk.sh --printer-fonts     # also installs the printer fonts (~40 minutes)
 ```
 downloads the two CD images from bitsavers (or takes them as arguments:
-`scripts/build-disk.sh GV21.iso[.gz] GV22.iso OUTDIR`) and produces `gvwin-2.2/`:
+`scripts/build-disk.sh [--printer-fonts] GV21.iso[.gz] GV22.iso OUTDIR`) and produces
+`gvwin-2.2/`:
 
 1. `gvbuild` creates the largest volume GVWMAIN can address (1020 MB, stored as a dynamically
    allocated GVWDSK container that grows as pages are written), installs every GVWin 2.1
    package and module exactly as Setup's NATIVINS.DLL does (its x86 code is run by an
    interpreter), applies the 2.2 upgrade (US English), enables System Developer and Loader
    Developer mode in the WorkstationProfile, and copies the germ, keyboard table, help files,
-   Xerox TrueType fonts and a GVWIN.INI next to the disk;
-2. the printer fonts of the CD go in 25 at a time: `gvbuild --add-fonts` puts a batch on the
-   disk, then `gvwin` runs GlobalView unattended (scripts/postinstall.gvs): logs on, catalogs
-   the batch in the Font Loader (Save Font Directory) and logs off with Exit. (Cataloging all
-   of them in one logoff never finishes; batches do.) The Chinese and Japanese printer fonts
-   are left out: GlobalView stalls processing them at logoff. The result is `GVWIN001.DSK`, ready to
-   boot. The GVWIN.INI it writes asks for 16 MB of real memory (`nRealPages=32768`,
-   `gvbuild --real-pages N`; Setup offered this in Advanced Config): with GVWin's default 4 MB,
-   processing the Chinese/Japanese printer fonts can deadlock Pilot's paging.
+   Xerox TrueType fonts, GV Admin's files and a GVWIN.INI next to the disk. The GVWIN.INI asks
+   for 16 MB of real memory (`nRealPages=32768`, `gvbuild --real-pages N`; Setup offered this
+   in Advanced Config): with GVWin's default 4 MB, font processing can deadlock Pilot's paging.
+2. With `--printer-fonts` the printer fonts of the CD go in 25 at a time: `gvbuild
+   --add-fonts` puts a batch on the disk, then `gvwin` runs GlobalView unattended
+   (scripts/postinstall.gvs): logs on, catalogs the batch in the Font Loader (Save Font
+   Directory) and logs off with Exit. (Cataloging all of them in one logoff never finishes;
+   batches do.) The Chinese and Japanese printer fonts are left out: GlobalView stops
+   processing them at logoff with an error report. Without the option the fonts are installed
+   as with GVWin: copied from the CD into the Font Loader through PC File Access.
 
 ## Running
 ```bash
