@@ -2,7 +2,8 @@
 //! GVWin's DRAGDROP). The window library has no drop support, so on X11 this speaks the XDND
 //! protocol itself: the window advertises XdndAware with an XdndProxy that this module's own
 //! X connection owns, receives the drag messages there, fetches the `text/uri-list` and
-//! answers XdndFinished. Elsewhere `poll` returns nothing (yet).
+//! answers XdndFinished. On Windows the window is subclassed for WM_DROPFILES; on macOS the
+//! NSWindow is made a dragging destination.
 use std::path::PathBuf;
 
 /// A drop: the point in window pixels and the files.
@@ -195,7 +196,154 @@ mod imp {
     }
 }
 
-#[cfg(not(all(unix, not(target_os = "macos"))))]
+/// Windows: what GVWin's DRAGDROP.EXE got as WM_DROPFILES. The window library owns the
+/// window procedure, so it is subclassed: DragAcceptFiles on the window, WM_DROPFILES taken
+/// (DragQueryFileW / DragQueryPoint / DragFinish), everything else passed on.
+#[cfg(windows)]
+mod imp {
+    use super::Dropped;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CallWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WM_DROPFILES, WNDPROC};
+
+    static OLD_PROC: Mutex<isize> = Mutex::new(0);
+    static DROPS: Mutex<Vec<Dropped>> = Mutex::new(Vec::new());
+
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == WM_DROPFILES {
+            let h = wp as HDROP;
+            let n = DragQueryFileW(h, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+            let mut files = Vec::new();
+            for i in 0..n {
+                let len = DragQueryFileW(h, i, std::ptr::null_mut(), 0) as usize;
+                let mut buf = vec![0u16; len + 1];
+                DragQueryFileW(h, i, buf.as_mut_ptr(), buf.len() as u32);
+                files.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            DragQueryPoint(h, &mut pt);
+            DragFinish(h);
+            if !files.is_empty() {
+                DROPS.lock().unwrap().push((pt.x, pt.y, files));
+            }
+            return 0;
+        }
+        let old = *OLD_PROC.lock().unwrap();
+        let old: WNDPROC = std::mem::transmute(old);
+        CallWindowProcW(old, hwnd, msg, wp, lp)
+    }
+
+    pub struct HostDrop;
+    impl HostDrop {
+        /// `window`: the HWND of the GlobalView window.
+        pub fn new(window: u64) -> Option<HostDrop> {
+            let hwnd = window as HWND;
+            if hwnd.is_null() {
+                return None;
+            }
+            unsafe {
+                let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc as *const () as isize);
+                if old == 0 {
+                    return None;
+                }
+                *OLD_PROC.lock().unwrap() = old;
+                DragAcceptFiles(hwnd, 1);
+            }
+            Some(HostDrop)
+        }
+        pub fn poll(&mut self) -> Option<Dropped> {
+            let mut d = DROPS.lock().unwrap();
+            if d.is_empty() { None } else { Some(d.remove(0)) }
+        }
+    }
+}
+
+/// macOS: the window library's handle is its NSWindow subclass. The window is registered for
+/// file URLs and the dragging-destination methods are added to its class at run time
+/// (draggingEntered: -> copy, prepare/performDragOperation: read the file names and the drop
+/// point, flipped to top-left window coordinates).
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::Dropped;
+    use objc2::ffi::class_addMethod;
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+    use objc2::{msg_send, sel};
+    use objc2_foundation::{NSArray, NSPoint, NSRect, NSString};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    static DROPS: Mutex<Vec<Dropped>> = Mutex::new(Vec::new());
+
+    extern "C-unwind" fn dragging_entered(_this: &AnyObject, _cmd: Sel, _info: &AnyObject) -> usize {
+        1 // NSDragOperationCopy
+    }
+    extern "C-unwind" fn prepare(_this: &AnyObject, _cmd: Sel, _info: &AnyObject) -> Bool {
+        Bool::YES
+    }
+    extern "C-unwind" fn perform(this: &AnyObject, _cmd: Sel, info: &AnyObject) -> Bool {
+        unsafe {
+            let pb: *mut AnyObject = msg_send![info, draggingPasteboard];
+            if pb.is_null() {
+                return Bool::NO;
+            }
+            let ty = NSString::from_str("NSFilenamesPboardType");
+            let list: *mut AnyObject = msg_send![pb, propertyListForType: &*ty];
+            let mut files = Vec::new();
+            if !list.is_null() {
+                let arr = &*(list as *const NSArray<NSString>);
+                for s in arr.iter() {
+                    files.push(PathBuf::from(s.to_string()));
+                }
+            }
+            let p: NSPoint = msg_send![info, draggingLocation];
+            let view: *mut AnyObject = msg_send![this, contentView];
+            let h = if view.is_null() {
+                0.0
+            } else {
+                let r: NSRect = msg_send![view, frame];
+                r.size.height
+            };
+            if files.is_empty() {
+                return Bool::NO;
+            }
+            DROPS.lock().unwrap().push((p.x as i32, (h - p.y) as i32, files));
+            Bool::YES
+        }
+    }
+
+    pub struct HostDrop;
+    impl HostDrop {
+        /// `window`: the NSWindow of the GlobalView window.
+        pub fn new(window: u64) -> Option<HostDrop> {
+            let win = window as *mut AnyObject;
+            if win.is_null() {
+                return None;
+            }
+            unsafe {
+                let cls: *const AnyClass = msg_send![win, class];
+                let bool_t = if cfg!(target_arch = "aarch64") { "B" } else { "c" };
+                let add = |sel: Sel, imp: Imp, types: String| {
+                    let t = std::ffi::CString::new(types).unwrap();
+                    class_addMethod(cls as *mut _, sel, imp, t.as_ptr());
+                };
+                add(sel!(draggingEntered:), std::mem::transmute(dragging_entered as extern "C-unwind" fn(_, _, _) -> _), "Q@:@".into());
+                add(sel!(prepareForDragOperation:), std::mem::transmute(prepare as extern "C-unwind" fn(_, _, _) -> _), format!("{bool_t}@:@"));
+                add(sel!(performDragOperation:), std::mem::transmute(perform as extern "C-unwind" fn(_, _, _) -> _), format!("{bool_t}@:@"));
+                let types = NSArray::from_retained_slice(&[NSString::from_str("NSFilenamesPboardType"), NSString::from_str("public.file-url")]);
+                let _: () = msg_send![win, registerForDraggedTypes: &*types];
+            }
+            Some(HostDrop)
+        }
+        pub fn poll(&mut self) -> Option<Dropped> {
+            let mut d = DROPS.lock().unwrap();
+            if d.is_empty() { None } else { Some(d.remove(0)) }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use super::Dropped;
     pub struct HostDrop;

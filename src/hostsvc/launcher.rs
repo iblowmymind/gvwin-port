@@ -110,8 +110,15 @@ impl LauncherService {
             c
         } else {
             let exe = std::fs::metadata(&host_file).map(|m| {
-                use std::os::unix::fs::PermissionsExt;
-                m.is_file() && m.permissions().mode() & 0o111 != 0
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    m.is_file() && m.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                {
+                    m.is_file()
+                }
             });
             match exe {
                 Ok(true) => Command::new(&host_file),
