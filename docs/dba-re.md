@@ -60,3 +60,24 @@ count +0x2f0); col+0 = the GlobalView field type for the SQL type (0x2dde).
 Reply: from +0xa, for each column: {type, precision (at most 0x3fff), name length} words and
 the name (0xac0); +0 = 6, the record length in context +0x304 (0xa without columns), sent with
 0x4bb6.
+
+### Field types (0x2dde, by SQL type)
+| GlobalView type | SQL types |
+|---|---|
+| 111 (text) | CHAR, VARCHAR, LONGVARCHAR, BINARY, VARBINARY, LONGVARBINARY, BIGINT, others |
+| 1 | NUMERIC |
+| 3 (integer) | DECIMAL, INTEGER, SMALLINT, TINYINT |
+| 6 | REAL |
+| 7 | FLOAT, DOUBLE |
+| 8 | TIME |
+| 9 | DATE, TIMESTAMP |
+
+### 7 bind (0x2068), 8 / 10 fetch (0x2526 / 0x2812), 9 close (0x26e0)
+Bind: each column gets a buffer (GlobalAlloc, col+0x12 handle, col+0x18 pointer) of col+0x14
+bytes (6 for DATE / TIME, 16 for TIMESTAMP, else from the precision) and SQLBindCol with the
+length / indicator at col+0xe; reply 10 bytes starting with 7.
+Fetch: SQLFetch; reply 8 bytes starting with 8 (100 = no more rows ends the query and frees
+the column table). With a row (0x2812), each column is written after a length word: NULL
+(indicator -1) specially; by SQL type (table 0x2ba6, type + 1): DATE / TIME / TIMESTAMP as text
+(0x2ee0, formats "11-Nov-11 00:00:00" with %02d fields), binary types copied (col+0x14 bytes),
+everything else as a NUL-terminated string.
