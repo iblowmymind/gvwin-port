@@ -745,11 +745,17 @@ impl Machine {
         let state = PDA + off as u32;
         let next = self.rd(state)?;
         self.wr(cell, next)?;
+        if std::env::var_os("GVWIN_TRACE_SV").is_some() {
+            eprintln!("SV alloc pri {pri} {:#x} psb {} next {:#x} @insn {}", off, self.psb_index(), next, self.insns);
+        }
         Ok(state)
     }
     fn free_state(&mut self, pri: u16, state: u32) -> R<()> {
         let cell = PDA + 8 + (pri as u32 & 7);
         let head = self.rd(cell)?;
+        if std::env::var_os("GVWIN_TRACE_SV").is_some() {
+            eprintln!("SV free pri {pri} {:#x} psb {} head {:#x} @insn {}", state - PDA, self.psb_index(), head, self.insns);
+        }
         self.wr(state, head)?;
         self.wr(cell, (state - PDA) as u16)
     }
