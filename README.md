@@ -16,12 +16,14 @@ downloads the two CD images from bitsavers (or takes them as arguments:
 1. `gvbuild` creates the largest volume GVWMAIN can address (1020 MB, stored as a dynamically
    allocated GVWDSK container that grows as pages are written), installs every GVWin 2.1
    package and module exactly as Setup's NATIVINS.DLL does (its x86 code is run by an
-   interpreter), applies the 2.2 upgrade (US English), fetches all printer fonts, enables
-   System Developer and Loader Developer mode in the WorkstationProfile, and copies the germ,
-   keyboard table, help files, Xerox TrueType fonts and a GVWIN.INI next to the disk;
-2. `gvwin` runs GlobalView unattended once (scripts/postinstall.gvs): logs on, catalogs the
-   printer fonts in the Font Loader, saves the font directory and logs off, leaving
-   `GVWIN001.DSK` ready to boot.
+   interpreter), applies the 2.2 upgrade (US English), enables System Developer and Loader
+   Developer mode in the WorkstationProfile, and copies the germ, keyboard table, help files,
+   Xerox TrueType fonts and a GVWIN.INI next to the disk;
+2. the printer fonts of the CD go in 25 at a time: `gvbuild --add-fonts` puts a batch on the
+   disk, then `gvwin` runs GlobalView unattended (scripts/postinstall.gvs): logs on, catalogs
+   the batch in the Font Loader (Save Font Directory) and logs off with Exit. (Cataloging all
+   of them in one logoff never finishes; batches do.) The result is `GVWIN001.DSK`, ready to
+   boot.
 
 ## Running
 ```bash

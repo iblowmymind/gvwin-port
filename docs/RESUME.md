@@ -28,13 +28,13 @@ re-download the ISOs (scripts/build-disk.sh does it) and recreate the tools from
   run (Font Loader > Save Font Directory, logoff) is being verified (see below).
 
 ## In progress
-1. **Logoff "Processing fonts" never finishes with the full printer-font set.** Control tests
-   (disk built without font injection, fonts copied in by hand through PC File Access, as the
-   installation guide describes): with all 146 PRNTFONT fonts the logoff font processing (FIS
-   contour fonts -> ICF) stops making progress (Pilot idle, no disk writes); with the six
-   Classic fonts (and later four Modern) it completes and the machine exits cleanly. So the
-   gvbuild injection is not the cause. Next: bisect the font set (count or particular files);
-   the user suspects a GlobalView limitation with ~170 fonts at once.
+1. **Logoff "Processing fonts" never finishes with too many contour fonts at once.**
+   Bisected (gvbuild --printer-fonts LIST, headless post-install): all 93 .PF_ fonts OK, all 55
+   .PP_ ("-PS") fonts stall, each half of those OK, 16 MB real memory doesn't help, and two
+   batches (28 + 27) on the same disk both catalog. A trigger-file process dump (patch kept in
+   the session scratchpad, not committed) showed ~80 ended worker processes parked on one
+   queue. Root cause (GlobalView limit or emulator) undetermined; build-disk.sh now installs
+   the fonts in batches of 25.
 2. Host services: all implemented (src/hostsvc). Host-side hooks still missing: real file
    drops onto the window (minifb has no drag and drop; `drop X Y FILE...` in scripts) and a
    Windows DDE server registration for GVDDE (`dde ...` in scripts). XDE-VP check on the
