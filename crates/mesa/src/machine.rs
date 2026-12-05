@@ -384,7 +384,7 @@ impl Machine {
             self.reschedule(true)?;
             let state = self.mem_peek_ok(PDA + faulted as u32 + 2)?;
             for (i, &w) in params.iter().enumerate() {
-                self.wr(PDA + state as u32 + SV_DATA + i as u32, w)?;
+                self.nf_wr(PDA + state as u32 + SV_DATA + i as u32, w)?;
             }
             Ok(())
         })();
@@ -546,19 +546,19 @@ impl Machine {
     pub fn save_stack(&mut self, state: u32) -> R<()> {
         for i in 0..STACK_LENGTH {
             let w = self.stack[i];
-            self.wr(state + i as u32, w)?;
+            self.nf_wr(state + i as u32, w)?;
         }
         let sw = ((self.break_byte as u16) << 8) | (self.sp as u16 & 0xF);
-        self.wr(state + SV_STATEWORD, sw)?;
+        self.nf_wr(state + SV_STATEWORD, sw)?;
         self.sp = 0;
         self.saved_sp = 0;
         self.break_byte = 0;
         Ok(())
     }
     pub fn load_stack(&mut self, state: u32) -> R<()> {
-        let sw = self.rd(state + SV_STATEWORD)?;
+        let sw = self.nf_rd(state + SV_STATEWORD)?;
         for i in 0..STACK_LENGTH {
-            self.stack[i] = self.rd(state + i as u32)?;
+            self.stack[i] = self.nf_rd(state + i as u32)?;
         }
         self.sp = (sw & 0xF) as usize;
         self.saved_sp = self.sp;
@@ -571,17 +571,33 @@ impl Machine {
     fn psb_addr(index: u16) -> u32 {
         PDA + index as u32 * 8
     }
+    /// Scheduler accesses to the PDA, frames and state vectors: GVWMAIN makes them through
+    /// host pointers (SaveProcess 0x19803, LoadProcess 0x199e2), so they never raise a page or
+    /// write-protect fault. A fault there would re-enter Fault with the process already moved
+    /// to a fault queue.
+    #[inline]
+    fn nf_rd(&mut self, va: u32) -> R<u16> {
+        self.mem.peek(va).ok_or_else(|| Ex::Error(format!("scheduler: unmapped address {va:#x}")))
+    }
+    #[inline]
+    fn nf_wr(&mut self, va: u32, v: u16) -> R<()> {
+        if self.mem.poke(va, v) {
+            Ok(())
+        } else {
+            Err(Ex::Error(format!("scheduler: unmapped address {va:#x}")))
+        }
+    }
     fn link(&mut self, psb: u16) -> R<u16> {
-        self.rd(Self::psb_addr(psb))
+        self.nf_rd(Self::psb_addr(psb))
     }
     fn set_link(&mut self, psb: u16, v: u16) -> R<()> {
-        self.wr(Self::psb_addr(psb), v)
+        self.nf_wr(Self::psb_addr(psb), v)
     }
     fn flags(&mut self, psb: u16) -> R<u16> {
-        self.rd(Self::psb_addr(psb) + 1)
+        self.nf_rd(Self::psb_addr(psb) + 1)
     }
     fn set_flags(&mut self, psb: u16, v: u16) -> R<()> {
-        self.wr(Self::psb_addr(psb) + 1, v)
+        self.nf_wr(Self::psb_addr(psb) + 1, v)
     }
     #[inline]
     pub fn psb_index(&self) -> u16 {
@@ -777,17 +793,17 @@ impl Machine {
     }
 
     fn empty_state(&mut self, pri: u16) -> R<bool> {
-        Ok(self.rd(PDA + 8 + (pri as u32 & 7))? == 0)
+        Ok(self.nf_rd(PDA + 8 + (pri as u32 & 7))? == 0)
     }
     fn alloc_state(&mut self, pri: u16) -> R<u32> {
         let cell = PDA + 8 + (pri as u32 & 7);
-        let off = self.rd(cell)?;
+        let off = self.nf_rd(cell)?;
         if off == 0 {
             return Err(Ex::Error(format!("allocState: no state vector for priority {pri}")));
         }
         let state = PDA + off as u32;
-        let next = self.rd(state)?;
-        self.wr(cell, next)?;
+        let next = self.nf_rd(state)?;
+        self.nf_wr(cell, next)?;
         if std::env::var_os("GVWIN_TRACE_SV").is_some() {
             eprintln!("SV alloc pri {pri} {:#x} psb {} next {:#x} @insn {}", off, self.psb_index(), next, self.insns);
         }
@@ -795,12 +811,12 @@ impl Machine {
     }
     fn free_state(&mut self, pri: u16, state: u32) -> R<()> {
         let cell = PDA + 8 + (pri as u32 & 7);
-        let head = self.rd(cell)?;
+        let head = self.nf_rd(cell)?;
         if std::env::var_os("GVWIN_TRACE_SV").is_some() {
             eprintln!("SV free pri {pri} {:#x} psb {} head {:#x} @insn {}", state - PDA, self.psb_index(), head, self.insns);
         }
-        self.wr(state, head)?;
-        self.wr(cell, (state - PDA) as u16)
+        self.nf_wr(state, head)?;
+        self.nf_wr(cell, (state - PDA) as u16)
     }
 
     fn save_process(&mut self, preemption: bool) -> R<()> {
@@ -809,27 +825,27 @@ impl Machine {
         let permanent = link & 2 != 0;
         if self.valid_context() {
             let a = self.lf_addr(LO_PC);
-            self.wr(a, self.pc)?;
+            self.nf_wr(a, self.pc)?;
         }
         if preemption {
             link |= 1;
             let state = if !permanent {
                 self.alloc_state(Self::prio(link))?
             } else {
-                PDA + self.rd(Self::psb_addr(psb) + 2)? as u32
+                PDA + self.nf_rd(Self::psb_addr(psb) + 2)? as u32
             };
             self.save_stack(state)?;
-            self.wr(state + SV_FRAME, self.lf)?;
+            self.nf_wr(state + SV_FRAME, self.lf)?;
             if !permanent {
-                self.wr(Self::psb_addr(psb) + 2, (state - PDA) as u16)?;
+                self.nf_wr(Self::psb_addr(psb) + 2, (state - PDA) as u16)?;
             }
         } else {
             link &= !1;
             if !permanent {
-                self.wr(Self::psb_addr(psb) + 2, self.lf)?;
+                self.nf_wr(Self::psb_addr(psb) + 2, self.lf)?;
             } else {
-                let state = PDA + self.rd(Self::psb_addr(psb) + 2)? as u32;
-                self.wr(state + SV_FRAME, self.lf)?;
+                let state = PDA + self.nf_rd(Self::psb_addr(psb) + 2)? as u32;
+                self.nf_wr(state + SV_FRAME, self.lf)?;
             }
         }
         self.set_link(psb, link)
@@ -839,11 +855,11 @@ impl Machine {
         let psb = self.psb_index();
         let mut link = self.link(psb)?;
         let permanent = link & 2 != 0;
-        let mut frame = self.rd(Self::psb_addr(psb) + 2)?;
+        let mut frame = self.nf_rd(Self::psb_addr(psb) + 2)?;
         if link & 1 != 0 {
             let state = PDA + frame as u32;
             self.load_stack(state)?;
-            frame = self.rd(state + SV_FRAME)?;
+            frame = self.nf_rd(state + SV_FRAME)?;
             if !permanent {
                 self.free_state(Self::prio(link), state)?;
             }
@@ -859,10 +875,10 @@ impl Machine {
             }
             if permanent {
                 let state = PDA + frame as u32;
-                frame = self.rd(state + SV_FRAME)?;
+                frame = self.nf_rd(state + SV_FRAME)?;
             }
         }
-        let mds = self.rd(Self::psb_addr(psb) + 4)?;
+        let mds = self.nf_rd(Self::psb_addr(psb) + 4)?;
         self.mds = (mds as u32) << 16;
         Ok(frame)
     }
