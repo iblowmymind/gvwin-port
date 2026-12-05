@@ -15,7 +15,7 @@ branch pushes that change the packaging. Its jobs:
      a tar archive of the disk, GVWIN.INI, the germ, KEYBD.DAT, the help files, the Xerox
      TrueType fonts and GV Admin's files. It is compressed with xz at its strongest settings:
      LZMA2 preset 9e, a 128 MiB dictionary, and pb=1 lp=1 for the disk's 16-bit words. A
-     freshly built installation of about 80 MB comes to about 18 MB.
+     freshly built installation of about 60 MB comes to about 16 MB; the AppImage is about 18 MB.
 2. **Package**, one job per platform, puts the archive into the program:
    - **Linux:** `scripts/package-linux.sh` builds an x86_64 AppImage with linuxdeploy. The
      archive is `usr/share/gvwin-port/gvwin-data.tar.xz`. Make the AppImage executable and run

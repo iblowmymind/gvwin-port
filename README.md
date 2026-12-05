@@ -33,7 +33,7 @@ downloads the two CD images from bitsavers (or takes them as arguments:
 
 ## Desktop packages
 The Package workflow builds a Linux AppImage, a macOS app and a Windows .exe. Each carries the
-whole installation (about 18 MB compressed), built in CI from the bitsavers CD images. On the
+whole installation (about 16 MB compressed), built in CI from the bitsavers CD images. On the
 first run it unpacks into the per-user data directory, then runs from there. That directory is
 `%APPDATA%\gvwin-port`, `~/Library/Application Support/gvwin-port` or
 `~/.local/share/gvwin-port`. See [docs/packaging.md](docs/packaging.md).
