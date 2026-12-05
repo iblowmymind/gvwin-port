@@ -725,6 +725,12 @@ free; else `PostMessage(hwnd, WM_DROPFILES, hDrop, 0)`; reply {9, 0xc, 0}.
     DefaultPath (NUL-terminated) @0xE}` (0x8e bytes, end of record); Pilot is then expected to
     store the files under DefaultPath (presumably through PC File Access - unverified) and
     send cmd 8.
+* Who sends cmd 6: GlobalView's Drag And Drop application. The one on the GVWin 2.2 CD is
+  still version 2.1 (31-Aug-95), and the GVWin 2.1 release notes say "Dragging an icon out of
+  your GlobalView workspace to the Windows environment is not supported." Tested in the port:
+  COPY / MOVE with the pointer outside the window (with GVWMAIN-like unclamped positions), a
+  click outside, and a press-and-drag of an icon off the window: no cmd 6 is ever sent, so the
+  drag-out half of DRAGDROP.EXE 2.2 is unreachable from GlobalView 2.2.
 * Side effects to flag: none of its own on files. The application receiving WM_DROPFILES may
   copy, move or open them. A port would need host drag-and-drop (XDND, etc.) or can ignore drags.
 
