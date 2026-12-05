@@ -28,22 +28,23 @@ re-download the ISOs (scripts/build-disk.sh does it) and recreate the tools from
   run (Font Loader > Save Font Directory, logoff) is being verified (see below).
 
 ## In progress
-1. **Pilot error during font processing** (blocks the post-install and LaserJet tests): after
-   Font Loader > Save Font Directory, logoff processes the printer fonts and Pilot posts the MP
-   error cycle 9999, 8049, 223 1919 2021 606 86 0 200, 223 1919 2021 606 85 1 0 (installation
-   guide: 80xx = problem after startup); the report process is PSB 85 (module gfi 0x198), woken
-   right after PSB 155 (font processing, module 0x154) does REQ + MW. The same report appears
-   when LP LJ4 Printing converts fonts on a disk damaged by killed sessions. On a fresh disk the
-   LJ4 conversion instead hit "running process not on the ready queue" (dequeue guard) after
-   17.7 G instructions. GVWIN_CHECK_READY=1 + GVWIN_RING=N now catch the first instruction that
-   leaves the running process off the ready queue; a run is in /home/user/work/pr1 (Xvfb :7,
-   driver $SCRATCH/gv.sh). GVWMAIN's REQ/SPP/save/load/fault were compared and match.
-2. LaserJet test (after 1): run LP LJ4 Printing, copy a document to the LJ4 printer icon,
-   GVWIN_KEEP_PCL=1 keeps SPOOL/last-job.pcl, check pcl2pdf.
-3. Host services left: DRAGDROP (needs host file drop support), INSTALAG, GVDDE (DDE).
-4. Four-bit-plane COLORBLT (0x1bb36) - optional.
+1. **Logoff "Processing fonts" never finishes with the full printer-font set.** Control tests
+   (disk built without font injection, fonts copied in by hand through PC File Access, as the
+   installation guide describes): with all 146 PRNTFONT fonts the logoff font processing (FIS
+   contour fonts -> ICF) stops making progress (Pilot idle, no disk writes); with the six
+   Classic fonts (and later four Modern) it completes and the machine exits cleanly. So the
+   gvbuild injection is not the cause. Next: bisect the font set (count or particular files);
+   the user suspects a GlobalView limitation with ~170 fonts at once.
+2. Host services left: DRAGDROP, INSTALAG, GVDDE (tables in docs/hostsvc-audit.md); XDE-VP
+   check on the user's own disk; long-file-name behaviour on the GlobalView side.
+3. Four-bit-plane COLORBLT (0x1bb36) - optional.
 
 ## Verified
+* LaserJet desktop printing end to end: LP LJ4 Printing loaded, a Classic document printed on
+  the Local (LJ4 Mode) printer -> PCL -> PDF (needs the Modern fonts too: a Blank Document's
+  default font; without them GlobalView says "Required fonts are not available").
+* PC File Access: listing with GlobalView names (serialized files, LZ-expanded), copying CD
+  fonts to the desktop deserializes them; all commands as PCFILACC (docs/hostsvc-audit.md).
 * Quick restart: Logoff > Exit with Quick Restart > Start, click YES in the attention window ->
   SUSPEND -> OUTLOAD; the next start resumes from it (logon sheet, no boot).
 * MP code as cursor (GVWMAIN 0x20cd0), Courier New 13 ppem digits.
