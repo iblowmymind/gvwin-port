@@ -1,6 +1,6 @@
 //! Pictures of a help file (`|bmN`, SHG / MRB containers): device-dependent and
 //! device-independent bitmaps, optionally RLE / LZ77 packed. Metafiles are not drawn.
-use super::{lz77, rle, Rd};
+use super::{context_hash, lz77, rle, Link, Rd};
 
 /// A decoded picture as 0xRRGGBB pixels.
 #[derive(Clone, Debug)]
@@ -8,8 +8,51 @@ pub struct Picture {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u32>,
-    /// hotspot rectangles (x, y, w, h) with their link data (SHG), not yet interpreted
-    pub hotspots: Vec<(i32, i32, i32, i32)>,
+    /// clickable regions (SHG): x, y, w, h in picture pixels and what they do
+    pub hotspots: Vec<(i32, i32, i32, i32, Link)>,
+}
+
+/// The hotspot block of an SHG picture: {byte 1, word n, dword macro size}, n records of
+/// {byte kind, byte, byte, word x, word y, word w, word h, dword hash}, the macro data, then two
+/// strings per hotspot (its name and its context name or macro). Kinds: 0xE2/0xE6 popup, 0xE3/
+/// 0xE7 jump (the 4 bit = invisible), 0xEA/0xEB/0xEE/0xEF the same into another file
+/// (`context>window@file` in the string), 0xC8/0xCC macro.
+fn hotspots(b: &[u8]) -> Vec<(i32, i32, i32, i32, Link)> {
+    let mut out = Vec::new();
+    if b.len() < 7 || b[0] != 1 {
+        return out;
+    }
+    let n = u16::from_le_bytes([b[1], b[2]]) as usize;
+    let macro_size = u32::from_le_bytes([b[3], b[4], b[5], b[6]]) as usize;
+    let recs = 7;
+    let mut strs = recs + n * 15 + macro_size;
+    let cstr = |p: &mut usize| -> String {
+        let start = (*p).min(b.len());
+        let end = b[start..].iter().position(|&c| c == 0).map(|i| start + i).unwrap_or(b.len());
+        *p = end + 1;
+        super::latin1(&b[start..end])
+    };
+    for i in 0..n {
+        let r = recs + i * 15;
+        let Some(rec) = b.get(r..r + 15) else { break };
+        let w16 = |o: usize| u16::from_le_bytes([rec[o], rec[o + 1]]) as i32;
+        let (kind, x, y, w, h) = (rec[0], w16(3), w16(5), w16(7), w16(9));
+        let hash = u32::from_le_bytes([rec[11], rec[12], rec[13], rec[14]]);
+        let _name = cstr(&mut strs);
+        let target = cstr(&mut strs);
+        let file = |t: &str| t.split_once('@').map(|(_, f)| f.to_string());
+        let ctx = |t: &str| t.split(['>', '@']).next().unwrap_or("").to_string();
+        let link = match kind & !4 {
+            0xE2 => Link::Popup { hash, file: None },
+            0xE3 => Link::Jump { hash, file: None },
+            0xEA => Link::Popup { hash: context_hash(&ctx(&target)), file: file(&target) },
+            0xEB => Link::Jump { hash: context_hash(&ctx(&target)), file: file(&target) },
+            0xC8 => Link::Macro(target),
+            _ => continue,
+        };
+        out.push((x, y, w, h, link));
+    }
+    out
 }
 
 pub fn decode(f: &[u8]) -> Option<Picture> {
@@ -139,9 +182,9 @@ fn decode_one(p: &[u8]) -> Option<Picture> {
     let colors_used = r.cu32() as usize;
     let _important = r.cu32();
     let csize = r.cu32() as usize;
-    let _hsize = r.cu32();
+    let hsize = r.cu32() as usize;
     let coff = r.u32() as usize;
-    let _hoff = r.u32();
+    let hoff = r.u32() as usize;
     if width == 0 || height == 0 || width > 8192 || height > 8192 {
         return None;
     }
@@ -195,7 +238,8 @@ fn decode_one(p: &[u8]) -> Option<Picture> {
             };
         }
     }
-    Some(Picture { width, height, pixels, hotspots: Vec::new() })
+    let spots = if hsize > 0 { p.get(hoff..(hoff + hsize).min(p.len())).map(hotspots).unwrap_or_default() } else { Vec::new() };
+    Some(Picture { width, height, pixels, hotspots: spots })
 }
 
 /// Metafile pictures of a `|bmN` file: (mapping mode, width, height) and the decompressed

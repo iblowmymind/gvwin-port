@@ -431,9 +431,16 @@ impl Layouter<'_> {
                 let w = &words[pl.word];
                 let px = pl.x + shift;
                 if let Some((n, pw, ph)) = w.picture {
-                    page.ops.push(Op::Picture { x: px as i32, y: (base - ph as f32) as i32, number: n });
+                    let top = (base - ph as f32) as i32;
+                    page.ops.push(Op::Picture { x: px as i32, y: top, number: n });
+                    // the picture's own clickable regions (SHG) come first, then a link around it
+                    if let Some(Some(pic)) = self.pictures.get(&n) {
+                        for (hx, hy, hw, hh, l) in &pic.hotspots {
+                            page.hotspots.push(Hotspot { x: px as i32 + hx, y: top + hy, w: *hw, h: *hh, link: l.clone() });
+                        }
+                    }
                     if let Some(l) = &w.link {
-                        page.hotspots.push(Hotspot { x: px as i32, y: (base - ph as f32) as i32, w: pw, h: ph, link: l.clone() });
+                        page.hotspots.push(Hotspot { x: px as i32, y: top, w: pw, h: ph, link: l.clone() });
                     }
                     continue;
                 }

@@ -24,6 +24,17 @@ fn main() {
         let kw = h.keywords();
         println!("keywords {}: {:?}", kw.len(), kw.iter().take(5).map(|(k, t)| (k, t.iter().map(|&i| &h.topics[i].title).collect::<Vec<_>>())).collect::<Vec<_>>());
         for i in 0..60u16 { if let Some(f) = h.file(&format!("|bm{i}")) { println!("bm{i}: {:02x?} -> {:?}", &f[..f.len().min(40)], h.picture(i).map(|p| (p.width, p.height))); } }
+        for i in 0..60u16 {
+            if let Some(p) = h.picture(i) {
+                for (x, y, w, hh, l) in &p.hotspots {
+                    let to = match l {
+                        winhelp::Link::Jump { hash, .. } | winhelp::Link::Popup { hash, .. } => h.topic_by_hash(*hash).map(|t| h.topics[t].title.clone()),
+                        _ => None,
+                    };
+                    println!("bm{i} hotspot {x},{y} {w}x{hh} {l:?} -> {to:?}");
+                }
+            }
+        }
         return;
     }
     let only: Option<usize> = args.get(2).and_then(|s| s.parse().ok());
