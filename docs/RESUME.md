@@ -43,7 +43,11 @@ re-download the ISOs (scripts/build-disk.sh does it) and recreate the tools from
    GVWMAIN's DI, BLT and Reschedule (0x19986: WDC != 0 -> RescheduleError) match ours, so this
    is Pilot behaviour under memory pressure, timing-dependent. With nRealPages=32768 (16 MB,
    a value Setup's Advanced Config allows) the batch passes; gvbuild now writes 32768 by
-   default (`--real-pages N`). Diagnostic patch (event ring, per-instruction trace) kept in the
+   default (`--real-pages N`). With 16 MB the batch then stops at logoff with a cycling MP
+   error report (Pilot's alternative to MP 915 when no debugger is attached: the codes
+   encode the failing process, procedure, address and stack; seen e.g. 0085, 0223, 2021):
+   very likely GlobalView's own far-east bug, not debugged. build-disk.sh leaves the CHIN*
+   and JPN* printer fonts out. Diagnostic patch (event ring, per-instruction trace) kept in the
    session scratchpad as diag-wdc.patch, not committed.
 2. Host services: all implemented (src/hostsvc). Host-side drops: X11 (XDND via an
    XdndProxy window; test sender examples/xdnd_send.rs, verified), Windows (WM_DROPFILES by
