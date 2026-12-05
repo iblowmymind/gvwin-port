@@ -288,16 +288,11 @@ fn run(cfg: Config) -> Result<(), String> {
         pixels: vec![0; cfg.width * cfg.height],
     };
 
-    let t0 = Instant::now();
     let result = if cfg.headless {
         run_headless(&cfg, &mut m, &mut screen, &keys, &shared)
     } else {
         run_window(&cfg, &mut m, &mut screen, &keys, &shared)
     };
-    if std::env::var_os("GVWIN_STATS").is_some() {
-        let s = t0.elapsed().as_secs_f64();
-        eprintln!("{} Mesa instructions in {s:.1} s ({:.1} M/s)", m.insns, m.insns as f64 / s / 1e6);
-    }
     if let Some(path) = &cfg.screenshot {
         screen.render(&mut m);
         std::fs::write(

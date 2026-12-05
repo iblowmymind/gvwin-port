@@ -342,15 +342,6 @@ impl Machine {
                 let mp = self.top(0);
                 self.sp -= 1;
                 self.mp = mp;
-                if mp == 8888 || mp == 9999 {
-                    if let Some(r) = self.ring.as_mut() {
-                        if !r.dumped {
-                            r.dumped = true;
-                            eprintln!("---- last instructions before MP {mp}");
-                            r.dump();
-                        }
-                    }
-                }
                 if std::env::var_os("GVWIN_TRACE_MP").is_some() {
                     eprintln!("MP={} insn={} gfi={:#x} pc={:#x} cb={:#x}", mp, self.insns, self.gfi, self.saved_pc, self.cb);
                 }
@@ -427,9 +418,6 @@ impl Machine {
                 let rp = self.long_at(2);
                 let vp = self.long_at(4);
                 self.sp -= 6;
-                if std::env::var_os("GVWIN_TRACE_MP").is_some() {
-                    eprintln!("MAPDISPLAY vp {vp:#x} rp {rp:#x} total {total} per_block {per_block} @insn {}", self.insns);
-                }
                 self.mem.map_display(vp, rp, total, per_block);
                 Ok(())
             }

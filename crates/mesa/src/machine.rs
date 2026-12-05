@@ -109,46 +109,6 @@ pub struct Machine {
     pub agents: Option<Box<dyn AgentBus>>,
     pub it_base: std::time::Instant,
     pub last_tick: std::time::Instant,
-    /// GVWIN_RING=N: the last N instructions (insn, psb, gfi, cb, pc, first code bytes), dumped
-    /// when Pilot posts its error report on the maintenance panel (MP 9999)
-    pub ring: Option<Ring>,
-    /// GVWIN_CHECK_READY: verify after control transfers that the running process is on the
-    /// ready queue; report (and dump the ring) the first time it is not
-    pub check_ready: bool,
-    /// WDC at the start of the current instruction (a fault restarts the instruction)
-    pub saved_wdc: u16,
-    /// GVWIN_TRACE_FAULTS: log every fault (index, parameters, process, location)
-    pub trace_faults: bool,
-}
-
-pub struct Ring {
-    pub entries: Vec<(u64, u16, u16, u32, u16, u32, u16)>,
-    /// stack depth and top two words before each entry's instruction
-    pub stk: Vec<(u8, u16, u16)>,
-    pub pos: usize,
-    pub dumped: bool,
-    /// GVWIN_RING_FULL: dump every entry
-    pub full: bool,
-}
-
-impl Ring {
-    pub fn dump(&self) {
-        // older entries only where the global frame (module) or process changes, the last
-        // 3000 in full
-        let n = self.entries.len();
-        let mut last = (u16::MAX, u16::MAX);
-        for i in 0..n {
-            let (insn, psb, gfi, cb, pc, bytes, wdc) = self.entries[(self.pos + i) % n];
-            let (sp, s0, s1) = self.stk[(self.pos + i) % n];
-            if insn == 0 {
-                continue;
-            }
-            if self.full || i + 3000 >= n || (psb, gfi) != last || (i > 0 && self.entries[(self.pos + i - 1) % n].6 != wdc) {
-                eprintln!("R {insn} psb={psb} gfi={gfi:#x} cb={cb:#x} pc={pc:#x} code={bytes:08x} wdc={wdc} sp={sp} tos={s0:04x} {s1:04x}");
-            }
-            last = (psb, gfi);
-        }
-    }
 }
 
 pub const TRANSFER_BUDGET: i32 = 2000;
@@ -186,16 +146,6 @@ impl Machine {
             agents: Some(Box::new(NullAgents)),
             it_base: std::time::Instant::now(),
             last_tick: std::time::Instant::now(),
-            check_ready: std::env::var_os("GVWIN_CHECK_READY").is_some(),
-            saved_wdc: 1,
-            trace_faults: std::env::var_os("GVWIN_TRACE_FAULTS").is_some(),
-            ring: std::env::var("GVWIN_RING").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).map(|n| Ring {
-                entries: vec![(0, 0, 0, 0, 0, 0, 0); n],
-                stk: vec![(0, 0, 0); n],
-                pos: 0,
-                dumped: false,
-                full: std::env::var_os("GVWIN_RING_FULL").is_some(),
-            }),
         }
     }
 
@@ -391,40 +341,6 @@ impl Machine {
     }
 
     pub fn fault(&mut self, fi: u32, params: &[u16]) -> Ex {
-        if self.trace_faults {
-            eprintln!(
-                "PF {fi} {:04x?} psb {} gfi {:#x} pc {:#x} insn {} op {:04x}",
-                params,
-                self.psb >> 3,
-                self.gfi,
-                self.saved_pc,
-                self.insns,
-                self.mem.peek(self.cb + (self.saved_pc as u32 >> 1)).unwrap_or(0)
-            );
-        }
-        if self.saved_wdc != 0 && std::env::var_os("GVWIN_TRACE_MP").is_some() {
-            eprintln!(
-                "FAULT {fi} {:04x?} with interrupts disabled (wdc {}, insn {}, psb {}, gfi {:#x}, pc {:#x}, op {:02x?})",
-                params,
-                self.saved_wdc,
-                self.insns,
-                self.psb >> 3,
-                self.gfi,
-                self.saved_pc,
-                self.mem.peek(self.cb + (self.saved_pc as u32 >> 1)).unwrap_or(0)
-            );
-        }
-        if self.wdc != self.saved_wdc && std::env::var_os("GVWIN_TRACE_MP").is_some() {
-            eprintln!(
-                "FAULT {fi} restarts an instruction that changed WDC {} -> {} (insn {}, psb {}, gfi {:#x}, pc {:#x})",
-                self.saved_wdc,
-                self.wdc,
-                self.insns,
-                self.psb >> 3,
-                self.gfi,
-                self.saved_pc
-            );
-        }
         let r: R<()> = (|| {
             let faulted = self.psb;
             let queue = PDA + 0x30 + fi * 2;
@@ -435,7 +351,7 @@ impl Machine {
             self.reschedule(true)?;
             let state = self.mem_peek_ok(PDA + faulted as u32 + 2)?;
             for (i, &w) in params.iter().enumerate() {
-                self.nf_wr(PDA + state as u32 + SV_DATA + i as u32, w)?;
+                self.wr(PDA + state as u32 + SV_DATA + i as u32, w)?;
             }
             Ok(())
         })();
@@ -597,19 +513,19 @@ impl Machine {
     pub fn save_stack(&mut self, state: u32) -> R<()> {
         for i in 0..STACK_LENGTH {
             let w = self.stack[i];
-            self.nf_wr(state + i as u32, w)?;
+            self.wr(state + i as u32, w)?;
         }
         let sw = ((self.break_byte as u16) << 8) | (self.sp as u16 & 0xF);
-        self.nf_wr(state + SV_STATEWORD, sw)?;
+        self.wr(state + SV_STATEWORD, sw)?;
         self.sp = 0;
         self.saved_sp = 0;
         self.break_byte = 0;
         Ok(())
     }
     pub fn load_stack(&mut self, state: u32) -> R<()> {
-        let sw = self.nf_rd(state + SV_STATEWORD)?;
+        let sw = self.rd(state + SV_STATEWORD)?;
         for i in 0..STACK_LENGTH {
-            self.stack[i] = self.nf_rd(state + i as u32)?;
+            self.stack[i] = self.rd(state + i as u32)?;
         }
         self.sp = (sw & 0xF) as usize;
         self.saved_sp = self.sp;
@@ -622,33 +538,17 @@ impl Machine {
     fn psb_addr(index: u16) -> u32 {
         PDA + index as u32 * 8
     }
-    /// Scheduler accesses to the PDA, frames and state vectors: GVWMAIN makes them through
-    /// host pointers (SaveProcess 0x19803, LoadProcess 0x199e2), so they never raise a page or
-    /// write-protect fault. A fault there would re-enter Fault with the process already moved
-    /// to a fault queue.
-    #[inline]
-    fn nf_rd(&mut self, va: u32) -> R<u16> {
-        self.mem.peek(va).ok_or_else(|| Ex::Error(format!("scheduler: unmapped address {va:#x}")))
-    }
-    #[inline]
-    fn nf_wr(&mut self, va: u32, v: u16) -> R<()> {
-        if self.mem.poke(va, v) {
-            Ok(())
-        } else {
-            Err(Ex::Error(format!("scheduler: unmapped address {va:#x}")))
-        }
-    }
     fn link(&mut self, psb: u16) -> R<u16> {
-        self.nf_rd(Self::psb_addr(psb))
+        self.rd(Self::psb_addr(psb))
     }
     fn set_link(&mut self, psb: u16, v: u16) -> R<()> {
-        self.nf_wr(Self::psb_addr(psb), v)
+        self.wr(Self::psb_addr(psb), v)
     }
     fn flags(&mut self, psb: u16) -> R<u16> {
-        self.nf_rd(Self::psb_addr(psb) + 1)
+        self.rd(Self::psb_addr(psb) + 1)
     }
     fn set_flags(&mut self, psb: u16, v: u16) -> R<()> {
-        self.nf_wr(Self::psb_addr(psb) + 1, v)
+        self.wr(Self::psb_addr(psb) + 1, v)
     }
     #[inline]
     pub fn psb_index(&self) -> u16 {
@@ -702,22 +602,12 @@ impl Machine {
         if Self::next_of(link) != psb {
             prev = if src == 0 { psb } else { Self::tail(queue) };
             let mut temp;
-            let mut guard = 0;
             loop {
                 temp = self.link(prev)?;
                 if Self::next_of(temp) == psb {
                     break;
                 }
                 prev = Self::next_of(temp);
-                guard += 1;
-                if guard > 1024 {
-                    return Err(Ex::Error(format!(
-                        "dequeue: PSB {psb} is not on the queue at {src:#x} (word {queue:#06x}, running {}, current PSB {}, insn {})",
-                        self.running,
-                        self.psb >> 3,
-                        self.insns
-                    )));
-                }
             }
             temp = Self::with_next(temp, Self::next_of(link));
             self.set_link(prev, temp)?;
@@ -844,30 +734,24 @@ impl Machine {
     }
 
     fn empty_state(&mut self, pri: u16) -> R<bool> {
-        Ok(self.nf_rd(PDA + 8 + (pri as u32 & 7))? == 0)
+        Ok(self.rd(PDA + 8 + (pri as u32 & 7))? == 0)
     }
     fn alloc_state(&mut self, pri: u16) -> R<u32> {
         let cell = PDA + 8 + (pri as u32 & 7);
-        let off = self.nf_rd(cell)?;
+        let off = self.rd(cell)?;
         if off == 0 {
             return Err(Ex::Error(format!("allocState: no state vector for priority {pri}")));
         }
         let state = PDA + off as u32;
-        let next = self.nf_rd(state)?;
-        self.nf_wr(cell, next)?;
-        if std::env::var_os("GVWIN_TRACE_SV").is_some() {
-            eprintln!("SV alloc pri {pri} {:#x} psb {} next {:#x} @insn {}", off, self.psb_index(), next, self.insns);
-        }
+        let next = self.rd(state)?;
+        self.wr(cell, next)?;
         Ok(state)
     }
     fn free_state(&mut self, pri: u16, state: u32) -> R<()> {
         let cell = PDA + 8 + (pri as u32 & 7);
-        let head = self.nf_rd(cell)?;
-        if std::env::var_os("GVWIN_TRACE_SV").is_some() {
-            eprintln!("SV free pri {pri} {:#x} psb {} head {:#x} @insn {}", state - PDA, self.psb_index(), head, self.insns);
-        }
-        self.nf_wr(state, head)?;
-        self.nf_wr(cell, (state - PDA) as u16)
+        let head = self.rd(cell)?;
+        self.wr(state, head)?;
+        self.wr(cell, (state - PDA) as u16)
     }
 
     fn save_process(&mut self, preemption: bool) -> R<()> {
@@ -876,27 +760,27 @@ impl Machine {
         let permanent = link & 2 != 0;
         if self.valid_context() {
             let a = self.lf_addr(LO_PC);
-            self.nf_wr(a, self.pc)?;
+            self.wr(a, self.pc)?;
         }
         if preemption {
             link |= 1;
             let state = if !permanent {
                 self.alloc_state(Self::prio(link))?
             } else {
-                PDA + self.nf_rd(Self::psb_addr(psb) + 2)? as u32
+                PDA + self.rd(Self::psb_addr(psb) + 2)? as u32
             };
             self.save_stack(state)?;
-            self.nf_wr(state + SV_FRAME, self.lf)?;
+            self.wr(state + SV_FRAME, self.lf)?;
             if !permanent {
-                self.nf_wr(Self::psb_addr(psb) + 2, (state - PDA) as u16)?;
+                self.wr(Self::psb_addr(psb) + 2, (state - PDA) as u16)?;
             }
         } else {
             link &= !1;
             if !permanent {
-                self.nf_wr(Self::psb_addr(psb) + 2, self.lf)?;
+                self.wr(Self::psb_addr(psb) + 2, self.lf)?;
             } else {
-                let state = PDA + self.nf_rd(Self::psb_addr(psb) + 2)? as u32;
-                self.nf_wr(state + SV_FRAME, self.lf)?;
+                let state = PDA + self.rd(Self::psb_addr(psb) + 2)? as u32;
+                self.wr(state + SV_FRAME, self.lf)?;
             }
         }
         self.set_link(psb, link)
@@ -906,11 +790,11 @@ impl Machine {
         let psb = self.psb_index();
         let mut link = self.link(psb)?;
         let permanent = link & 2 != 0;
-        let mut frame = self.nf_rd(Self::psb_addr(psb) + 2)?;
+        let mut frame = self.rd(Self::psb_addr(psb) + 2)?;
         if link & 1 != 0 {
             let state = PDA + frame as u32;
             self.load_stack(state)?;
-            frame = self.nf_rd(state + SV_FRAME)?;
+            frame = self.rd(state + SV_FRAME)?;
             if !permanent {
                 self.free_state(Self::prio(link), state)?;
             }
@@ -926,33 +810,12 @@ impl Machine {
             }
             if permanent {
                 let state = PDA + frame as u32;
-                frame = self.nf_rd(state + SV_FRAME)?;
+                frame = self.rd(state + SV_FRAME)?;
             }
         }
-        let mds = self.nf_rd(Self::psb_addr(psb) + 4)?;
+        let mds = self.rd(Self::psb_addr(psb) + 4)?;
         self.mds = (mds as u32) << 16;
         Ok(frame)
-    }
-
-    /// Is the running process on the ready queue? (debug check)
-    pub fn running_is_ready(&mut self) -> bool {
-        let q = self.mem.peek(PDA).unwrap_or(0);
-        let tail = Self::tail(q);
-        let me = self.psb_index();
-        if tail == 0 {
-            return false;
-        }
-        let mut p = tail;
-        for _ in 0..1100 {
-            if p == me {
-                return true;
-            }
-            p = Self::next_of(self.mem.peek(Self::psb_addr(p)).unwrap_or(0));
-            if p == tail {
-                return false;
-            }
-        }
-        false
     }
 
     /// PrincOps 10.4.1 scheduler.

@@ -115,24 +115,6 @@ impl Machine {
             if self.running {
                 self.saved_pc = self.pc;
                 self.saved_sp = self.sp;
-                self.saved_wdc = self.wdc;
-                if self.ring.is_some() {
-                    let (cb, pc) = (self.cb, self.pc);
-                    let w = self.mem.peek(cb + (pc as u32 >> 1)).unwrap_or(0) as u32;
-                    let w2 = self.mem.peek(cb + (pc as u32 >> 1) + 1).unwrap_or(0) as u32;
-                    let bytes = if pc & 1 == 0 { w << 16 | w2 } else { (w << 24) | (w2 << 8) };
-                    let e = (self.insns, self.psb >> 3, self.gfi, cb, pc, bytes, self.wdc);
-                    let r = self.ring.as_mut().unwrap();
-                    let n = r.entries.len();
-                    r.entries[r.pos] = e;
-                    let sp = self.sp;
-                    r.stk[r.pos] = (
-                        sp as u8,
-                        if sp > 0 { self.stack[sp - 1] } else { 0 },
-                        if sp > 1 { self.stack[sp - 2] } else { 0 },
-                    );
-                    r.pos = (r.pos + 1) % n;
-                }
                 match self.step() {
                     Ok(()) | Err(Ex::Abort) => {}
                     Err(e) => return Some(e),
@@ -147,12 +129,7 @@ impl Machine {
                 }
                 self.tick_timer();
                 self.transferred = true;
-                // nothing to wake (or interrupts disabled): idle and give the host control
-                // back; spinning here would hang the host loop
-                if self.wp != 0 && self.wdc != 0 && std::env::var_os("GVWIN_TRACE_MP").is_some() {
-                    eprintln!("idle with interrupts disabled: wp {:04x} wdc {} @insn {}", self.wp, self.wdc, self.insns);
-                }
-                if self.wp == 0 || self.wdc != 0 {
+                if self.wp == 0 {
                     if let Some(mut a) = self.agents.take() {
                         a.idle(self, 1);
                         self.agents = Some(a);
@@ -162,44 +139,6 @@ impl Machine {
             }
             if self.transferred {
                 self.transferred = false;
-                if self.check_ready && self.running && self.psb_index() != 0 && !self.running_is_ready() {
-                    self.check_ready = false;
-                    eprintln!(
-                        "CHECK: running PSB {} is not on the ready queue (insn {}, gfi {:#x}, pc {:#x}, ready word {:#06x}, wdc {})",
-                        self.psb_index(),
-                        self.insns,
-                        self.gfi,
-                        self.pc,
-                        self.mem.peek(crate::consts::PDA).unwrap_or(0),
-                        self.wdc
-                    );
-                    let pda = crate::consts::PDA;
-                    let count = self.mem.peek(pda + 1).unwrap_or(0) as u32;
-                    eprintln!("PDA ready {:#06x} count {} state {:04x?} wp {:#06x} ptc {}", self.mem.peek(pda).unwrap_or(0), count,
-                        (0..8).map(|i| self.mem.peek(pda + 8 + i).unwrap_or(0)).collect::<Vec<_>>(), self.wp, self.ptc);
-                    for i in 0..count {
-                        let a = pda + (8 + i) * 8;
-                        let w: Vec<u16> = (0..4).map(|k| self.mem.peek(a + k).unwrap_or(0)).collect();
-                        if w != [0, 0, 0, 0] {
-                            eprintln!("PSB {} link {:04x} (pri {} next {} {}{}{}) flags {:04x} (cleanup {} {}{}) context {:04x} timeout {}",
-                                8 + i, w[0], w[0] >> 13, (w[0] >> 3) & 0x3ff,
-                                if w[0] & 1 != 0 { "preempted " } else { "" }, if w[0] & 2 != 0 { "permanent " } else { "" }, if w[0] & 4 != 0 { "failed" } else { "" },
-                                w[1], (w[1] >> 3) & 0x3ff, if w[1] & 2 != 0 { "waiting " } else { "" }, if w[1] & 1 != 0 { "abort" } else { "" },
-                                w[2], w[3]);
-                        }
-                    }
-                    eprintln!("fault queues/conditions {:04x?}", (0..8).map(|i| self.mem.peek(pda + 0x30 + i).unwrap_or(0)).collect::<Vec<_>>());
-                    for lvl in 0..16u32 {
-                        let c = self.mem.peek(pda + 16 + lvl * 2).unwrap_or(0);
-                        if c != 0 {
-                            eprintln!("interrupt level {lvl} condition {c:#06x}");
-                        }
-                    }
-                    if let Some(r) = self.ring.as_mut() {
-                        r.dumped = true;
-                        r.dump();
-                    }
-                }
                 self.transfer_budget -= 1;
                 if self.transfer_budget <= 0 {
                     self.transfer_budget = TRANSFER_BUDGET;
