@@ -375,6 +375,15 @@ fn main() {
                     }
                     return;
                 }
+                Ok(gvwin::frontend::adminui::Choice::Installer) => {
+                    let mut c = cfg.clone();
+                    c.admin = None;
+                    c.boot_from = "stream".into();
+                    c.boot_switches.push('u');
+                    if let Err(e) = run(c) {
+                        eprintln!("gvwin: {e}");
+                    }
+                }
                 Ok(gvwin::frontend::adminui::Choice::Quit) => return,
                 Err(e) => {
                     eprintln!("gvwin: {e}");

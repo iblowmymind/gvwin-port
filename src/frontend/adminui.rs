@@ -12,6 +12,8 @@ pub enum Choice {
     Task(&'static str),
     /// start GlobalView with these boot switches
     Start(String),
+    /// GV Installer: the NS Installer from the boot stream (gvwmain /l=stream /s=u)
+    Installer,
     Quit,
 }
 
@@ -102,6 +104,7 @@ pub fn menu(gvwin_dir: &Path) -> Result<Choice, String> {
     let mut win: Option<Window> = None;
     loop {
         let mut items: Vec<String> = TASKS.iter().map(|t| t.4.to_string()).collect();
+        items.push("GV Installer (NS Installer from the GVWin directory)".into());
         items.push("Boot Switches (next start only)...".into());
         items.push("Start GlobalView".into());
         items.push("Cancel GV Admin".into());
@@ -126,7 +129,8 @@ pub fn menu(gvwin_dir: &Path) -> Result<Choice, String> {
             return Ok(Choice::Task(name));
         }
         match i - TASKS.len() {
-            0 => {
+            0 => return Ok(Choice::Installer),
+            1 => {
                 let mut on = [false; 3];
                 loop {
                     let mut items: Vec<String> = SWITCHES.iter().zip(on).map(|((l, _), o)| format!("[{}]  {l}", if o { "x" } else { " " })).collect();
@@ -147,7 +151,7 @@ pub fn menu(gvwin_dir: &Path) -> Result<Choice, String> {
                     }
                 }
             }
-            1 => return Ok(Choice::Start(String::new())),
+            2 => return Ok(Choice::Start(String::new())),
             _ => return Ok(Choice::Quit),
         }
     }
