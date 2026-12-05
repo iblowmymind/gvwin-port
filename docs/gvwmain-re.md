@@ -386,7 +386,10 @@ The timeout tick: a Windows timer (WM_TIMER 0x113) handled by the processor agen
 GVWMAIN has no panel window: a non-zero MP code becomes the mouse cursor. It creates two 32x32
 monochrome masks (GetSystemMetrics SM_CXCURSOR/SM_CYCURSOR), clears them with BLACKNESS and
 WHITENESS (a white square), prints `sprintf("%04d", mp)` with DrawText in "Courier New",
-shrinking the font until DT_CALCRECT fits, builds the cursor and sets it. MP 0 restores the
+shrinking the font until DT_CALCRECT fits (13 pixels per em for four Courier New digits: 8-pixel
+advances), draws the text black from (0,0) into the XOR mask (the AND mask is all 0), creates the
+cursor with its hotspot at the centre (cx/2, cy/2), and sets it as the class cursor. MP 0 restores the
 normal cursor (0x172a0); the next cursor pattern from Pilot (display agent) replaces it, which is
 why 8000 shows briefly at the end of booting. Port: DisplayAgent::mp_cursor,
-frontend::display::draw_mp_cursor (built-in digit glyphs).
+frontend::display::draw_mp_cursor with the Windows rendering of Courier New's digits at 13 ppem
+(extracted from Microsoft's cour.ttf 2.82 with hinted monochrome rasterization).

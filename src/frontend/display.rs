@@ -120,24 +120,28 @@ pub fn draw_cursor(
     }
 }
 
-/// 5x7 digit glyphs (one row per byte, bit 4 = leftmost column).
-const DIGITS: [[u8; 7]; 10] = [
-    [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
-    [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
-    [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
-    [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
-    [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
-    [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
-    [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
-    [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-    [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
-    [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+/// The digits GVWMAIN's MP cursor shows: Courier New at -13 (13 pixels per em), the size its
+/// font loop (0x20e35) settles on for four digits in 32 pixels, as the Windows rasterizer draws
+/// them (monochrome, hinted): an 8x15 cell per digit, bit 7 = leftmost pixel, baseline below row
+/// 10 (tmAscent 11). Rendered from Microsoft's Courier New 2.82 (cour.ttf, core fonts package).
+const MP_DIGITS: [[u8; 15]; 10] = [
+    [0, 0, 0, 60, 66, 66, 66, 66, 66, 66, 60, 0, 0, 0, 0],
+    [0, 0, 8, 56, 8, 8, 8, 8, 8, 62, 0, 0, 0, 0, 0],
+    [0, 0, 0, 56, 68, 4, 8, 16, 32, 68, 124, 0, 0, 0, 0],
+    [0, 0, 0, 56, 68, 4, 24, 4, 4, 68, 56, 0, 0, 0, 0],
+    [0, 0, 0, 12, 20, 36, 36, 126, 4, 4, 14, 0, 0, 0, 0],
+    [0, 0, 0, 62, 32, 32, 60, 2, 2, 66, 60, 0, 0, 0, 0],
+    [0, 0, 0, 14, 16, 32, 60, 34, 34, 34, 28, 0, 0, 0, 0],
+    [0, 0, 0, 126, 66, 2, 4, 4, 8, 8, 8, 0, 0, 0, 0],
+    [0, 0, 0, 60, 66, 66, 60, 66, 66, 66, 60, 0, 0, 0, 0],
+    [0, 0, 0, 60, 66, 66, 66, 62, 2, 4, 120, 0, 0, 0, 0],
 ];
 
 /// The maintenance-panel code as GVWMAIN shows it in place of the cursor (WRMP 0x20cd0): a
-/// 32x32 cursor, white with the code printed "%04d" in black (GVWMAIN uses Courier New shrunk to
-/// fit; here built-in digit glyphs drawn twice as tall).
+/// 32x32 cursor whose AND mask is all 0 and XOR mask white with "%04d" drawn black from (0,0)
+/// by DrawText, hotspot at its centre (CreateCursor cx/2, cy/2). (x, y) is the pointer.
 pub fn draw_mp_cursor(out: &mut [u32], width: usize, height: usize, mp: u16, x: i32, y: i32) {
+    let (x, y) = (x - 16, y - 16);
     let text = format!("{:04}", mp % 10000);
     let mut put = |px: i32, py: i32, c: u32| {
         if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
@@ -150,15 +154,11 @@ pub fn draw_mp_cursor(out: &mut [u32], width: usize, height: usize, mp: u16, x: 
         }
     }
     for (i, ch) in text.bytes().enumerate() {
-        let g = &DIGITS[(ch - b'0') as usize];
-        let gx = x + 1 + i as i32 * 8;
-        let gy = y + 9;
+        let g = &MP_DIGITS[(ch - b'0') as usize];
         for (row, bits) in g.iter().enumerate() {
-            for col in 0..5 {
-                if bits >> (4 - col) & 1 != 0 {
-                    for k in 0..2 {
-                        put(gx + col + 1, gy + row as i32 * 2 + k, 0x000000);
-                    }
+            for col in 0..8 {
+                if bits >> (7 - col) & 1 != 0 {
+                    put(x + i as i32 * 8 + col, y + row as i32, 0x000000);
                 }
             }
         }
@@ -238,5 +238,19 @@ mod tests {
         let mut big = Vec::new();
         upscale(&[1, 2], 2, 1, 2, &mut big);
         assert_eq!(big, vec![1, 1, 2, 2, 1, 1, 2, 2]);
+    }
+}
+
+#[cfg(test)]
+mod mp_cursor_tests {
+    #[test]
+    fn mp_cursor_layout() {
+        let mut px = vec![0x808080u32; 40 * 40];
+        super::draw_mp_cursor(&mut px, 40, 40, 8000, 20, 20);
+        let row = |y: usize| -> String { (4..36).map(|x| if px[y * 40 + x] == 0 { '#' } else { '.' }).collect() };
+        // the square covers (4,4)..(36,36); "8000" top row of ink is cell row 3
+        assert_eq!(px[4 * 40 + 4], 0xffffff);
+        assert_eq!(row(4 + 3), "..####....####....####....####..");
+        assert_eq!(px[3 * 40 + 4], 0x808080);
     }
 }
