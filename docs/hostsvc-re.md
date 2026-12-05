@@ -7,18 +7,25 @@ docs/stream-re.md. The port replaces each program by a native
 `mesa::agents::StreamService` that the front end's `Host::stream_service(server)` creates.
 
 ## Server IDs (StrAccept argument, from each program's data segment)
-| server | program | service | port status |
+| server | program | service | port |
 |---|---|---|---|
-| 0x01 | PCFILACC.EXE | PC File Access (PC directories as GlobalView file drawers) | documented (docs/hostsvc-protocols.md), not yet implemented |
-| 0x65 | CUTPASTE.EXE | Cut & Paste with the Windows clipboard | native (src/hostsvc/cutpaste.rs, host clipboard) |
-| 0x69 | GVWHELP.EXE | On-line help, Quick Tour, About box | native (src/hostsvc/help.rs) |
-| 0x6b | DRAGDROP.EXE | Drag & drop of Windows files onto the desktop | documented (docs/hostsvc-protocols.md), not yet implemented |
-| 0x6c | WNDCTRL.EXE | Window control (Pilot connects at every boot: queries 0xa and 0xc, then closes); the close box and size changes are notified on the connection or on a stream to server 0x6a | native (src/hostsvc/window.rs) |
-| 0x6f | INSTALAG.EXE | Install agent | documented (docs/hostsvc-protocols.md), not yet implemented |
-| 0xc8 | LAUNCHER.EXE | Launcher (ShellExecute of a PC file, reports when the program ends) | native (src/hostsvc/launcher.rs, GVWIN.INI [Drives] maps DOS drives) |
-| (create) | GVDDE.EXE | DDE link | documented (docs/hostsvc-protocols.md), not yet implemented |
+| 0x01 | PCFILACC.EXE | PC File Access (PC directories as GlobalView file drawers, long names) | src/hostsvc/pcfile.rs |
+| 0x65 | CUTPASTE.EXE | Cut & Paste with the Windows clipboard | src/hostsvc/cutpaste.rs (host clipboard) |
+| 0x69 | GVWHELP.EXE | On-line help, Quick Tour, About box | src/hostsvc/help.rs (gvhelp viewer) |
+| 0x6b | DRAGDROP.EXE | Drag & drop of Windows files onto the desktop | src/hostsvc/dragdrop.rs; host drops in src/frontend/hostdrop.rs |
+| 0x6c | WNDCTRL.EXE | Window control (Pilot connects at every boot: queries 0xa and 0xc, then closes); the close box and size changes are notified on the connection or on a stream to server 0x6a | src/hostsvc/window.rs |
+| 0x6e | BOOTSTR.EXE | Boot stream (GV Admin, docs/gvadmin-re.md) | src/hostsvc/admin.rs |
+| 0x6f | INSTALAG.EXE | Install agent | src/hostsvc/install.rs |
+| 0xc8 | LAUNCHER.EXE | Launcher (ShellExecute of a PC file, reports when the program ends) | src/hostsvc/launcher.rs (GVWIN.INI [Drives] maps DOS drives) |
+| (create 0x20) | GVDDE.EXE | DDE server "CUSPDDE" | src/hostsvc/dde.rs; the DDEML server in src/frontend/hostdde.rs (Windows) |
+
 PSLINK.EXE and MSLINK.EXE do not import STREAM.DLL. GDIPRT.EXE (GDI printing) does; the port
-prints through the LaserJet path instead (crates/pcl2pdf), as required.
+prints through the LaserJet path instead (crates/pcl2pdf).
+
+Host-side drops are implemented for X11 (XDND, through an XdndProxy window; examples/xdnd_send.rs
+is a test sender), Windows (WM_DROPFILES, by subclassing the window) and macOS (an NSWindow
+dragging destination added at run time). The X11 path is verified in GlobalView; the Windows
+and macOS drops and the DDEML server are only compiled, not yet run.
 
 ## GVWHELP.EXE (server 0x69)
 * Start-up (seg 1:0x100-0x200): GMESSAGE ord 8 reads GVWIN.INI `[Help] HelpFile` into

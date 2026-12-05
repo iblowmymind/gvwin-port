@@ -16,6 +16,13 @@ GMESSAGE exports used below: 1 LoadGuamMessageString(id, buf, len), 6 GetGVWinDi
 (WIN.INI `[GVWin] path`, default `c:\GVWIN`, always ends in `\`), 8 GetGVWinProfileString
 (GVWIN.INI), 9 WriteGVWinProfileString, 10 UserDisplayWinExecError.
 
+Port status: `gvwin --admin` (src/frontend/adminui.rs, src/hostsvc/admin.rs) offers the
+options of GVWADMIN's main dialog. Extended Language Printing on/off is verified end to end (the
+Installer ran the script; switch `f` set and cleared in the User volume's boot switches). The
+Error Recovery deletions and File Check end with the Installer rebooting into another volume
+(File Check boots the Scavenger), which the port does not do yet. Reserved Disk Administration
+is not needed: the disk is created at the largest size GVWMAIN can address.
+
 ---------------------------------------------------------------------------------------------
 
 ## 1. BOOTSTR.EXE — boot stream server (server 110 = 0x6e)
