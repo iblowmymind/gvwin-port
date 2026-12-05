@@ -31,20 +31,32 @@ re-download the ISOs (scripts/build-disk.sh does it) and recreate the tools from
 1. **Logoff "Processing fonts" never finishes with too many contour fonts at once.**
    Bisected (gvbuild --printer-fonts LIST, headless post-install): all 93 .PF_ fonts OK, all 55
    .PP_ ("-PS") fonts stall, each half of those OK, 16 MB real memory doesn't help, and two
-   batches (28 + 27) on the same disk both catalog. A trigger-file process dump (patch kept in
-   the session scratchpad, not committed) showed ~80 ended worker processes parked on one
-   queue. Root cause (GlobalView limit or emulator) undetermined; build-disk.sh now installs
-   the fonts in batches of 25.
-2. Host services: all implemented (src/hostsvc). Host-side hooks still missing: real file
-   drops onto the window (minifb has no drag and drop; `drop X Y FILE...` in scripts) and a
-   Windows DDE server registration for GVDDE (`dde ...` in scripts). XDE-VP check on the
-   user's own disk (needs their C.7z unpacked).
+   batches (28 + 27) on the same disk both catalog. Still stalls (idle, 0% CPU, after Start on
+   the logoff sheet) with the process-switch fix (dfa93d5). Root cause undetermined;
+   build-disk.sh installs the fonts in batches of 25, which works (the user approved batches).
+   A build started with a binary from before dfa93d5 looped forever in `dequeue` on a
+   corrupted process queue during the last (CJK) batch: rebuilt with the fixed binary.
+2. Host services: all implemented (src/hostsvc). Host-side drops work on X11 (XDND via an
+   XdndProxy window, src/frontend/hostdrop.rs; test sender examples/xdnd_send.rs); Windows and
+   macOS drop hooks are still missing. Windows DDE server registration for GVDDE is not needed
+   yet (`dde ...` in scripts drives the protocol).
 3. Four-bit-plane COLORBLT (0x1bb36) - optional.
 
 ## Verified
 * LaserJet desktop printing end to end: LP LJ4 Printing loaded, a Classic document printed on
   the Local (LJ4 Mode) printer -> PCL -> PDF (needs the Modern fonts too: a Blank Document's
-  default font; without them GlobalView says "Required fonts are not available").
+  default font; without them GlobalView says "Required fonts are not available"). Print to a
+  copy of the Local printer on the desktop (or pick it with the document's Print button):
+  copying a document onto the "Local" entry inside Workstation > Local Devices gives the plain
+  print sheet and fails with "Courier error: noCourierAtRemoteSite" (GlobalView behaviour,
+  same with older builds of the emulator).
+* XDE-VP (GV Win): the user's serialized application (made on 2.3) copied in through PC File
+  Access, copied into the Loader and Run on a 2.2 disk: the XDE 15.0VP window opens, the
+  workspace menu's XDE entry and Cover desktop show the Tajo world (herald, Window Mgr and root
+  menus). The herald's "Time not set! Create no files!" is XDE's own check (current date
+  outside the bootfile's time frame, see Dwarf's xdeNoBlinkWorkAround), not an emulator bug.
+* Host file drop (X11): a text file dropped on the desktop became a GlobalView document with
+  its contents (icon named with the DOS path, as DRAGDROP.EXE sends full paths).
 * Cut & Paste both ways (window clipboard menu); long file names both ways (GlobalView sends
   the 8.3 and the long name when copying to the PC; the long one is created).
 * PC File Access: listing with GlobalView names (serialized files, LZ-expanded), copying CD
