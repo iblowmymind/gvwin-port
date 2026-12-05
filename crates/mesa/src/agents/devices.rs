@@ -510,17 +510,55 @@ impl MouseAgent {
 }
 
 // ------------------------------------------------------------------ tty (11)
+/// TTY agent (GVWMAIN transition 0xbe78, call 0xc000, TTD.DLL callbacks 0xc0bd / 0xc110).
+/// FCB (14 words): 0 interrupt selector, 1 command, 2 status, 3 data (low byte), 12 data
+/// available; 10, 11 and 13 start at 1. Command 1 transmits the data byte, command 2 receives
+/// one when data is available (status 5 when not); the character and "more follow" come
+/// back synchronously from the PC program. When the PC program has input it calls
+/// TTDMoreDataIsAvailable: data available := 1 and the interrupt is raised
+/// (`TtyAgent::input_ready`).
 #[derive(Default)]
-pub struct TtyAgent;
+pub struct TtyAgent {
+    pub fcb: u32,
+}
 impl TtyAgent {
     pub fn init(&mut self, m: &mut Machine, f: u32) {
+        self.fcb = f;
         for i in 0..14 {
             wr(m, f + i, 0);
         }
+        wr(m, f + 10, 1);
+        wr(m, f + 11, 1);
+        wr(m, f + 13, 1);
     }
-    pub fn call(&mut self, m: &mut Machine, f: u32) {
-        wr(m, f + 2, 0); // success
-        wr(m, f + 1, 0);
+    pub fn call(&mut self, m: &mut Machine, f: u32, host: &mut dyn Host) {
+        match rd(m, f + 1) {
+            1 => {
+                host.tty_transmit(rd(m, f + 3) as u8);
+                wr(m, f + 2, 0);
+            }
+            2 => {
+                if rd(m, f + 12) != 0 {
+                    let (c, more) = host.tty_receive();
+                    wr(m, f + 3, c as u16);
+                    wr(m, f + 12, more as u16);
+                    if more {
+                        m.raise_interrupt(rd(m, f));
+                    }
+                    wr(m, f + 2, 0);
+                } else {
+                    wr(m, f + 2, 5);
+                }
+            }
+            _ => wr(m, f + 2, 0),
+        }
+    }
+    /// The PC program has input (TTDMoreDataIsAvailable, GVWMAIN 0xc110).
+    pub fn input_ready(&mut self, m: &mut Machine) {
+        if self.fcb != 0 {
+            wr(m, self.fcb + 12, 1);
+            m.raise_interrupt(rd(m, self.fcb));
+        }
     }
 }
 

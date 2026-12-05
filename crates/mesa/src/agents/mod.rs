@@ -38,6 +38,13 @@ pub trait Host {
     fn stream_service(&mut self, _server: u32) -> Option<Box<dyn StreamService>> {
         None
     }
+    /// TTY agent (GVWMAIN 0xc000 through TTD.DLL to the registered PC program): Pilot sends
+    /// one character (TTDMesaTransmit).
+    fn tty_transmit(&mut self, _byte: u8) {}
+    /// Pilot asks for one character (TTDMesaReceive): (character, more characters follow).
+    fn tty_receive(&mut self) -> (u8, bool) {
+        (0, false)
+    }
 }
 pub struct NoHost;
 impl Host for NoHost {}
@@ -166,7 +173,7 @@ impl AgentBus for GuamAgents {
             idx::MOUSE => self.mouse.call(m, f, h),
             idx::PROCESSOR => self.processor.call(m, f),
             idx::STREAM => self.stream.call(m, f, h),
-            idx::TTY => self.tty.call(m, f),
+            idx::TTY => self.tty.call(m, f, h),
             idx::DISPLAY => self.display.call(m, f, h),
             // keyboard, serial and unregistered agents: GVWMAIN returns 2 (leave the loop)
             _ => return Some(2),
