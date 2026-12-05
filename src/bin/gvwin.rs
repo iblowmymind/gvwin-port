@@ -499,7 +499,7 @@ fn flush_print_jobs(cfg: &Config, shared: &Rc<RefCell<Shared>>) {
             let _ = std::fs::create_dir_all(&cfg.spool_dir);
             let _ = std::fs::write(cfg.spool_dir.join("last-job.pcl"), &job);
         }
-        let pdf = pcl2pdf::convert(&job);
+        let pdf = pcl2pdf::convert_on(&job, cfg.paper);
         match hostprint::spool(&pdf, &cfg.spool_dir) {
             Ok(path) => {
                 eprintln!(

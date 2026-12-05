@@ -55,17 +55,48 @@ impl Page {
     }
 }
 
-/// Convert a PCL job to PDF bytes.
+/// Convert a PCL job to PDF bytes (the printer's default paper: Letter).
 pub fn convert(pcl: &[u8]) -> Vec<u8> {
-    let pages = render(pcl);
+    convert_on(pcl, PAPER_LETTER)
+}
+
+/// Convert a PCL job to PDF bytes on a printer whose default paper (its front-panel setting,
+/// what ESC E selects when the job sends no page size) has the PCL paper code `paper`.
+pub fn convert_on(pcl: &[u8], paper: i64) -> Vec<u8> {
+    let pages = render_on(pcl, paper);
     pages_to_pdf(&pages)
 }
 
-/// Render a PCL job into pages.
+/// Render a PCL job into pages (default paper Letter).
 pub fn render(pcl: &[u8]) -> Vec<Page> {
+    render_on(pcl, PAPER_LETTER)
+}
+
+/// Render a PCL job into pages on a printer with default paper `paper` (PCL paper code).
+pub fn render_on(pcl: &[u8], paper: i64) -> Vec<Page> {
     let mut p = Printer::new();
+    p.default_paper = paper;
+    p.reset();
     p.run(pcl);
     p.finish()
+}
+
+/// PCL paper codes (ESC & l # A).
+pub const PAPER_LETTER: i64 = 2;
+pub const PAPER_LEGAL: i64 = 3;
+pub const PAPER_A4: i64 = 26;
+
+/// A paper name (Letter, Legal, A4, A5, A3, Executive) as its PCL paper code.
+pub fn paper_code(name: &str) -> Option<i64> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "letter" => PAPER_LETTER,
+        "legal" => PAPER_LEGAL,
+        "a4" => PAPER_A4,
+        "a5" => 25,
+        "a3" => 27,
+        "executive" => 1,
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -126,6 +157,10 @@ struct Printer {
     rect_h: i64,
     pattern_id: i64,
     copies: u32,
+    /// the paper ESC E selects (the printer's front-panel default)
+    default_paper: i64,
+    /// the current paper (PCL paper code)
+    paper: i64,
 }
 
 impl Printer {
@@ -157,6 +192,8 @@ impl Printer {
             rect_h: 0,
             pattern_id: 0,
             copies: 1,
+            default_paper: PAPER_LETTER,
+            paper: PAPER_LETTER,
         };
         p.reset();
         p
@@ -164,7 +201,7 @@ impl Printer {
 
     fn reset(&mut self) {
         self.eject(false);
-        self.set_paper(2);
+        self.set_paper(self.default_paper);
         self.landscape = false;
         self.units = 300;
         self.hmi = IU / 10;
@@ -177,6 +214,7 @@ impl Printer {
     }
 
     fn set_paper(&mut self, code: i64) {
+        self.paper = code;
         // (width, height) in 1/300 inch, LaserJet paper codes
         let (w, h) = match code {
             1 => (2175, 3150),  // executive
@@ -196,8 +234,11 @@ impl Printer {
     }
 
     fn update_offsets(&mut self) {
-        // LaserJet logical page: 1/4 inch from the left edge in portrait (60 dots in landscape)
-        self.left_offset = if self.landscape { 60 * IU / 300 } else { 75 * IU / 300 };
+        // LaserJet logical page: 75 dots from the left edge in portrait, 60 in landscape; on A4
+        // (and the other ISO sizes) 71 and 59
+        let iso = matches!(self.paper, 25..=27 | 90 | 91);
+        let (portrait, landscape) = if iso { (71, 59) } else { (75, 60) };
+        self.left_offset = if self.landscape { landscape * IU / 300 } else { portrait * IU / 300 };
         self.top_margin = IU / 2;
     }
 
@@ -743,6 +784,23 @@ mod tests {
         let mut v = vec![0x1b];
         v.extend_from_slice(s.as_bytes());
         v
+    }
+
+    #[test]
+    fn default_paper() {
+        // GlobalView sends no page size: the printer's default paper decides
+        let mut j = esc("E");
+        j.extend(esc("*c10a10b0P"));
+        let p = render_on(&j, PAPER_A4);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].width * 300 / p[0].dpi as usize, p[0].height * 300 / p[0].dpi as usize), (2480, 3508));
+        let p = render(&j);
+        assert_eq!((p[0].width * 300 / p[0].dpi as usize, p[0].height * 300 / p[0].dpi as usize), (2550, 3300));
+        // a page size in the job wins
+        let mut j = esc("E");
+        j.extend(esc("&l26A"));
+        j.extend(esc("*c10a10b0P"));
+        assert_eq!(render(&j)[0].width * 300 / render(&j)[0].dpi as usize, 2480);
     }
 
     #[test]

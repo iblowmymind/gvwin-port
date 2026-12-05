@@ -41,7 +41,9 @@ GVWIN.INI is read like GVWin did (`[Window] WorkspaceWidth/Height`, `[Display] M
 `[Disk] DiskPath`, `[Help]`, `[Print]`, `[Processor] ID`).
 
 * Printing: GlobalView's LaserJet desktop printing (Xerox fonts sent as PCL soft fonts) is
-  converted to a temporary PDF and handed to the host's print dialog / spooler.
+  converted to a temporary PDF and handed to the host's print dialog / spooler. GlobalView
+  formats for the paper chosen on its print sheet (Letter, Legal, A4) but sends no page size,
+  so the printer's default paper decides: set it with `[Print] Paper=A4` (default Letter).
 * Help: the Help menu opens `gvhelp`, a WinHelp viewer drawing with the Xerox fonts.
 * PC services as GVWin's companion programs provided them: PC File Access (long file names,
   `[Drives] C=/home/me` maps DOS drives on non-Windows hosts), Cut & Paste with the host

@@ -7,7 +7,8 @@
 //! [PSPrint] Banner; package registration codes.
 //! Extensions of this port (ignored by the original): [Display] Scale, ColorDepth;
 //! [Window] Width/Height above 1280x1024; [Print] Mode=dialog|direct|file|printer:<name>,
-//! SpoolDir; [Files] Root=<host dir exposed through PC File Access>.
+//! SpoolDir, Paper=Letter|A4|Legal|A5|A3|Executive (the LaserJet's default paper: GlobalView
+//! formats for the size chosen on its print sheet but sends no page size); [Files] Root=<host dir exposed through PC File Access>.
 use super::ini::Ini;
 use std::path::{Path, PathBuf};
 
@@ -30,6 +31,8 @@ pub struct Config {
     pub floppy_image: Option<PathBuf>,
     pub boot_switches: String,
     pub print_mode: String,
+    /// [Print] Paper: the printer's default paper (PCL paper code), Letter unless set
+    pub paper: i64,
     pub spool_dir: PathBuf,
     pub help_file: PathBuf,
     pub help_sysmsg_file: PathBuf,
@@ -222,6 +225,7 @@ impl Config {
             floppy_image: floppy,
             boot_switches: switches.unwrap_or_default(),
             print_mode: ini.get_or("Print", "Mode", "dialog").to_string(),
+            paper: ini.get("Print", "Paper").and_then(pcl2pdf::paper_code).unwrap_or(pcl2pdf::PAPER_LETTER),
             spool_dir: ini
                 .get("Print", "SpoolDir")
                 .map(PathBuf::from)
