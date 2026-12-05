@@ -125,6 +125,8 @@ pub struct Ring {
     pub entries: Vec<(u64, u16, u16, u32, u16, u32, u16)>,
     pub pos: usize,
     pub dumped: bool,
+    /// GVWIN_RING_FULL: dump every entry
+    pub full: bool,
 }
 
 impl Ring {
@@ -138,7 +140,7 @@ impl Ring {
             if insn == 0 {
                 continue;
             }
-            if i + 3000 >= n || (psb, gfi) != last || (i > 0 && self.entries[(self.pos + i - 1) % n].6 != wdc) {
+            if self.full || i + 3000 >= n || (psb, gfi) != last || (i > 0 && self.entries[(self.pos + i - 1) % n].6 != wdc) {
                 eprintln!("R {insn} psb={psb} gfi={gfi:#x} cb={cb:#x} pc={pc:#x} code={bytes:08x} wdc={wdc}");
             }
             last = (psb, gfi);
@@ -188,6 +190,7 @@ impl Machine {
                 entries: vec![(0, 0, 0, 0, 0, 0, 0); n],
                 pos: 0,
                 dumped: false,
+                full: std::env::var_os("GVWIN_RING_FULL").is_some(),
             }),
         }
     }
