@@ -2,6 +2,7 @@
 //! Each was a separate 16-bit Windows application registered with STREAM.DLL for a server ID;
 //! here they are [`mesa::agents::StreamService`] objects created by the front end's host.
 pub mod cutpaste;
+pub mod dde;
 pub mod dospath;
 pub mod dragdrop;
 pub mod help;

@@ -37,6 +37,9 @@ pub enum Cmd {
     Close,
     /// host files dropped on the window at (x, y)
     Drop(i16, i16, Vec<std::path::PathBuf>),
+    /// a DDE transaction from another program: kind (0 request, 1 execute, 2 poke), topic,
+    /// item, data
+    Dde(u16, String, String, String),
 }
 
 /// Low-level steps; clicks expand to move / press / pause / release.
@@ -101,6 +104,20 @@ pub fn parse(text: &str) -> Result<Vec<Cmd>, String> {
             "shot" => out.push(Cmd::Shot(rest.to_string())),
             "wait-exit" => out.push(Cmd::WaitExit),
             "close" => out.push(Cmd::Close),
+            "dde" => {
+                // dde request|execute|poke TOPIC [ITEM] [DATA...]
+                let mut it = rest.split_whitespace();
+                let kind = match it.next() {
+                    Some("request") => 0,
+                    Some("execute") => 1,
+                    Some("poke") => 2,
+                    _ => return Err(format!("line {}: dde request|execute|poke TOPIC [ITEM] [DATA]", n + 1)),
+                };
+                let topic = it.next().unwrap_or("").to_string();
+                let item = if kind == 1 { String::new() } else { it.next().unwrap_or("").to_string() };
+                let data: Vec<&str> = it.collect();
+                out.push(Cmd::Dde(kind, topic, item, data.join(" ")));
+            }
             "drop" => {
                 let mut it = rest.split_whitespace();
                 let x = it.next().and_then(|v| v.parse().ok());

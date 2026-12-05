@@ -538,12 +538,20 @@ fn run_headless(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTa
         .unwrap_or_default();
     let mut stopped = false;
     let mut last_writes = (0u64, Instant::now());
+    let mut dde_pending: Vec<(String, Rc<RefCell<hostsvc::dde::Outcome>>)> = Vec::new();
     let mut region: Option<Vec<u32>> = None;
     let mut last_check = Instant::now();
     // GVWIN_LIVE_SHOT=FILE.png: refresh a screenshot every 15 s (watching unattended runs)
     let live_shot = std::env::var_os("GVWIN_LIVE_SHOT").map(std::path::PathBuf::from);
     let mut last_live = Instant::now();
     while Instant::now() < end {
+        dde_pending.retain(|(what, res)| {
+            let r = res.borrow();
+            if r.done {
+                eprintln!("dde: {what}: status {} data {:?}", r.status, String::from_utf8_lossy(&r.data));
+            }
+            !r.done
+        });
         let acts: Vec<WinAction> = std::mem::take(&mut shared.borrow().win.borrow_mut().actions);
         let mut terminate = false;
         for a in acts {
@@ -586,6 +594,17 @@ fn run_headless(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTa
                     push_key(m, keys, PcKey { vk: [0, 1, 2, 0, 4][*b as usize], scan: 0, extended: false }, *down)
                 }
                 Cmd::Drop(x, y, files) => drop_files(m, shared, &drives(cfg), *x, *y, files),
+                Cmd::Dde(kind, topic, item, data) => {
+                    use hostsvc::dde::{Kind, Transaction};
+                    let k = [Kind::Request, Kind::Execute, Kind::Poke][(*kind).min(2) as usize];
+                    match Transaction::new(k, topic, item, data.as_bytes()) {
+                        Some((t, res)) => {
+                            agents(m).stream.create(hostsvc::dde::SERVER, Box::new(t));
+                            dde_pending.push((format!("{k:?} {topic} {item}"), res));
+                        }
+                        None => eprintln!("dde: request too large"),
+                    }
+                }
                 Cmd::Type(t) => {
                     for c in t.chars() {
                         if let Some((k, shift)) = script::char_key(c) {
