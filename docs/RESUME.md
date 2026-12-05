@@ -45,11 +45,16 @@ re-download the ISOs (scripts/build-disk.sh does it) and recreate the tools from
    a value Setup's Advanced Config allows) the batch passes; gvbuild now writes 32768 by
    default (`--real-pages N`). Diagnostic patch (event ring, per-instruction trace) kept in the
    session scratchpad as diag-wdc.patch, not committed.
-2. Host services: all implemented (src/hostsvc). Host-side drops work on X11 (XDND via an
-   XdndProxy window, src/frontend/hostdrop.rs; test sender examples/xdnd_send.rs); Windows and
-   macOS drop hooks are still missing. Windows DDE server registration for GVDDE is not needed
-   yet (`dde ...` in scripts drives the protocol).
-3. Four-bit-plane COLORBLT (0x1bb36) - optional.
+2. Host services: all implemented (src/hostsvc). Host-side drops: X11 (XDND via an
+   XdndProxy window; test sender examples/xdnd_send.rs, verified), Windows (WM_DROPFILES by
+   subclassing the window) and macOS (NSWindow dragging destination added at run time); the
+   Windows DDEML server "CUSPDDE" (src/frontend/hostdde.rs). Windows and macOS code is
+   type-checked only (cargo check --target x86_64-pc-windows-gnu; the macOS module alone for
+   aarch64-apple-darwin, minifb's Objective-C does not build here), not run.
+   GV Admin (docs/gvadmin-re.md, src/hostsvc/admin.rs, src/frontend/adminui.rs): verified
+   elo-on / elo-off end to end (the Installer ran the script; switch f set and cleared in the
+   User volume's boot switches). Error Recovery tasks and File Check not yet run.
+3. Four-bit-plane COLORBLT (16 colours): dropped; [Display] Mode 1 shows in byte colour.
 
 ## Verified
 * LaserJet desktop printing end to end: LP LJ4 Printing loaded, a Classic document printed on

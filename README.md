@@ -23,7 +23,9 @@ downloads the two CD images from bitsavers (or takes them as arguments:
    disk, then `gvwin` runs GlobalView unattended (scripts/postinstall.gvs): logs on, catalogs
    the batch in the Font Loader (Save Font Directory) and logs off with Exit. (Cataloging all
    of them in one logoff never finishes; batches do.) The result is `GVWIN001.DSK`, ready to
-   boot.
+   boot. The GVWIN.INI it writes asks for 16 MB of real memory (`nRealPages=32768`,
+   `gvbuild --real-pages N`; Setup offered this in Advanced Config): with GVWin's default 4 MB,
+   processing the Chinese/Japanese printer fonts can deadlock Pilot's paging.
 
 ## Running
 ```bash
@@ -39,7 +41,18 @@ GVWIN.INI is read like GVWin did (`[Window] WorkspaceWidth/Height`, `[Display] M
 * Help: the Help menu opens `gvhelp`, a WinHelp viewer drawing with the Xerox fonts.
 * PC services as GVWin's companion programs provided them: PC File Access (long file names,
   `[Drives] C=/home/me` maps DOS drives on non-Windows hosts), Cut & Paste with the host
-  clipboard, window control, launcher, install agent, drag and drop, DDE bridge.
+  clipboard, window control, launcher, install agent, drag and drop (files dropped on the
+  window from the host's file manager: X11, Windows, macOS), DDE (on Windows GlobalView is
+  the DDE server "CUSPDDE" for other programs, as with GVDDE.EXE).
+* GV Admin: `gvwin --dir gvwin-2.2 --admin` opens GVWADMIN's options before GlobalView boots:
+  Extended Language Printing Enhancement on/off (larger print-formatter workspace for
+  Chinese/Japanese documents, boot switch `f`), Error Recovery (delete workspace software /
+  basic / user-defined applications, GV File Check), the GV Installer, and Boot Switches for
+  one start. Like GVWADMIN they boot the NS Installer from the boot stream and type the task's
+  installer script into it (`gvwin --admin elo-on` etc. runs one task without the menu).
+  GVWADMIN's Reserved Disk Administration is not needed: the disk is created at the largest
+  size GVWMAIN can address and only grows as it fills (move it with `[Disk] DiskPath`).
+* `/l=disk|net|stream` and `/s=SWITCHES` work as on GVWMAIN's command line.
 * Exit with Quick Restart (confirm the caution with YES) saves the machine to `OUTLOAD` in the
   GVWin directory; the next start resumes from it, as GVWMAIN did.
 * While booting or on errors the maintenance-panel code is shown in place of the cursor.
