@@ -35,14 +35,18 @@ re-download the ISOs (scripts/build-disk.sh does it) and recreate the tools from
    Classic fonts (and later four Modern) it completes and the machine exits cleanly. So the
    gvbuild injection is not the cause. Next: bisect the font set (count or particular files);
    the user suspects a GlobalView limitation with ~170 fonts at once.
-2. Host services left: DRAGDROP, INSTALAG, GVDDE (tables in docs/hostsvc-audit.md); XDE-VP
-   check on the user's own disk; long-file-name behaviour on the GlobalView side.
+2. Host services: all implemented (src/hostsvc). Host-side hooks still missing: real file
+   drops onto the window (minifb has no drag and drop; `drop X Y FILE...` in scripts) and a
+   Windows DDE server registration for GVDDE (`dde ...` in scripts). XDE-VP check on the
+   user's own disk (needs their C.7z unpacked).
 3. Four-bit-plane COLORBLT (0x1bb36) - optional.
 
 ## Verified
 * LaserJet desktop printing end to end: LP LJ4 Printing loaded, a Classic document printed on
   the Local (LJ4 Mode) printer -> PCL -> PDF (needs the Modern fonts too: a Blank Document's
   default font; without them GlobalView says "Required fonts are not available").
+* Cut & Paste both ways (window clipboard menu); long file names both ways (GlobalView sends
+  the 8.3 and the long name when copying to the PC; the long one is created).
 * PC File Access: listing with GlobalView names (serialized files, LZ-expanded), copying CD
   fonts to the desktop deserializes them; all commands as PCFILACC (docs/hostsvc-audit.md).
 * Quick restart: Logoff > Exit with Quick Restart > Start, click YES in the attention window ->

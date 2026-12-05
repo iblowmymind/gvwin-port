@@ -48,7 +48,8 @@ pub enum WinAction {
     Message(String, String),
 }
 
-pub const TERMINATE_TEXT: &str = "This command stops GlobalView.\n\nUnsaved data MAY be lost and background activities will stop.\nYou may want to wait for background activities to finish.\n\nUse Terminate only if Close has no effect.\n\nDo you want to proceed?";
+/// GMESSAGE 0x19b, verbatim.
+pub const TERMINATE_TEXT: &str = "This command stops GlobalView. \n\nUnsaved data MAY be lost and background activities will stop. \nYou may want to wait for background activities to finish. \n\nUse Terminate only if Close has no effect. \n\nDo you want to proceed?";
 pub const TERMINATE_CAPTION: &str = "GVWin Terminate Warning";
 
 /// State shared between the front end and the service objects.
@@ -140,7 +141,7 @@ impl StreamService for WindowService {
                 match arg {
                     0 if c.state == WinState::Minimized => c.actions.push(WinAction::Message(
                         "Restore GVWin Window to view logoff option sheet.".into(),
-                        "GVWin Close Option".into(),
+                        "GVWin Close Option ".into(), // GMESSAGE 0x1ab
                     )),
                     4 => c.actions.push(WinAction::Terminate),
                     _ => {}

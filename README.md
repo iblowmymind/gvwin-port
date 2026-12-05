@@ -35,6 +35,9 @@ GVWIN.INI is read like GVWin did (`[Window] WorkspaceWidth/Height`, `[Display] M
 * Printing: GlobalView's LaserJet desktop printing (Xerox fonts sent as PCL soft fonts) is
   converted to a temporary PDF and handed to the host's print dialog / spooler.
 * Help: the Help menu opens `gvhelp`, a WinHelp viewer drawing with the Xerox fonts.
+* PC services as GVWin's companion programs provided them: PC File Access (long file names,
+  `[Drives] C=/home/me` maps DOS drives on non-Windows hosts), Cut & Paste with the host
+  clipboard, window control, launcher, install agent, drag and drop, DDE bridge.
 * Exit with Quick Restart (confirm the caution with YES) saves the machine to `OUTLOAD` in the
   GVWin directory; the next start resumes from it, as GVWMAIN did.
 * While booting or on errors the maintenance-panel code is shown in place of the cursor.
