@@ -419,6 +419,21 @@ fn run(o: Opts) -> Result<(), String> {
         ("GVWIN.HLP", "GVWIN.HLP"),
         ("GVSYSMSG.HLP", "GVSYSMSG.HLP"),
         ("TIMEZONE.TXT", "TIMEZONE.TXT"),
+        // GV Admin (gvwin --admin): the NS Installer boot file, the Scavenger boot file for
+        // File Check, and the installer scripts GVADMIN.INI names
+        ("NSINSTLR.DAT", "NSINSTLR.DAT"),
+        ("SCAVGUAM.BOO", "SCAVGUAM.BOO"),
+        ("ELPRTON.NSS", "ELPRTON.NSS"),
+        ("ELPRTOFF.NSS", "ELPRTOFF.NSS"),
+        ("DELALLSW.NSS", "DELALLSW.NSS"),
+        ("DELBASIC.NSS", "DELBASIC.NSS"),
+        ("DELBYLST.NSS", "DELBYLST.NSS"),
+        ("DELHELP.NSS", "DELHELP.NSS"),
+        ("FILECHK.NSS", "FILECHK.NSS"),
+        ("ILLENH25.NSS", "ILLENH25.NSS"),
+        ("ILLENH35.NSS", "ILLENH35.NSS"),
+        ("ILLENH50.NSS", "ILLENH50.NSS"),
+        ("ILLENH70.NSS", "ILLENH70.NSS"),
     ] {
         if let Some(src) = sources.iter().rev().find_map(|d| packdesc::resolve(d, name)) {
             std::fs::copy(&src, run_dir.join(target)).map_err(|e| format!("{target}: {e}"))?;

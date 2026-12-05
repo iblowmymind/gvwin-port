@@ -28,6 +28,71 @@ struct Shared {
     win: Rc<RefCell<WinCtl>>,
     /// drag-and-drop service state (DRAGDROP)
     drag: Rc<RefCell<hostsvc::dragdrop::DragCtl>>,
+    /// GV Admin: the boot file BOOTSTR serves (NSINSTLR.DAT) and the script fed to the TTY
+    boot_file: Option<Vec<u8>>,
+    admin: Option<hostsvc::admin::ScriptFeeder>,
+}
+
+/// GV Admin task: boot the NS Installer from the boot stream and feed it the task's script
+/// (GVADMIN.INI defaults; a GVADMIN.INI in the GVWin directory may name other scripts).
+fn admin_setup(cfg: &Config, shared: &Rc<RefCell<Shared>>, task: &str) -> Result<&'static str, String> {
+    let Some(&(_, section, key, default, what)) = hostsvc::admin::TASKS.iter().find(|t| t.0.eq_ignore_ascii_case(task)) else {
+        let names: Vec<&str> = hostsvc::admin::TASKS.iter().map(|t| t.0).collect();
+        return Err(format!("unknown admin task {task} (one of: {})", names.join(", ")));
+    };
+    let ini = gvwin::frontend::ini::Ini::load(&cfg.gvwin_dir.join("GVADMIN.INI")).unwrap_or_default();
+    let script_name = ini.get(section, key).unwrap_or(default).to_string();
+    let path = find_file(&cfg.gvwin_dir, &script_name).ok_or_else(|| format!("{script_name}: not found in {}", cfg.gvwin_dir.display()))?;
+    let script = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let boot = find_file(&cfg.gvwin_dir, "NSINSTLR.DAT").ok_or("NSINSTLR.DAT (the NS Installer boot file) not found")?;
+    let mut sh = shared.borrow_mut();
+    sh.boot_file = Some(std::fs::read(&boot).map_err(|e| format!("{}: {e}", boot.display()))?);
+    sh.admin = Some(hostsvc::admin::ScriptFeeder::new(&script));
+    eprintln!("GV Admin: {what} ({script_name})");
+    Ok(what)
+}
+
+/// The end of a GV Admin task run without a window: report and stop.
+fn admin_report(shared: &Rc<RefCell<Shared>>, outcome: hostsvc::admin::Outcome) -> Result<(), String> {
+    let text = shared.borrow().admin.as_ref().map(|f| f.text.clone()).unwrap_or_default();
+    shared.borrow_mut().admin = None;
+    match outcome {
+        hostsvc::admin::Outcome::Done => {
+            if !text.trim().is_empty() {
+                eprintln!("{}", text.trim());
+            }
+            eprintln!("Task Complete.  You may now reboot GlobalView.");
+            Ok(())
+        }
+        hostsvc::admin::Outcome::Error(e) => Err(format!("GV Admin: {e}")),
+        hostsvc::admin::Outcome::Running => Ok(()),
+    }
+}
+
+/// A file in `dir`, any letter case.
+fn find_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+        p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case(name)).unwrap_or(false)
+    })
+}
+
+/// GV Admin: tell the TTY agent when the script has a line ready (TTDMoreDataIsAvailable);
+/// the outcome once the Installer has finished.
+fn admin_tick(m: &mut Machine, shared: &Rc<RefCell<Shared>>) -> Option<hostsvc::admin::Outcome> {
+    let (ready, outcome) = {
+        let mut sh = shared.borrow_mut();
+        let f = sh.admin.as_mut()?;
+        (f.take_ready(), f.outcome.clone())
+    };
+    if ready {
+        let mut tty = std::mem::take(&mut agents(m).tty);
+        tty.input_ready(m);
+        agents(m).tty = tty;
+    }
+    if outcome != hostsvc::admin::Outcome::Running {
+        return Some(outcome);
+    }
+    None
 }
 
 /// Host files dropped on the window (WM_DROPFILES): GlobalView gets them on a stream to server
@@ -129,6 +194,7 @@ impl Host for FrontHost {
             hostsvc::server::WINDOW => Some(Box::new(WindowService::new(self.0.borrow().win.clone()))),
             hostsvc::dragdrop::SERVER => Some(Box::new(hostsvc::dragdrop::DragDropService::new(self.0.borrow().drag.clone()))),
             hostsvc::server::INSTALL => Some(Box::new(hostsvc::install::InstallService::new(self.2.clone(), &self.3.dir, self.3.file.clone()))),
+            hostsvc::admin::BOOT_SERVER => self.0.borrow_mut().boot_file.take().map(|f| Box::new(hostsvc::admin::BootStream::new(f)) as Box<dyn StreamService>),
             hostsvc::server::HELP => Some(Box::new(HelpService::new(
                 self.1.help_file.clone(),
                 self.1.sysmsg_file.clone(),
@@ -140,6 +206,17 @@ impl Host for FrontHost {
     }
     fn maintenance_panel(&mut self, code: u16) {
         self.0.borrow_mut().mp = code;
+    }
+    fn tty_transmit(&mut self, byte: u8) {
+        if let Some(f) = self.0.borrow_mut().admin.as_mut() {
+            f.transmit(byte);
+        }
+    }
+    fn tty_receive(&mut self) -> (u8, bool) {
+        match self.0.borrow_mut().admin.as_mut() {
+            Some(f) => f.receive(),
+            None => (0, false),
+        }
     }
     fn print_open(&mut self) -> bool {
         self.0.borrow_mut().printer.clear();
@@ -298,6 +375,10 @@ fn run(cfg: Config) -> Result<(), String> {
         io_region_pages(),
     ));
     let shared = Rc::new(RefCell::new(Shared::default()));
+    let admin_task = match &cfg.admin {
+        Some(Some(t)) => Some(admin_setup(&cfg, &shared, t)?),
+        _ => None,
+    };
     let acfg = AgentConfig {
         disk_path: cfg.disk_path.clone(),
         processor_id: cfg.processor_id,
@@ -311,7 +392,12 @@ fn run(cfg: Config) -> Result<(), String> {
         sysmsg_file: cfg.help_sysmsg_file.clone(),
         tutorial: cfg.ini.get("Tutorial", "TutorialCmdLine").unwrap_or_default().to_string(),
     }, drives(&cfg), InstallConfig {
-        dir: cfg.ini.get("AddPackage", "Path").unwrap_or("A:\\").to_string(),
+        // GVWADMIN / the installer path start INSTALAG with /p=<GVWin directory>
+        dir: if admin_task.is_some() || cfg.boot_from == "stream" {
+            drives(&cfg).dos(&cfg.gvwin_dir).unwrap_or_else(|| "C:\\".into())
+        } else {
+            cfg.ini.get("AddPackage", "Path").unwrap_or("A:\\").to_string()
+        },
         file: Default::default(),
     })))
         .map_err(|e| format!("{}: {e}", cfg.disk_path.display()))?;
@@ -319,7 +405,19 @@ fn run(cfg: Config) -> Result<(), String> {
     m.display_type = display_type;
     if !resume(&cfg, &mut m) {
         m.load_germ(&germ)?;
-        m.set_boot_request(BootDevice::Disk, &cfg.boot_switches);
+        let dev = match cfg.boot_from.as_str() {
+            _ if admin_task.is_some() => BootDevice::Stream,
+            "stream" => BootDevice::Stream,
+            "net" => BootDevice::Ethernet,
+            "floppy" => return Err("booting from a floppy (/l=floppy) is not supported".into()),
+            _ => BootDevice::Disk,
+        };
+        if dev == BootDevice::Stream && shared.borrow().boot_file.is_none() {
+            // BOOTSTR.EXE: /f=<file>, else NSInstlr.dat in the GVWin directory
+            let f = cfg.gvwin_dir.join("NSINSTLR.DAT");
+            shared.borrow_mut().boot_file = Some(std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?);
+        }
+        m.set_boot_request(dev, &cfg.boot_switches);
         m.start().map_err(|e| format!("start: {e:?}"))?;
     }
 
@@ -665,8 +763,18 @@ fn run_headless(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTa
             break;
         }
         flush_print_jobs(cfg, shared);
+        if let Some(outcome) = admin_tick(m, shared) {
+            return admin_report(shared, outcome);
+        }
     }
     eprintln!("MP {}", m.mp);
+    // GV Admin: the Installer's QUIT stops the processor right after its ESC
+    if let Some(outcome) = admin_tick(m, shared) {
+        return admin_report(shared, outcome);
+    }
+    if shared.borrow().admin.is_some() {
+        return Err("GV Admin: the Installer stopped before the script was done".into());
+    }
     if scripted && pc < cmds.len() && !(stopped && cmds[pc] == Cmd::WaitExit) {
         return Err(format!("script stopped at step {} ({:?}) after {:?}", pc, cmds[pc], start.elapsed()));
     }
@@ -724,6 +832,19 @@ fn run_window(
             break;
         }
         flush_print_jobs(cfg, shared);
+        if let Some(outcome) = admin_tick(m, shared) {
+            let text = match &outcome {
+                hostsvc::admin::Outcome::Done => "Task Complete.  You may now reboot GlobalView.".to_string(),
+                hostsvc::admin::Outcome::Error(e) => e.clone(),
+                hostsvc::admin::Outcome::Running => String::new(),
+            };
+            shared.borrow_mut().admin = None;
+            dialog = Some(Dialog { caption: "GV Administration".into(), text, buttons: vec!["OK"], terminate: true });
+            if !fonts_tried {
+                fonts_tried = true;
+                fonts = FontSet::load(&font_dirs(&cfg.gvwin_dir)).ok();
+            }
+        }
         if let Some(dde) = host_dde.as_mut() {
             if let Some(res) = &dde_running {
                 let r = res.borrow().clone();

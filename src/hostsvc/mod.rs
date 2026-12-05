@@ -1,6 +1,7 @@
 //! Native replacements for GVWin's host-service programs (the PC side of the stream agent).
 //! Each was a separate 16-bit Windows application registered with STREAM.DLL for a server ID;
 //! here they are [`mesa::agents::StreamService`] objects created by the front end's host.
+pub mod admin;
 pub mod cutpaste;
 pub mod dde;
 pub mod dospath;

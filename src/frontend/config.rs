@@ -40,6 +40,10 @@ pub struct Config {
     pub script: Option<PathBuf>,
     /// [Processor] ID: 48-bit processor (host) ID as 12 hex digits
     pub processor_id: [u16; 3],
+    /// GVWMAIN `/l=` boot source: disk (default), floppy, net, stream
+    pub boot_from: String,
+    /// `--admin [TASK]`: GV Admin (Some(None) = the menu)
+    pub admin: Option<Option<String>>,
 }
 
 fn resolve(dir: &Path, p: &str) -> PathBuf {
@@ -90,7 +94,10 @@ impl Config {
          \t--seconds <n>          stop after n seconds of emulated time (headless)\n\
          \t--screenshot <png>     write the final screen to a PNG file\n\
          \t--script <file>        scripted input (headless; see frontend/script.rs)\n\
-         \t/l=disk                accepted for compatibility with the original GVWIN.EXE\n"
+         \t/l=disk|floppy|net|stream  boot source, as GVWMAIN (stream = the boot stream agent)\n\
+         \t/s=SWITCHES            boot switches (\\ooo octal), as GVWMAIN\n\
+         \t--admin [TASK]         GV Admin: the administration menu, or one task:\n\
+         \t                       elo-on, elo-off, delete-workspace, delete-basic, delete-user, file-check\n"
     }
 
     pub fn from_args(args: &[String]) -> Result<Config, String> {
@@ -107,6 +114,8 @@ impl Config {
         let mut max_seconds = None;
         let mut screenshot = None;
         let mut script = None;
+        let mut boot_from = String::from("disk");
+        let mut admin = None;
         let mut i = 0;
         let next = |i: &mut usize| -> Result<String, String> {
             *i += 1;
@@ -141,7 +150,27 @@ impl Config {
                 "--screenshot" => screenshot = Some(PathBuf::from(next(&mut i)?)),
                 "--script" => script = Some(PathBuf::from(next(&mut i)?)),
                 "-h" | "--help" => return Err(Self::usage().into()),
-                _ if a.to_ascii_lowercase().starts_with("/l=") => {}
+                "--admin" => {
+                    let task = args.get(i + 1).filter(|t| !t.starts_with('-') && !t.starts_with('/')).cloned();
+                    if task.is_some() {
+                        i += 1;
+                    }
+                    admin = Some(task);
+                }
+                // GVWMAIN 0x2c7c: /l= is matched case-insensitively as a prefix of disk, floppy,
+                // net or stream (its scan stops at a literal 't'); /s= adds boot switches
+                _ if a.to_ascii_lowercase().starts_with("/l=") => {
+                    let v = a[3..].to_ascii_lowercase();
+                    let v = v.split('t').next().unwrap_or("").to_string();
+                    boot_from = ["disk", "floppy", "net", "stream"]
+                        .into_iter()
+                        .find(|k| !v.is_empty() && k.starts_with(&v))
+                        .ok_or_else(|| format!("Invalid command line switch. ({a})"))?
+                        .to_string();
+                }
+                _ if a.to_ascii_lowercase().starts_with("/s=") => {
+                    switches.get_or_insert_with(String::new).push_str(&a[3..]);
+                }
                 _ => return Err(format!("unknown argument {a}\n{}", Self::usage())),
             }
             i += 1;
@@ -207,6 +236,8 @@ impl Config {
             screenshot,
             script,
             processor_id: parse_processor_id(ini.get_or("Processor", "ID", DEFAULT_PROCESSOR_ID)),
+            boot_from,
+            admin,
             gvwin_dir,
             ini_path,
             disk_path,
