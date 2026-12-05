@@ -381,6 +381,18 @@ impl Machine {
     }
 
     pub fn fault(&mut self, fi: u32, params: &[u16]) -> Ex {
+        if self.saved_wdc != 0 && std::env::var_os("GVWIN_TRACE_MP").is_some() {
+            eprintln!(
+                "FAULT {fi} {:04x?} with interrupts disabled (wdc {}, insn {}, psb {}, gfi {:#x}, pc {:#x}, op {:02x?})",
+                params,
+                self.saved_wdc,
+                self.insns,
+                self.psb >> 3,
+                self.gfi,
+                self.saved_pc,
+                self.mem.peek(self.cb + (self.saved_pc as u32 >> 1)).unwrap_or(0)
+            );
+        }
         if self.wdc != self.saved_wdc && std::env::var_os("GVWIN_TRACE_MP").is_some() {
             eprintln!(
                 "FAULT {fi} restarts an instruction that changed WDC {} -> {} (insn {}, psb {}, gfi {:#x}, pc {:#x})",

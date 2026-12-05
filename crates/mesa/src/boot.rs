@@ -182,6 +182,7 @@ impl Machine {
                                 w[2], w[3]);
                         }
                     }
+                    eprintln!("fault queues/conditions {:04x?}", (0..8).map(|i| self.mem.peek(pda + 0x30 + i).unwrap_or(0)).collect::<Vec<_>>());
                     for lvl in 0..16u32 {
                         let c = self.mem.peek(pda + 16 + lvl * 2).unwrap_or(0);
                         if c != 0 {
