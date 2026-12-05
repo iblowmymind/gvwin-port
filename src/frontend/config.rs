@@ -175,11 +175,14 @@ impl Config {
             )
             .max(64) as usize;
         let (width, height) = size.unwrap_or((w, h));
+        let virtual_pages = ini.get_int("GVWin", "nVirtualPages", 65536).clamp(256, 1 << 22) as u32;
+        // GVWin 2.3 writes nRealPages=-1 for its default; a 2.3 OutLoad header made with it
+        // records 8192 real pages
+        let real = ini.get_int("GVWin", "nRealPages", 8192);
+        let real_pages = if real <= 0 { 8192 } else { (real as u32).clamp(256, 65536) }.min(virtual_pages);
         Ok(Config {
-            real_pages: ini.get_int("GVWin", "nRealPages", 8192).clamp(256, 65536) as u32,
-            virtual_pages: ini
-                .get_int("GVWin", "nVirtualPages", 65536)
-                .clamp(256, 1 << 22) as u32,
+            real_pages,
+            virtual_pages,
             width: (width + 15) & !15,
             height,
             color: color.unwrap_or(ini_color),
