@@ -1,0 +1,49 @@
+# DBA.EXE ("Database Access Server") — reverse-engineering notes
+
+DBA.EXE (GVWin 2.2 CD, 16-bit NE, 27 KB code; `[AutoRun] CommandLineDatabaseAccess=DBA.EXE`,
+commented out in the default GVWIN.INI) gives GlobalView's database access through ODBC 1.x/2.x
+(ODBC.DLL). Addresses are offsets in its code segment 1.
+
+## Connections
+* Accepts **stream server 0x70** (0x46ee: StrAccept(0x70, &handle)). Each connection gets a
+  0x31c-byte context (GlobalAlloc): +0 its handle, +0x2fa/+0x2fb flags, +0x2fc stream handle,
+  +0x300 I/O state (1 sending, 2 receiving, 4 record complete), +0x306/+0x308 send position /
+  end, +0x30a end-of-record flag, +0x30e/+0x310 receive position / end, +0x312 next context,
+  +0x316/+0x318 a 0x7fff-byte buffer.
+* receive (0x4c2c): StrGet(handle, buffer + pos, end - pos, flags 2, &info); result 1 → more
+  data (pos += n, continue through a posted 0x2858 message), 8 → record complete, 7 → closed.
+* send (0x4d54): StrPut(handle, buffer + pos, end - pos, endRecord, &n), continued the same way.
+
+## Requests (dispatch 0x4a48, jump table 0x4b99)
+The command is the 16-bit value in bytes 2-3 of the record, high byte first: byte 3 bits
+0-6 and byte 2 (byte 3 bit 7 is kept as a flag at +0x2fb).
+
+| cmd | handler | ODBC calls | meaning |
+|---|---|---|---|
+| 1 | 0x34c2 | SQLAllocEnv, SQLAllocConnect, SQLSetConnectOption, SQLDriverConnect, SQLGetInfo | connect |
+| 2 | 0x38ba | SQLFreeStmt, SQLDisconnect, SQLFreeConnect, SQLFreeEnv | disconnect |
+| 3 | 0x4f22 | (StrDelete) | end the connection |
+| 4 | 0x3ade | SQLAllocStmt, SQLSetConnectOption, SQLExecDirect, SQLTransact | execute a statement |
+| 5 | 0x3cf6 | SQLAllocStmt, SQLSetConnectOption, SQLPrepare, SQLBindParameter | prepare with parameters |
+| 6 | 0x18bc | SQLAllocStmt, SQLTables / SQLExecDirect, SQLNumResultCols, SQLDescribeCol | query: tables or a SELECT, describe the result columns |
+| 7 | 0x2068 | SQLBindCol | bind the result columns |
+| 8 | 0x2526 | SQLFetch | fetch rows |
+| 9 | 0x26e0 | SQLFreeStmt | close the query |
+| 10 | 0x2812 | SQLFetch | fetch (second form) |
+| 11 | 0x422c | SQLExecute | execute the prepared statement |
+
+Errors go through 0x2c2e (SQLError, SQLTransact rollback, GMESSAGE texts).
+Dates and times are converted with the formats in the data segment ("11-Nov-11 00:00:00").
+
+## Records
+Little-endian words. A request: +0 its length (DBA writes a NUL there to end the text that
+follows), +2 the command, +4 the command's data. A plain reply is 6 bytes {0, status, 0}
+(status 0 = done, 1 = failed) sent with 0x4bb6 (length in context +0x304).
+
+### 1 connect (0x34c2)
++4: the ODBC connection string (NUL-terminated by the record length), copied to the context.
+SQLAllocEnv, SQLAllocConnect, SQLDriverConnect(hdbc, hwnd, string, length, completed string
+→ context +0x210 (0x1ff bytes), &length → +0x10, SQL_DRIVER_COMPLETE), SQLSetConnectOption
+(SQL_AUTOCOMMIT 102, on), SQLGetInfo 0x10 (database name → +0x212, 0x7f), 0x11 (DBMS name →
++0x292, 0x3f), 0x12 (DBMS version → +0x2d2, 0xf). Reply {0, status, 0}; errors also through
+0x2c2e.
