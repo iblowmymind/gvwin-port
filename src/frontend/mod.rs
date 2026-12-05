@@ -1,3 +1,4 @@
+pub mod adminui;
 pub mod config;
 pub mod display;
 pub mod hostdde;

@@ -354,6 +354,39 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // gvwin --admin without a task: GV Admin's menu first (GVWADMIN ran instead of GlobalView)
+    if cfg.admin == Some(None) && !cfg.headless {
+        loop {
+            match gvwin::frontend::adminui::menu(&cfg.gvwin_dir) {
+                Ok(gvwin::frontend::adminui::Choice::Task(t)) => {
+                    let mut c = cfg.clone();
+                    c.admin = Some(Some(t.to_string()));
+                    if let Err(e) = run(c) {
+                        eprintln!("gvwin: {e}");
+                    }
+                }
+                Ok(gvwin::frontend::adminui::Choice::Start(sw)) => {
+                    let mut c = cfg.clone();
+                    c.admin = None;
+                    c.boot_switches.push_str(&sw);
+                    if let Err(e) = run(c) {
+                        eprintln!("gvwin: {e}");
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                Ok(gvwin::frontend::adminui::Choice::Quit) => return,
+                Err(e) => {
+                    eprintln!("gvwin: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+    if cfg.admin == Some(None) {
+        eprintln!("gvwin: --admin needs a task without a window (elo-on, elo-off, delete-workspace, delete-basic, delete-user, file-check)");
+        std::process::exit(2);
+    }
     if let Err(e) = run(cfg) {
         eprintln!("gvwin: {e}");
         std::process::exit(1);
@@ -803,6 +836,7 @@ fn run_window(
     // other Windows programs' DDE transactions (GVDDE's "CUSPDDE" service)
     let mut host_dde = gvwin::frontend::hostdde::HostDde::new();
     let mut dde_running: Option<Rc<RefCell<hostsvc::dde::Outcome>>> = None;
+    let mut machine_stopped = false;
     let mut scaled = Vec::new();
     let mut toggled = std::collections::HashSet::new();
     let mut buttons = [false; 3];
@@ -828,11 +862,23 @@ fn run_window(
                 break;
             }
         }
-        if !run_slice(cfg, m, Duration::from_millis(15))? {
+        if !machine_stopped && !run_slice(cfg, m, Duration::from_millis(15))? {
+            // the Installer's QUIT stops the processor right after its answer: show GV
+            // Admin's result before closing
+            machine_stopped = true;
+            if shared.borrow().admin.is_none() {
+                break;
+            }
+        }
+        if machine_stopped && dialog.is_none() && shared.borrow().admin.is_none() {
             break;
         }
         flush_print_jobs(cfg, shared);
-        if let Some(outcome) = admin_tick(m, shared) {
+        let outcome = admin_tick(m, shared).or_else(|| {
+            (machine_stopped && shared.borrow().admin.is_some())
+                .then(|| hostsvc::admin::Outcome::Error("The Installer stopped before the script was done.".into()))
+        });
+        if let Some(outcome) = outcome {
             let text = match &outcome {
                 hostsvc::admin::Outcome::Done => "Task Complete.  You may now reboot GlobalView.".to_string(),
                 hostsvc::admin::Outcome::Error(e) => e.clone(),
