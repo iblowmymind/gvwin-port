@@ -30,6 +30,8 @@ struct Opts {
     font_list: Option<Vec<String>>,
     /// add these printer fonts to the existing disk --out instead of building one
     add_fonts: Option<Vec<String>>,
+    /// only print the names of the printer font files the CD has
+    list_fonts: bool,
     dynamic: bool,
 }
 
@@ -38,7 +40,7 @@ fn usage() -> ! {
         "usage: gvbuild --cd <2.1 iso|iso.gz|dir> [--upgrade <2.2 iso|iso.gz|dir>] [--lang US]\n\
          \t[--packages all|GVWORKS,DSA,...] [--modules all|\"A,B\"] [--size MB (default: maximum, {} MB)]\n\
          \t[--out GVWIN001.DSK] [--work DIR] [--developer on|off] [--printer-fonts on|off|FILE,FILE,...] (both default on)\n\
-         \t[--add-fonts FILE,FILE,... (add printer fonts to the existing disk --out)]\n\
+         \t[--add-fonts FILE,FILE,... (add printer fonts to the existing disk --out)] [--list-printer-fonts]\n\
          \t[--format dynamic|raw (default dynamic: space is allocated as the disk fills)]",
         makevol::max_megabytes()
     );
@@ -68,10 +70,16 @@ fn parse_args() -> Opts {
         printer_fonts: true,
         font_list: None,
         add_fonts: None,
+        list_fonts: false,
         dynamic: true,
     };
     let mut i = 0;
     while i < a.len() {
+        if a[i] == "--list-printer-fonts" {
+            o.list_fonts = true;
+            i += 1;
+            continue;
+        }
         let v = a.get(i + 1).cloned().unwrap_or_else(|| usage());
         match a[i].as_str() {
             "--cd" => o.cd = v.into(),
@@ -333,6 +341,15 @@ fn add_fonts(o: &Opts, list: &[String]) -> Result<(), String> {
 fn run(o: Opts) -> Result<(), String> {
     if let Some(list) = o.add_fonts.clone() {
         return add_fonts(&o, &list);
+    }
+    if o.list_fonts {
+        std::fs::create_dir_all(&o.work).map_err(|e| e.to_string())?;
+        let cd = stage_cd(&o.cd, &o.work)?;
+        let work = collect_actions(&package_dirs(&cd, &o.packages), &o.modules)?;
+        for (_, a) in printer_font_actions(&cd, &work, None)? {
+            println!("{}", action_file(&a));
+        }
+        return Ok(());
     }
     std::fs::create_dir_all(&o.work).map_err(|e| e.to_string())?;
     // Setup's code writes a plain disk file; it is converted to the requested format at the end

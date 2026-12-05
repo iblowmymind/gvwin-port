@@ -6,12 +6,13 @@
 # Without arguments the two CD images are downloaded from bitsavers (mirrorservice.org).
 # Steps:
 #   1. gvbuild: create a disk of the maximum size GVWMAIN can address (1020 MB), install
-#      every GVWin 2.1 package and module, fetch all printer fonts, apply the 2.2 upgrade
+#      every GVWin 2.1 package and module, apply the 2.2 upgrade
 #      (US English), set System and Application Loader developer mode in the
 #      WorkstationProfile, and copy germ / KEYBD.DAT / help files / GVWIN.INI next to it;
-#   2. gvwin (headless, scripted): log on once, catalog the printer fonts in the Font
-#      Loader (Show Printer Fonts > Edit Font Directory > Save Font Directory), log off
-#      with Exit, leaving GVWIN001.DSK ready to boot.
+#   2. for each batch of 25 printer fonts: gvbuild --add-fonts puts them on the disk, then
+#      gvwin (headless, scripted) logs on, catalogs them in the Font Loader (Show Printer
+#      Fonts > Edit Font Directory > Save Font Directory) and logs off with Exit, leaving
+#      GVWIN001.DSK ready to boot.
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
 out=${3:-gvwin-2.2}
@@ -28,8 +29,20 @@ if [ -z "$cd22" ]; then
   [ -f "$cd22" ] || curl -fL -o "$cd22" "$mirror/301E57641_GVWin_2.2.iso"
 fi
 (cd "$here" && cargo build --release --bin gvbuild --bin gvwin --bin gvhelp)
-"$here/target/release/gvbuild" --cd "$cd21" --upgrade "$cd22" --lang US \
+"$here/target/release/gvbuild" --cd "$cd21" --upgrade "$cd22" --lang US --printer-fonts off \
   --out "$out/GVWIN001.DSK" --work "$out/.work"
-"$here/target/release/gvwin" --dir "$out" --headless --mono --size 1024x768 \
-  --seconds 14400 --script "$here/scripts/postinstall.gvs" --screenshot "$out/.work/final.png"
+# Printer fonts go in in batches of 25: each batch is cataloged by one post-install run (log
+# on, Font Loader > Save Font Directory, log off). Logging off with the whole set at once never
+# finishes processing the contour fonts; batches of up to ~28 do.
+"$here/target/release/gvbuild" --cd "$cd21" --work "$out/.work" --list-printer-fonts > "$out/.work/fonts.txt"
+rm -f "${out:?}"/.work/fontbatch.*
+split -l 25 "$out/.work/fonts.txt" "$out/.work/fontbatch."
+n=0
+for b in "$out"/.work/fontbatch.*; do
+  n=$((n + 1))
+  "$here/target/release/gvbuild" --cd "$cd21" --work "$out/.work" --add-fonts "$(paste -sd, "$b")" \
+    --out "$out/GVWIN001.DSK"
+  "$here/target/release/gvwin" --dir "$out" --headless --mono --size 1024x768 \
+    --seconds 3600 --script "$here/scripts/postinstall.gvs" --screenshot "$out/.work/final-$n.png"
+done
 echo "GVWin is ready: $here/target/release/gvwin --dir $out"
