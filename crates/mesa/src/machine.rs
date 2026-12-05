@@ -117,6 +117,8 @@ pub struct Machine {
     pub check_ready: bool,
     /// WDC at the start of the current instruction (a fault restarts the instruction)
     pub saved_wdc: u16,
+    /// GVWIN_TRACE_FAULTS: log every fault (index, parameters, process, location)
+    pub trace_faults: bool,
 }
 
 pub struct Ring {
@@ -181,6 +183,7 @@ impl Machine {
             last_tick: std::time::Instant::now(),
             check_ready: std::env::var_os("GVWIN_CHECK_READY").is_some(),
             saved_wdc: 1,
+            trace_faults: std::env::var_os("GVWIN_TRACE_FAULTS").is_some(),
             ring: std::env::var("GVWIN_RING").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).map(|n| Ring {
                 entries: vec![(0, 0, 0, 0, 0, 0, 0); n],
                 pos: 0,
@@ -381,6 +384,17 @@ impl Machine {
     }
 
     pub fn fault(&mut self, fi: u32, params: &[u16]) -> Ex {
+        if self.trace_faults {
+            eprintln!(
+                "PF {fi} {:04x?} psb {} gfi {:#x} pc {:#x} insn {} op {:04x}",
+                params,
+                self.psb >> 3,
+                self.gfi,
+                self.saved_pc,
+                self.insns,
+                self.mem.peek(self.cb + (self.saved_pc as u32 >> 1)).unwrap_or(0)
+            );
+        }
         if self.saved_wdc != 0 && std::env::var_os("GVWIN_TRACE_MP").is_some() {
             eprintln!(
                 "FAULT {fi} {:04x?} with interrupts disabled (wdc {}, insn {}, psb {}, gfi {:#x}, pc {:#x}, op {:02x?})",
