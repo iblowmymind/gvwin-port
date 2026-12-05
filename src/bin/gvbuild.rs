@@ -33,6 +33,8 @@ struct Opts {
     /// only print the names of the printer font files the CD has
     list_fonts: bool,
     dynamic: bool,
+    /// GVWIN.INI [GVWin] nRealPages (Setup's Advanced Config "real pages")
+    real_pages: u32,
 }
 
 fn usage() -> ! {
@@ -41,7 +43,8 @@ fn usage() -> ! {
          \t[--packages all|GVWORKS,DSA,...] [--modules all|\"A,B\"] [--size MB (default: maximum, {} MB)]\n\
          \t[--out GVWIN001.DSK] [--work DIR] [--developer on|off] [--printer-fonts on|off|FILE,FILE,...] (both default on)\n\
          \t[--add-fonts FILE,FILE,... (add printer fonts to the existing disk --out)] [--list-printer-fonts]\n\
-         \t[--format dynamic|raw (default dynamic: space is allocated as the disk fills)]",
+         \t[--format dynamic|raw (default dynamic: space is allocated as the disk fills)]\n\
+         \t[--real-pages N (GVWIN.INI nRealPages, 512-byte pages; default 32768 = 16 MB)]",
         makevol::max_megabytes()
     );
     std::process::exit(2)
@@ -72,6 +75,7 @@ fn parse_args() -> Opts {
         add_fonts: None,
         list_fonts: false,
         dynamic: true,
+        real_pages: 32768,
     };
     let mut i = 0;
     while i < a.len() {
@@ -95,6 +99,7 @@ fn parse_args() -> Opts {
                 "raw" => false,
                 _ => usage(),
             },
+            "--real-pages" => o.real_pages = v.parse().unwrap_or_else(|_| usage()),
             "--add-fonts" => o.add_fonts = Some(v.split(',').map(|n| n.trim().to_ascii_uppercase()).filter(|n| !n.is_empty()).collect()),
             "--printer-fonts" => match v.to_ascii_lowercase().as_str() {
                 "0" | "false" | "no" | "off" => o.printer_fonts = false,
@@ -455,7 +460,9 @@ fn run(o: Opts) -> Result<(), String> {
             .lines()
             .map(|l| {
                 let t = l.trim_start();
-                if t.to_ascii_lowercase().starts_with("diskpath=") {
+                if t.to_ascii_lowercase().starts_with("nrealpages=") {
+                    format!("nRealPages={}", o.real_pages)
+                } else if t.to_ascii_lowercase().starts_with("diskpath=") {
                     format!("DiskPath={disk_name}")
                 } else if t.to_ascii_lowercase().starts_with("mode=") {
                     "Mode=2".to_string()
