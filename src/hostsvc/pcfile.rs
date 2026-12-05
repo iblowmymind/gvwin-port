@@ -77,6 +77,7 @@ pub const MESSAGES: [&str; 0x24] = [
 ];
 
 mod err {
+    #[allow(dead_code)]
     pub const DISK_FULL: u16 = 0xa;
     pub const NO_ACCESS: u16 = 0xb;
     pub const CANNOT_CREATE: u16 = 0xe;
@@ -88,16 +89,20 @@ mod err {
     pub const BAD_DRIVE: u16 = 0x13;
     pub const BAD_PATH: u16 = 0x14;
     pub const NOT_FOUND: u16 = 0x16;
+    pub const SIZE_MISMATCH: u16 = 0x17;
+    pub const DATE_MISMATCH: u16 = 0x18;
     pub const POP_ROOT: u16 = 0x1c;
+    pub const ACCESS_DIR: u16 = 0x1d;
     pub const NO_DRIVE_ALLOWED: u16 = 0x21;
     pub const DRIVE_REQUIRED: u16 = 0x22;
+    pub const DOS_ERROR: u16 = 0x23;
 }
 
 enum Open {
     /// contents as LZRead returns them: SZDD-compressed files expanded (PCFILACC opens files
     /// with LZOpenFile)
-    Read(PathBuf, Vec<u8>),
-    Write { path: PathBuf, file: File, time: u32, attr: u8 },
+    Read(Vec<u8>),
+    Write { path: PathBuf, file: File, time: u32 },
 }
 
 pub struct PcFileService {
@@ -105,6 +110,9 @@ pub struct PcFileService {
     /// current directory as a DOS path, e.g. `C:\` or `C:\DOCS`
     cwd: String,
     open: Option<Open>,
+    /// size and name (without directory) of the file last opened for reading: what cmd 9
+    /// reports (conn+0x278 and the _splitpath name of cmd 7)
+    last: (u32, String),
     done: bool,
 }
 
@@ -123,12 +131,15 @@ fn str_arg(r: &[u8]) -> String {
     winhelp::latin1(s).trim_end_matches('\0').to_string()
 }
 
-/// Entry-record requests (6, 7, 0xa): (time, size, attr, name).
-fn entry_arg(r: &[u8]) -> (u32, u32, u8, String) {
+/// Entry-record requests (6, 7, 0xa): (time, size, name, second name). The second name
+/// {byte m, name} after the first is the long name of cmd 0xa in long-file-name mode.
+fn entry_arg(r: &[u8]) -> (u32, u32, String, Option<String>) {
     let le = |o: usize| u32::from_le_bytes([0, 1, 2, 3].map(|i| r.get(o + i).copied().unwrap_or(0)));
     let n = r.get(0xe).copied().unwrap_or(0) as usize;
     let name = winhelp::latin1(r.get(0xf..(0xf + n).min(r.len())).unwrap_or(&[]));
-    (le(5), le(9), r.get(0xd).copied().unwrap_or(0), name)
+    let long = r.get(0xf + n).map(|&m| winhelp::latin1(r.get(0x10 + n..(0x10 + n + m as usize).min(r.len())).unwrap_or(&[])));
+    let long = long.filter(|s| !s.trim_end_matches('\0').is_empty()).map(|s| s.trim_end_matches('\0').to_string());
+    (le(5), le(9), name.trim_end_matches('\0').to_string(), long)
 }
 
 fn pilot_time(t: std::time::SystemTime) -> u32 {
@@ -139,26 +150,56 @@ fn pilot_time(t: std::time::SystemTime) -> u32 {
     (unix + PILOT_UNIX).clamp(0, u32::MAX as i64) as u32
 }
 
-fn entry(name: &str, meta: &std::fs::Metadata) -> Vec<u8> {
-    let mut attr = 0x20u8;
-    if meta.is_dir() {
-        attr = 0x08;
-    }
+fn file_time(meta: &std::fs::Metadata) -> u32 {
+    meta.modified().map(pilot_time).unwrap_or(0)
+}
+
+/// Entry record {4, dword type, dword time, dword size, byte attributes, byte n, name}.
+/// Attributes as 0x2840 maps them: archive 0x20, read-only 0x01, directory 0x08.
+fn entry_raw(name: &[u8], kind: u32, meta: &std::fs::Metadata) -> Vec<u8> {
+    let mut attr = if meta.is_dir() { 0x08 } else { 0x20 };
     if meta.permissions().readonly() {
         attr |= 0x01;
     }
-    let time = meta.modified().map(pilot_time).unwrap_or(0);
     let size = if meta.is_dir() { 0 } else { meta.len().min(u32::MAX as u64) as u32 };
-    let name = winhelp::to_ansi(name);
     let name = &name[..name.len().min(255)];
     let mut r = vec![4];
-    r.extend_from_slice(&0u32.to_le_bytes());
-    r.extend_from_slice(&time.to_le_bytes());
+    r.extend_from_slice(&kind.to_le_bytes());
+    r.extend_from_slice(&file_time(meta).to_le_bytes());
     r.extend_from_slice(&size.to_le_bytes());
     r.push(attr);
     r.push(name.len() as u8);
     r.extend_from_slice(name);
     r
+}
+
+/// Read a file as LZOpenFile/LZRead do: SZDD-compressed files expanded.
+fn lz_read(p: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let raw = std::fs::read(p)?;
+    Ok(crate::szdd::expand(&raw).unwrap_or(raw))
+}
+
+/// The GlobalView-document check of directory listings (0x3f80): a file of at least 0x82
+/// bytes whose (LZ-expanded) header starts 17 EE 00 is a serialized GlobalView file. Its entry
+/// carries the file type (big-endian dword at 0x0C) and the name "DOSNAME?GlobalView name"
+/// (name at 0x1C, length byte at 0x81). Err if the file cannot be read.
+fn gv_header(p: &std::path::Path) -> Result<Option<(u32, Vec<u8>)>, ()> {
+    let mut head = [0u8; 4];
+    {
+        use std::io::Read;
+        let mut f = File::open(p).map_err(|_| ())?;
+        let n = f.read(&mut head).map_err(|_| ())?;
+        if n < 4 || !(head[..3] == [0x17, 0xee, 0x00] || &head == b"SZDD") {
+            return Ok(None);
+        }
+    }
+    let data = lz_read(p).map_err(|_| ())?;
+    if data.len() < 0x82 || data[..3] != [0x17, 0xee, 0x00] {
+        return Ok(None);
+    }
+    let kind = u32::from_be_bytes([data[0xc], data[0xd], data[0xe], data[0xf]]);
+    let n = (data[0x81] as usize).min(0x81 - 0x1c);
+    Ok(Some((kind, data[0x1c..0x1c + n].to_vec())))
 }
 
 /// DOS wildcard match (`*`, `?`), case-insensitive; `*.*` matches names without a dot too.
@@ -178,14 +219,55 @@ pub fn wildcard(pat: &str, name: &str) -> bool {
     m(pat.as_bytes(), name.as_bytes())
 }
 
+/// Resolve `.` and `..` in a drive-absolute DOS path (as getcwd reports the directory after a
+/// chdir): `X:\` for the root, else `X:\A\B`. `..` stops at the root.
+fn normalize(dos: &str) -> String {
+    let (drive, rest) = dos.split_at(2.min(dos.len()));
+    let mut parts: Vec<&str> = Vec::new();
+    for c in rest.split(['\\', '/']) {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    format!("{}\\{}", drive.to_ascii_uppercase(), parts.join("\\"))
+}
+
+fn has_drive(s: &str) -> bool {
+    s.as_bytes().get(1) == Some(&b':')
+}
+
+/// The 0x291a guard of delete and open-for-read: the request's time (2-second DOS
+/// resolution) and size must be those of the file, else 0x18 / 0x17.
+fn check_same(meta: &std::fs::Metadata, time: u32, size: u32) -> Result<(), u16> {
+    if time / 2 != file_time(meta) / 2 {
+        return Err(err::DATE_MISMATCH);
+    }
+    if size as u64 != meta.len() {
+        return Err(err::SIZE_MISMATCH);
+    }
+    Ok(())
+}
+
 impl PcFileService {
     pub fn new(drives: Drives) -> Self {
         let cwd = if cfg!(windows) { "C:\\".to_string() } else { format!("{}:\\", drives.drives().first().copied().unwrap_or('C')) };
-        PcFileService { drives, cwd, open: None, done: false }
+        PcFileService { drives, cwd, open: None, last: (0, String::new()), done: false }
     }
 
+    /// Combine the current directory and a request name as 0x29d2 does: `X:...` as it is
+    /// (drive uppercased), `\...` on the current drive, anything else below the directory.
     fn join(&self, name: &str) -> String {
-        if self.cwd.ends_with('\\') {
+        if has_drive(name) {
+            let mut s = name.to_string();
+            s[..1].make_ascii_uppercase();
+            s
+        } else if name.starts_with('\\') {
+            format!("{}{name}", &self.cwd[..2.min(self.cwd.len())])
+        } else if self.cwd.ends_with('\\') {
             format!("{}{name}", self.cwd)
         } else {
             format!("{}\\{name}", self.cwd)
@@ -196,25 +278,60 @@ impl PcFileService {
         self.drives.host(dos).ok_or(err::BAD_DRIVE)
     }
 
-    fn set_dir(&mut self, dos: String) -> Result<Vec<Vec<u8>>, u16> {
-        let p = self.host(&dos)?;
-        if !p.is_dir() {
+    /// chdir to a drive-absolute path; `unmapped` is the error for a drive that cannot be
+    /// selected.
+    fn chdir(&mut self, dos: &str, unmapped: u16, failed: u16) -> Result<Vec<Vec<u8>>, u16> {
+        if dos.len() < 3 {
+            // chdir("") fails
             return Err(err::BAD_PATH);
         }
-        let mut d = dos.replace('/', "\\");
-        if d.len() == 2 {
-            d.push('\\');
-        }
-        if d.len() > 3 && d.ends_with('\\') {
-            d.pop();
+        let d = normalize(dos);
+        let p = self.drives.host(&d).ok_or(unmapped)?;
+        if !p.is_dir() {
+            return Err(failed);
         }
         self.cwd = d;
         Ok(if self.cwd.ends_with('\\') { vec![vec![1]] } else { Vec::new() })
     }
 
+    /// Directory listing of cmds 4 and 5: the pattern may carry a path (0x29d2); attribute
+    /// mask 0x31 (hidden and system files, i.e. dot-files here, are left out; "." and ".."
+    /// are listed as DOS lists them below a root).
+    fn find(&self, pattern: &str) -> Option<(PathBuf, Vec<(Vec<u8>, String, std::fs::Metadata)>)> {
+        let pat = if pattern.is_empty() { "*.*" } else { pattern };
+        let full = self.join(pat);
+        let cut = full.rfind('\\')?;
+        let (dir, pat) = (&full[..cut.max(2)], &full[cut + 1..]);
+        let dir = if dir.len() == 2 { format!("{dir}\\") } else { dir.to_string() };
+        let at_root = normalize(&dir).ends_with('\\');
+        let hdir = self.drives.host(&dir)?;
+        let rd = std::fs::read_dir(&hdir).ok()?;
+        let mut out = Vec::new();
+        if !at_root {
+            for d in [".", ".."] {
+                if wildcard(pat, d) {
+                    if let Ok(m) = std::fs::metadata(hdir.join(d)) {
+                        out.push((d.as_bytes().to_vec(), d.to_string(), m));
+                    }
+                }
+            }
+        }
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with('.') || !wildcard(pat, &n) {
+                continue;
+            }
+            if let Ok(m) = std::fs::metadata(e.path()) {
+                out.push((winhelp::to_ansi(&n), n, m));
+            }
+        }
+        Some((hdir, out))
+    }
+
     fn handle(&mut self, r: &[u8]) -> Result<Vec<Vec<u8>>, u16> {
         match r.first().copied().unwrap_or(0) {
             1 => {
+                // set the absolute directory (0x2c7c)
                 let p = str_arg(r);
                 let b = p.as_bytes();
                 if b.len() < 2 || b[1] != b':' {
@@ -224,62 +341,81 @@ impl PcFileService {
                     return Err(err::BAD_DRIVE);
                 }
                 let p = format!("{}{}", (b[0] as char).to_ascii_uppercase(), &p[1..]);
-                self.set_dir(p)
+                self.chdir(&p, err::BAD_DRIVE, err::BAD_PATH)
             }
             2 => {
+                // enter a directory (0x2e98)
                 let n = str_arg(r);
-                if n.as_bytes().get(1) == Some(&b':') {
+                if has_drive(&n) {
                     return Err(err::NO_DRIVE_ALLOWED);
                 }
-                let d = self.join(n.trim_matches('\\'));
-                self.set_dir(d)
+                let d = self.join(&n);
+                self.chdir(&d, err::DOS_ERROR, err::BAD_PATH)
             }
             3 => {
+                // parent directory (0x3096)
                 if self.cwd.ends_with('\\') {
                     return Err(err::POP_ROOT);
                 }
-                let cut = self.cwd.rfind('\\').unwrap_or(2);
-                let d = self.cwd[..cut.max(2)].to_string();
-                self.set_dir(d)
+                let d = format!("{}\\..", self.cwd);
+                self.chdir(&d, err::DOS_ERROR, err::NO_ACCESS)
             }
             4 => {
-                let mut pat = str_arg(r);
-                if pat.is_empty() {
-                    pat = "*.*".into();
+                // sorted listing with GlobalView-document recognition (0x328e)
+                let Some((hdir, mut v)) = self.find(&str_arg(r)) else { return Ok(Vec::new()) };
+                // directories first, then by name (0x458a)
+                v.sort_by(|a, b| b.2.is_dir().cmp(&a.2.is_dir()).then_with(|| a.0.cmp(&b.0)));
+                let mut out = Vec::new();
+                let mut unreadable = false;
+                for (dos, host, meta) in &v {
+                    let mut kind = 0;
+                    let mut name = dos.clone();
+                    if !meta.is_dir() && meta.len() >= 0x82 {
+                        match gv_header(&hdir.join(host)) {
+                            Ok(Some((k, long))) => {
+                                kind = k;
+                                name.push(b'?');
+                                name.extend_from_slice(&long);
+                            }
+                            Ok(None) => {}
+                            Err(()) => unreadable = true,
+                        }
+                    }
+                    out.push(entry_raw(&name, kind, meta));
                 }
-                let dir = self.host(&self.cwd)?;
-                let mut names: Vec<(String, std::fs::Metadata)> = std::fs::read_dir(&dir)
-                    .map_err(|_| err::BAD_PATH)?
-                    .flatten()
-                    .filter_map(|e| {
-                        let n = e.file_name().to_string_lossy().to_string();
-                        let meta = std::fs::metadata(e.path()).ok()?;
-                        // hidden files are not listed (attribute mask 0x31)
-                        (!n.starts_with('.') && wildcard(&pat, &n)).then_some((n, meta))
-                    })
-                    .collect();
-                names.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
-                Ok(names.iter().map(|(n, m)| entry(n, m)).collect())
+                if unreadable {
+                    out.push(error(err::NOT_FOUND));
+                }
+                Ok(out)
             }
             5 => {
-                let n = str_arg(r);
-                let p = self.host(&self.join(&n))?;
-                let meta = std::fs::metadata(&p).map_err(|_| err::NOT_FOUND)?;
-                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(n);
-                Ok(vec![entry(&name, &meta)])
+                // unsorted listing, no header check (0x4974)
+                let Some((_, v)) = self.find(&str_arg(r)) else { return Ok(Vec::new()) };
+                Ok(v.iter().map(|(dos, _, m)| entry_raw(dos, 0, m)).collect())
             }
             6 => {
-                // delete the file (0x4c2a: LZOpenFile with OF_DELETE)
-                let (_, _, _, name) = entry_arg(r);
-                let p = self.host(&self.join(&name))?;
+                // delete a file or an empty directory (0x4c2a)
+                let (time, size, name, _) = entry_arg(r);
+                if has_drive(&name) && !(name.as_bytes()[0] as char).is_ascii_alphabetic() {
+                    return Err(err::BAD_DRIVE);
+                }
+                let p = self.host(&self.join(&name)).map_err(|_| err::NOT_FOUND)?;
                 let meta = std::fs::metadata(&p).map_err(|_| err::NOT_FOUND)?;
+                let io = |e: std::io::Error| match e.kind() {
+                    std::io::ErrorKind::NotFound => err::NOT_FOUND,
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::DirectoryNotEmpty => err::NO_ACCESS,
+                    _ => err::DOS_ERROR,
+                };
                 if meta.is_dir() {
-                    return Err(err::NOT_FOUND);
+                    // rmdir: empty directories only
+                    std::fs::remove_dir(&p).map_err(io)?;
+                    return Ok(Vec::new());
                 }
                 if meta.permissions().readonly() {
                     return Err(err::NO_ACCESS);
                 }
-                std::fs::remove_file(&p).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { err::NOT_FOUND } else { err::NO_ACCESS })?;
+                check_same(&meta, time, size)?;
+                std::fs::remove_file(&p).map_err(io)?;
                 Ok(Vec::new())
             }
             7 => {
@@ -287,89 +423,107 @@ impl PcFileService {
                 if self.open.is_some() {
                     return Err(err::ALREADY_OPEN);
                 }
-                let (_, _, _, name) = entry_arg(r);
-                let p = self.host(&self.join(&name))?;
-                if p.is_dir() {
-                    return Err(0x1d);
+                let (time, size, name, _) = entry_arg(r);
+                if has_drive(&name) && !(name.as_bytes()[0] as char).is_ascii_alphabetic() {
+                    return Err(err::BAD_DRIVE);
                 }
-                let raw = std::fs::read(&p).map_err(|_| err::NOT_FOUND)?;
-                let data = crate::szdd::expand(&raw).unwrap_or(raw);
-                self.open = Some(Open::Read(p, data));
-                Ok(Vec::new())
-            }
-            0xa => {
-                // create (replace) for writing (0x5980: OpenFile OF_CREATE | OF_WRITE)
-                if self.open.is_some() {
-                    return Err(err::ALREADY_OPEN);
+                let p = self.host(&self.join(&name)).map_err(|_| err::NOT_FOUND)?;
+                let meta = std::fs::metadata(&p).map_err(|_| err::NOT_FOUND)?;
+                if meta.is_dir() {
+                    return Err(err::ACCESS_DIR);
                 }
-                let (time, _, attr, name) = entry_arg(r);
-                let p = self.host(&self.join(&name))?;
-                if p.is_dir() {
-                    return Err(0x1d);
-                }
-                let f = File::create(&p).map_err(|_| err::CANNOT_CREATE)?;
-                self.open = Some(Open::Write { path: p, file: f, time, attr });
+                check_same(&meta, time, size)?;
+                let data = lz_read(&p).map_err(|_| err::NOT_FOUND)?;
+                let base = name.rsplit(['\\', ':']).next().unwrap_or(&name).to_string();
+                self.last = (data.len() as u32, base);
+                self.open = Some(Open::Read(data));
                 Ok(Vec::new())
             }
             8 => {
-                let Some(Open::Read(_, data)) = self.open.as_ref() else { return Err(err::NO_FILE) };
-                let mut rec = vec![5];
-                rec.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                rec.extend_from_slice(data);
-                Ok(vec![rec])
+                // read the open file (0x5502): one record {5, dword size, data}; nothing for an
+                // empty file
+                match self.open.as_ref() {
+                    None => Err(err::NO_FILE),
+                    Some(Open::Write { .. }) => Err(err::READ_FAILED),
+                    Some(Open::Read(data)) if data.is_empty() => Ok(Vec::new()),
+                    Some(Open::Read(data)) => {
+                        let mut rec = vec![5];
+                        rec.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                        rec.extend_from_slice(data);
+                        Ok(vec![rec])
+                    }
+                }
             }
             9 => {
-                let (p, size) = match &self.open {
-                    Some(Open::Read(p, d)) => (p.clone(), Some(d.len() as u32)),
-                    Some(Open::Write { path: p, .. }) => (p.clone(), None),
-                    None => return Err(err::NO_FILE),
-                };
-                let meta = std::fs::metadata(&p).map_err(|_| err::NOT_FOUND)?;
-                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                let mut e = entry(&name, &meta);
-                if let Some(n) = size {
-                    // LZSeek(h, 0, 2): the expanded size
-                    e[9..13].copy_from_slice(&n.to_le_bytes());
-                }
+                // the open file (0x577e): time and attributes 0, size of the last open
+                let (size, name) = &self.last;
+                let name = winhelp::to_ansi(name);
+                let name = &name[..name.len().min(255)];
+                let mut e = vec![4, 0, 0, 0, 0, 0, 0, 0, 0];
+                e.extend_from_slice(&size.to_le_bytes());
+                e.push(0);
+                e.push(name.len() as u8);
+                e.extend_from_slice(name);
                 Ok(vec![e])
             }
+            0xa => {
+                // create or replace for writing (0x5980); {2} when a file was replaced
+                if self.open.is_some() {
+                    return Err(err::ALREADY_OPEN);
+                }
+                let (time, _, name, long) = entry_arg(r);
+                if has_drive(&name) && !(name.as_bytes()[0] as char).is_ascii_alphabetic() {
+                    return Err(err::BAD_DRIVE);
+                }
+                // long-file-name mode: the second name is the one created
+                let name = match long {
+                    Some(l) => match name.rfind(['\\', ':']) {
+                        Some(i) => format!("{}{l}", &name[..=i]),
+                        None => l,
+                    },
+                    None => name,
+                };
+                let p = self.host(&self.join(&name))?;
+                let existed = match std::fs::metadata(&p) {
+                    Ok(m) if m.is_dir() => return Err(err::ACCESS_DIR),
+                    Ok(m) if m.permissions().readonly() => return Err(err::NO_ACCESS),
+                    Ok(_) => true,
+                    Err(_) => false,
+                };
+                let file = File::create(&p).map_err(|_| if existed { err::DOS_ERROR } else { err::CANNOT_CREATE })?;
+                self.open = Some(Open::Write { path: p, file, time });
+                Ok(if existed { vec![vec![2]] } else { Vec::new() })
+            }
             0xb => {
-                let Some(Open::Write { file, .. }) = self.open.as_mut() else { return Err(err::NO_FILE) };
-                let data = r.get(5..).unwrap_or(&[]);
-                file.write_all(data).map_err(|e| if e.raw_os_error() == Some(28) { err::DISK_FULL } else { err::WRITE_FAILED })?;
+                // write (0x5fe0): data from offset 5, the dword at 1 is not used
+                let Some(open) = self.open.as_mut() else { return Err(err::NO_FILE) };
+                let Open::Write { file, .. } = open else { return Err(err::WRITE_FAILED) };
+                file.write_all(r.get(5..).unwrap_or(&[])).map_err(|_| err::WRITE_FAILED)?;
                 Ok(Vec::new())
             }
             0xc => Ok(Vec::new()),
             0xd => match self.open.take() {
-                Some(Open::Write { path, file, time, attr }) => {
+                // close (0x61a2): a file written gets the request's modification time
+                Some(Open::Write { path, file, time }) => {
                     drop(file);
-                    if time != 0 {
-                        let unix = time as i64 - PILOT_UNIX;
-                        if unix >= 0 {
-                            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix as u64);
-                            if let Ok(f) = File::options().write(true).open(&path) {
-                                let _ = f.set_modified(t);
-                            }
-                        }
-                    }
-                    if attr & 1 != 0 {
-                        if let Ok(m) = std::fs::metadata(&path) {
-                            let mut p = m.permissions();
-                            p.set_readonly(true);
-                            let _ = std::fs::set_permissions(&path, p);
+                    let unix = time as i64 - PILOT_UNIX;
+                    if time != 0 && unix >= 0 {
+                        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix as u64);
+                        if let Ok(f) = File::options().write(true).open(&path) {
+                            let _ = f.set_modified(t);
                         }
                     }
                     Ok(Vec::new())
                 }
-                Some(Open::Read(..)) => Ok(Vec::new()),
+                Some(Open::Read(_)) => Ok(Vec::new()),
                 None => Err(err::NO_FILE),
             },
             0xff => {
+                self.open = None;
                 self.done = true;
                 Ok(Vec::new())
             }
-            // unknown commands are ignored without a reply (0x1c8c)
-            _ => Ok(vec![]),
+            _ => Ok(Vec::new()),
         }
     }
 }
@@ -377,6 +531,7 @@ impl PcFileService {
 impl StreamService for PcFileService {
     fn receive(&mut self, r: &[u8], _sst: Option<u8>) -> Vec<Vec<u8>> {
         let cmd = r.first().copied().unwrap_or(0);
+        // other commands are ignored without a reply (0x1c8c)
         if !matches!(cmd, 1..=0xd | 0xff) {
             return Vec::new();
         }
@@ -416,18 +571,31 @@ mod tests {
         assert!(!wildcard("*.TXT", "a.doc"));
         assert!(wildcard("A?C", "abc"));
     }
+    fn e_ts(cmd: u8, name: &str, time: u32, size: u32) -> Vec<u8> {
+        let mut v = vec![cmd, 0, 0, 0, 0];
+        v.extend_from_slice(&time.to_le_bytes());
+        v.extend_from_slice(&size.to_le_bytes());
+        v.push(0x20);
+        v.push(name.len() as u8);
+        v.extend_from_slice(name.as_bytes());
+        v
+    }
+    fn le(r: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes(r[o..o + 4].try_into().unwrap())
+    }
     #[test]
     fn round_trip() {
         if cfg!(windows) {
             return;
         }
         let dir = std::env::temp_dir().join(format!("gvpcfile{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Sub")).unwrap();
         let mut svc = PcFileService::new(Drives::new([('D', dir.clone())]));
         assert_eq!(svc.receive(&s(1, "D:\\"), None), vec![vec![1], vec![0]]);
         assert_eq!(svc.receive(&s(2, "sub"), None), vec![vec![0]]);
         assert_eq!(svc.cwd, "D:\\sub");
-        // write a file
+        // create a file: {0} for a new one
         assert_eq!(svc.receive(&e(0xa, "HELLO.TXT"), None), vec![vec![0]]);
         let mut w = vec![0xb];
         w.extend_from_slice(&5u32.to_le_bytes());
@@ -435,33 +603,71 @@ mod tests {
         assert_eq!(svc.receive(&w, None), vec![vec![0]]);
         assert_eq!(svc.receive(&[0xd], None), vec![vec![0]]);
         assert_eq!(std::fs::read(dir.join("Sub/HELLO.TXT")).unwrap(), b"hello");
-        // list and read it back
+        let time = PILOT_UNIX as u32 + 1_000_000_000;
+        // list: "." and ".." below the root, directories first, the file with its time
         let l = svc.receive(&s(4, ""), None);
-        assert_eq!(l.len(), 2);
-        assert_eq!(&l[0][0xf..], b"HELLO.TXT");
-        assert_eq!(u32::from_le_bytes(l[0][5..9].try_into().unwrap()), PILOT_UNIX as u32 + 1_000_000_000);
-        assert_eq!(svc.receive(&e(7, "hello.txt"), None), vec![vec![0]]);
+        let names: Vec<&[u8]> = l.iter().filter(|r| r[0] == 4).map(|r| &r[0xf..]).collect();
+        assert_eq!(names, vec![&b"."[..], b"..", b"HELLO.TXT"]);
+        assert_eq!(le(&l[2], 5), time);
+        assert_eq!(le(&l[2], 9), 5);
+        // cmd 5 lists too; no match is just {0}
+        assert_eq!(svc.receive(&s(5, "HELLO.*"), None).len(), 2);
+        assert_eq!(svc.receive(&s(5, "NONE.*"), None), vec![vec![0]]);
+        // read it back (guard: request time and size must be the file's)
+        assert_eq!(svc.receive(&e_ts(7, "hello.txt", time, 5), None), vec![vec![0]]);
         let d = svc.receive(&[8], None);
         assert_eq!(&d[0][5..], b"hello");
+        let i = svc.receive(&[9], None);
+        assert_eq!((le(&i[0], 5), le(&i[0], 9), &i[0][0xf..]), (0, 5, &b"hello.txt"[..]));
         assert_eq!(svc.receive(&[0xd], None), vec![vec![0]]);
-        // SZDD-compressed files read expanded, as through LZOpenFile
+        assert_eq!(svc.receive(&e_ts(7, "hello.txt", time, 4), None)[0], error(0x17));
+        // replacing answers {2}
+        assert_eq!(svc.receive(&e(0xa, "HELLO.TXT"), None), vec![vec![2], vec![0]]);
+        let mut w = vec![0xb, 0, 0, 0, 0];
+        w.extend_from_slice(b"hello!");
+        svc.receive(&w, None);
+        svc.receive(&[0xd], None);
+        // SZDD-compressed files read expanded, as through LZOpenFile; the file is untouched
         let mut z = b"SZDD\x88\xf0\x27\x33A_".to_vec();
         z.extend_from_slice(&5u32.to_le_bytes());
         z.push(0xff);
         z.extend_from_slice(b"world");
         std::fs::write(dir.join("Sub/W.TX_"), &z).unwrap();
-        assert_eq!(svc.receive(&e(7, "W.TX_"), None), vec![vec![0]]);
+        let wt = pilot_time(std::fs::metadata(dir.join("Sub/W.TX_")).unwrap().modified().unwrap());
+        assert_eq!(svc.receive(&e_ts(7, "W.TX_", wt, z.len() as u32), None), vec![vec![0]]);
         let d = svc.receive(&[8], None);
         assert_eq!(&d[0][1..], [&5u32.to_le_bytes()[..], b"world"].concat());
-        assert_eq!(u32::from_le_bytes(svc.receive(&[9], None)[0][9..13].try_into().unwrap()), 5);
+        assert_eq!(le(&svc.receive(&[9], None)[0], 9), 5);
         assert_eq!(svc.receive(&[0xd], None), vec![vec![0]]);
         assert_eq!(std::fs::read(dir.join("Sub/W.TX_")).unwrap(), z);
-        // delete
-        assert_eq!(svc.receive(&e(6, "hello.txt"), None), vec![vec![0]]);
+        // a serialized GlobalView file is listed with its type and "DOS?GlobalView" name
+        let mut gv = vec![0u8; 0x100];
+        gv[..4].copy_from_slice(&[0x17, 0xee, 0x00, 0x01]);
+        gv[0xc..0x10].copy_from_slice(&0x1234u32.to_be_bytes());
+        gv[0x1c..0x1c + 9].copy_from_slice(b"My Report");
+        gv[0x81] = 9;
+        std::fs::write(dir.join("Sub/REP.GV"), &gv).unwrap();
+        let l = svc.receive(&s(4, "REP.GV"), None);
+        assert_eq!((le(&l[0], 1), &l[0][0xf..]), (0x1234, &b"REP.GV?My Report"[..]));
+        // delete: only when time and size match
+        let ht = pilot_time(std::fs::metadata(dir.join("Sub/HELLO.TXT")).unwrap().modified().unwrap());
+        assert_eq!(svc.receive(&e_ts(6, "hello.txt", ht, 5), None)[0], error(0x17));
+        assert_eq!(svc.receive(&e_ts(6, "hello.txt", ht ^ 4, 6), None)[0], error(0x18));
+        assert!(dir.join("Sub/HELLO.TXT").exists());
+        assert_eq!(svc.receive(&e_ts(6, "hello.txt", ht, 6), None), vec![vec![0]]);
         assert!(!dir.join("Sub/HELLO.TXT").exists());
-        assert_eq!(svc.receive(&e(6, "hello.txt"), None)[0][0], 0xff);
-        assert_eq!(svc.receive(&[3], None), vec![vec![1], vec![0]]);
+        assert_eq!(svc.receive(&e(6, "hello.txt"), None)[0], error(0x16));
+        // names: "\X" is on the current drive's root, ".." stays inside the drive
+        assert_eq!(svc.join("\\X"), "D:\\X");
+        assert_eq!(svc.join("e:\\Y"), "E:\\Y");
+        assert_eq!(svc.receive(&s(2, "..\\..\\.."), None), vec![vec![1], vec![0]]);
+        assert_eq!(svc.cwd, "D:\\");
+        // parent of the root
         assert_eq!(svc.receive(&[3], None)[0][0], 0xff);
+        // an empty directory is removed with rmdir
+        assert_eq!(svc.receive(&e(6, "SUB\\..\\EMPTY"), None)[0], error(0x16));
+        std::fs::create_dir(dir.join("EMPTY")).unwrap();
+        assert_eq!(svc.receive(&e(6, "EMPTY"), None), vec![vec![0]]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

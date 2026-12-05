@@ -36,9 +36,12 @@ const IDLE: u32 = 0;
 const CONNECTED: u32 = 2;
 const DELETED: u32 = 3;
 
+/// Largest record handed to a service (more than any file a 1 GB Pilot volume holds).
+const MAX_RECORD: usize = 0x4000_0000;
+
 /// The PC side of one stream connection.
 pub trait StreamService {
-    /// A complete record (the Mesa side ended it, or 32 MB arrived) and the sub-sequence type
+    /// A complete record (the Mesa side ended it) and the sub-sequence type
     /// if Pilot set one. Returns the records to send back.
     fn receive(&mut self, record: &[u8], sst: Option<u8>) -> Vec<Vec<u8>>;
     /// True once the service wants to delete its end of the stream (after its replies).
@@ -287,8 +290,13 @@ impl StreamAgent {
             let flags = rdl(m, iocb + io::W_FLAGS);
             if rd(m, iocb + io::W_CLOSED) != 1 && (pos != len || flags != 0) {
                 let buf = rdl(m, iocb + io::W_BUF);
-                for k in pos..len.max(pos) {
-                    c.input.push(get_byte(m, buf, k));
+                // whole records only: a part of a record handed over as a record would make its
+                // next bytes look like a command (a file write's data read as delete/create).
+                // A record beyond MAX_RECORD is dropped whole.
+                if c.input.len() <= MAX_RECORD {
+                    for k in pos..len.max(pos) {
+                        c.input.push(get_byte(m, buf, k));
+                    }
                 }
                 if flags & 1 != 0 {
                     c.sst = Some(rd(m, iocb + io::SST) as u8);
@@ -297,14 +305,18 @@ impl StreamAgent {
                 wrl(m, iocb + io::W_LEN, 0);
                 wrl(m, iocb + io::W_FLAGS, 0);
                 m.raise_interrupt(sel);
-                if flags & 3 != 0 || c.input.len() >= 0x200_0000 {
+                if flags & 3 != 0 {
                     let rec = std::mem::take(&mut c.input);
                     let sst = c.sst.take();
-                    if trace {
-                        eprintln!("stream: server {:#x} <- {:02x?} sst {sst:?}", c.server, rec);
+                    if rec.len() > MAX_RECORD {
+                        eprintln!("stream: server {:#x}: record over {MAX_RECORD} bytes dropped", c.server);
+                    } else {
+                        if trace {
+                            eprintln!("stream: server {:#x} <- {:02x?} sst {sst:?}", c.server, rec);
+                        }
+                        let replies = c.svc.receive(&rec, sst);
+                        c.out.extend(replies);
                     }
-                    let replies = c.svc.receive(&rec, sst);
-                    c.out.extend(replies);
                 }
             }
             let notes = c.svc.poll();

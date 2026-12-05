@@ -29,12 +29,18 @@ impl Drives {
         let b = dos.as_bytes();
         let (drive, rest) = if b.len() >= 2 && b[1] == b':' { ((b[0] as char).to_ascii_uppercase(), &dos[2..]) } else { ('C', dos) };
         let mut p = self.map.get(&drive)?.clone();
+        // as on DOS, ".." at the root of a drive stays there: never above the mapped directory
+        let mut depth = 0usize;
         for part in rest.split(['\\', '/']).filter(|s| !s.is_empty() && *s != ".") {
             if part == ".." {
-                p.pop();
+                if depth > 0 {
+                    p.pop();
+                    depth -= 1;
+                }
                 continue;
             }
             p.push(find_case_insensitive(&p, part));
+            depth += 1;
         }
         Some(p)
     }
@@ -73,5 +79,8 @@ mod tests {
         let d = Drives::new([('d', PathBuf::from("/data"))]);
         assert_eq!(d.host(r"D:\X\..\Y\Z.TXT"), Some(PathBuf::from("/data/Y/Z.TXT")));
         assert_eq!(d.host(r"Q:\A"), None);
+        // ".." never climbs above the mapped directory, as DOS stops at the root
+        assert_eq!(d.host(r"D:\..\..\etc\X"), Some(PathBuf::from("/data/etc/X")));
+        assert_eq!(d.host(r"D:\A\..\..\B"), Some(PathBuf::from("/data/B")));
     }
 }
