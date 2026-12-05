@@ -192,7 +192,7 @@ fn free_bytes(p: &std::path::Path) -> Option<u32> {
     }
 }
 
-fn pilot_time(t: std::time::SystemTime) -> u32 {
+pub(crate) fn pilot_time(t: std::time::SystemTime) -> u32 {
     let unix = match t.duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => d.as_secs() as i64,
         Err(e) => -(e.duration().as_secs() as i64),

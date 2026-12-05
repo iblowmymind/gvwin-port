@@ -44,7 +44,14 @@ fn open_notifications(m: &mut Machine, shared: &Rc<RefCell<Shared>>) {
     }
 }
 
-struct FrontHost(Rc<RefCell<Shared>>, HelpConfig, hostsvc::dospath::Drives);
+struct FrontHost(Rc<RefCell<Shared>>, HelpConfig, hostsvc::dospath::Drives, InstallConfig);
+
+/// The install agent's default directory (INSTALAG `/p=`; GVWin's Add Package path) and the
+/// one file it has open for all connections.
+struct InstallConfig {
+    dir: String,
+    file: hostsvc::install::Shared,
+}
 
 #[derive(Clone)]
 struct HelpConfig {
@@ -92,6 +99,7 @@ impl Host for FrontHost {
             hostsvc::server::PCFILE => Some(Box::new(hostsvc::pcfile::PcFileService::new(self.2.clone()))),
             hostsvc::server::LAUNCHER => Some(Box::new(hostsvc::launcher::LauncherService::new(self.2.clone()))),
             hostsvc::server::WINDOW => Some(Box::new(WindowService::new(self.0.borrow().win.clone()))),
+            hostsvc::server::INSTALL => Some(Box::new(hostsvc::install::InstallService::new(self.2.clone(), &self.3.dir, self.3.file.clone()))),
             hostsvc::server::HELP => Some(Box::new(HelpService::new(
                 self.1.help_file.clone(),
                 self.1.sysmsg_file.clone(),
@@ -273,7 +281,10 @@ fn run(cfg: Config) -> Result<(), String> {
         help_file: cfg.help_file.clone(),
         sysmsg_file: cfg.help_sysmsg_file.clone(),
         tutorial: cfg.ini.get("Tutorial", "TutorialCmdLine").unwrap_or_default().to_string(),
-    }, drives(&cfg))))
+    }, drives(&cfg), InstallConfig {
+        dir: cfg.ini.get("AddPackage", "Path").unwrap_or("A:\\").to_string(),
+        file: Default::default(),
+    })))
         .map_err(|e| format!("{}: {e}", cfg.disk_path.display()))?;
     m.agents = Some(Box::new(ga));
     m.display_type = display_type;

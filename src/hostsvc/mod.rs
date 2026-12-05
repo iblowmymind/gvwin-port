@@ -4,6 +4,7 @@
 pub mod cutpaste;
 pub mod dospath;
 pub mod help;
+pub mod install;
 pub mod launcher;
 pub mod pcfile;
 pub mod window;
@@ -19,6 +20,8 @@ pub mod server {
     pub const HELP: u32 = 0x69;
     /// WNDCTRL.EXE: window control (Pilot connects at boot).
     pub const WINDOW: u32 = 0x6c;
+    /// INSTALAG.EXE: install agent (reads PC files for GlobalView's installation).
+    pub const INSTALL: u32 = 0x6f;
     /// LAUNCHER.EXE: open PC files / programs.
     pub const LAUNCHER: u32 = 0xc8;
 }
