@@ -845,6 +845,15 @@ impl Machine {
         self.pc = 0;
         self.lf = self.load_process()?;
         self.running = true;
+        // A fault in the switch (the new process's frame, global frame or code not resident)
+        // belongs to the new process: it must restart from its own frame PC with the stack it
+        // was just given, not with the previous process's instruction-start PC and stack depth
+        // (that left the old instruction's operands on the new process's stack). The PC is read
+        // without faulting; unknown -> 0, which save_process does not write back.
+        self.saved_sp = self.sp;
+        let pc = self.mem.peek(self.lf_addr(LO_PC)).unwrap_or(0);
+        self.pc = pc;
+        self.saved_pc = pc;
         self.xfer(self.lf as u32, 0, XferType::ProcessSwitch, false)
     }
 
