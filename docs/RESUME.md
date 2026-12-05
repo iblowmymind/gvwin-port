@@ -34,8 +34,17 @@ re-download the ISOs (scripts/build-disk.sh does it) and recreate the tools from
    batches (28 + 27) on the same disk both catalog. Still stalls (idle, 0% CPU, after Start on
    the logoff sheet) with the process-switch fix (dfa93d5). Root cause undetermined;
    build-disk.sh installs the fonts in batches of 25, which works (the user approved batches).
-   A build started with a binary from before dfa93d5 looped forever in `dequeue` on a
-   corrupted process queue during the last (CJK) batch: rebuilt with the fixed binary.
+   **CJK batch / LJ4 font processing deadlock at 4 MB real memory** (nRealPages=8192): the
+   font converter (a priority-0 process) executes DI and then BLT (pc 0x500, global frame
+   0x4eedc) from an MDS page Pilot's swapper has evicted. The page fault cannot complete with
+   wakeups disabled (the disk completion interrupt is held), other processes run with WDC=1,
+   Reschedule finds nothing runnable -> RescheduleError trap in a process that is on no ready
+   queue -> its next fault loops forever in `dequeue` (or "no state vector for priority 0").
+   GVWMAIN's DI, BLT and Reschedule (0x19986: WDC != 0 -> RescheduleError) match ours, so this
+   is Pilot behaviour under memory pressure, timing-dependent. With nRealPages=32768 (16 MB,
+   a value Setup's Advanced Config allows) the batch passes; gvbuild now writes 32768 by
+   default (`--real-pages N`). Diagnostic patch (event ring, per-instruction trace) kept in the
+   session scratchpad as diag-wdc.patch, not committed.
 2. Host services: all implemented (src/hostsvc). Host-side drops work on X11 (XDND via an
    XdndProxy window, src/frontend/hostdrop.rs; test sender examples/xdnd_send.rs); Windows and
    macOS drop hooks are still missing. Windows DDE server registration for GVDDE is not needed
