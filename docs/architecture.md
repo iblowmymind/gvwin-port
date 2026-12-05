@@ -142,8 +142,6 @@ its Windows calls and the companion programs:
   not implemented.
 * **GlobalView Quick Tour** (TBOOK.EXE gvwinqt.tbk, a ToolBook book): the help service runs
   `[Tutorial] TutorialCmdLine`, which only works where that program can run.
-* **Dragging icons out of GlobalView** onto host windows (DRAGDROP request 6, record 7,
-  request 8): refused; dropping host files onto GlobalView works.
 * **Scroll bars** when the window is smaller than the workspace (GVWMAIN 0x13bf4): the port's
   window always has the workspace's size (`--scale` enlarges it).
 * **The boot-option dialog** GVWMAIN shows without `/l=` ("Boot GVWin from Rigid Disk / Boot

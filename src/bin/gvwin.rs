@@ -117,7 +117,8 @@ fn drop_files(m: &mut Machine, shared: &Rc<RefCell<Shared>>, drives: &hostsvc::d
 }
 
 /// A mouse button changed: a drag GlobalView started (DRAGDROP cmd 6) ends here. Outside the
-/// window nothing accepts the icons, so GlobalView gets Escape (WM_KEYDOWN/UP VK_ESCAPE).
+/// window GlobalView puts the icons into the drop directory (DRAGDROP's DefaultPath); with
+/// none, it gets Escape (WM_KEYDOWN/UP VK_ESCAPE).
 fn end_drag(m: &mut Machine, keys: &KeyTable, shared: &Rc<RefCell<Shared>>, inside: bool) {
     let ctl = shared.borrow().drag.clone();
     let escape = ctl.borrow_mut().drag_ended(inside);
@@ -537,6 +538,20 @@ fn run(cfg: Config) -> Result<(), String> {
     match gvwin::frontend::net::open(&cfg.ini) {
         Ok(dev) => ga.network.device = dev,
         Err(e) => eprintln!("gvwin: network: {e}; running without a network"),
+    }
+    // where icons dragged out of GlobalView go: [DragDrop] DefaultPath (DRAGDROP.EXE), else the
+    // host's Desktop folder
+    {
+        let dd = cfg.ini.get("DragDrop", "DefaultPath").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let path = dd.or_else(|| {
+            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+            let desk = std::path::PathBuf::from(home).join("Desktop");
+            if !desk.is_dir() {
+                let _ = std::fs::create_dir_all(&desk);
+            }
+            drives(&cfg).dos(&desk)
+        });
+        shared.borrow().drag.borrow_mut().default_path = path.unwrap_or_default();
     }
     m.agents = Some(Box::new(ga));
     m.display_type = display_type;
@@ -1163,6 +1178,9 @@ fn run_window(
             if let (Some(h), true, Some(_)) = (host_win.as_ref(), active, win.get_mouse_pos(MouseMode::Discard)) {
                 h.warp(x as i32 * scale as i32, y as i32 * scale as i32);
             }
+        }
+        for f in std::mem::take(&mut shared.borrow().drag.borrow_mut().dropped_out) {
+            eprintln!("dragged out of GlobalView: {f}");
         }
         if let Some(f) = shared.borrow_mut().beep.take() {
             beeper.set(f);

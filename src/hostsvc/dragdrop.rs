@@ -7,10 +7,14 @@
 //! * 5 acknowledge -> {0xa, 0xc, 0}
 //! * 6 Pilot starts dragging icons out of GlobalView: no reply now. When the mouse button
 //!   next changes, the drag ends: over the GlobalView window the click goes to Pilot and the
-//!   reply is {0xa, 0xc, 0}; elsewhere (no window that accepts files) GVWin sends Escape to
-//!   GlobalView and replies {0xa, 0xc, 4}. (Dropping onto another program, the {7, ...}
-//!   exchange and cmd 8, needs a host drop target; this front end has none.)
-//! * 8 drop files on the window under the pointer -> {9, 0xc, 1} (no target, see above)
+//!   reply is {0xa, 0xc, 0}; outside it (DRAGDROP: over a window that accepts files) the
+//!   reply is {7, 0x8e, ..., DefaultPath at 0xe}: GlobalView copies the dragged objects into
+//!   that directory through PC File Access (objects that are not PC files serialized, as PC
+//!   File Access writes them) and names them with cmd 8. Without a DefaultPath, Escape goes to
+//!   GlobalView and the reply is {0xa, 0xc, 4}.
+//! * 8 the files (count word at 0xc, 0x80-byte names from 0xe; a name without a drive is in
+//!   DefaultPath) -> {9, 0xc, 0}; DRAGDROP dropped them on the window under the pointer, here
+//!   they stay in DefaultPath (`[DragDrop] DefaultPath`, else the host's Desktop folder)
 //! * 0xa close -> {0xb, 0xc, 0}, then delete; 0xb delete at once; other -> {0xa, 0xc, 2}
 //!
 //! Host files dropped on the window (WM_DROPFILES): unless a drop is pending ("Already
@@ -40,6 +44,10 @@ pub struct DragCtl {
     replies: VecDeque<Vec<u8>>,
     /// drop records waiting for their stream
     pub drops: VecDeque<Vec<u8>>,
+    /// where GlobalView puts icons dragged out of it (a DOS path)
+    pub default_path: String,
+    /// files GlobalView dragged out (DOS paths), for the front end
+    pub dropped_out: Vec<String>,
 }
 
 fn rec(code: u32, len: u32, status: u32, value: Option<u32>) -> Vec<u8> {
@@ -58,8 +66,30 @@ impl DragCtl {
             return false;
         }
         self.dragging = false;
+        if !inside && !self.default_path.is_empty() {
+            let mut r = rec(7, 0x8e, 0, None);
+            r.resize(0xe, 0);
+            r.extend(self.default_path.bytes().take(0x7f));
+            r.resize(0x8e, 0);
+            self.replies.push_back(r);
+            return false;
+        }
         self.replies.push_back(rec(0xa, 0xc, if inside { 0 } else { 4 }, None));
         !inside
+    }
+
+    /// cmd 8: the files GlobalView wrote for a drag out of it.
+    fn files_out(&mut self, r: &[u8]) {
+        let count = u16::from_le_bytes([r.get(0xc).copied().unwrap_or(0), r.get(0xd).copied().unwrap_or(0)]) as usize;
+        for k in 0..count {
+            let Some(slot) = r.get(0xe + 0x80 * k..(0xe + 0x80 * (k + 1)).min(r.len())) else { break };
+            let name: String = slot.iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
+            if name.is_empty() {
+                continue;
+            }
+            let full = if name.as_bytes().get(1) == Some(&b':') { name } else { format!("{}\\{}", self.default_path.trim_end_matches('\\'), name) };
+            self.dropped_out.push(full);
+        }
     }
 
     /// Host files dropped at workspace point (x, y), as DOS paths. Err(message) if refused.
@@ -126,7 +156,15 @@ impl StreamService for DragDropService {
                 self.ctl.borrow_mut().dragging = true;
                 Vec::new()
             }
-            8 => vec![rec(9, 0xc, 1, None)],
+            8 => {
+                let mut c = self.ctl.borrow_mut();
+                if c.default_path.is_empty() {
+                    vec![rec(9, 0xc, 1, None)]
+                } else {
+                    c.files_out(r);
+                    vec![rec(9, 0xc, 0, None)]
+                }
+            }
             0xa => {
                 self.done = true;
                 vec![rec(0xb, 0xc, 0, None)]
@@ -193,5 +231,27 @@ mod tests {
         assert_eq!(d.receive(&req(&[0xa, 0xc, 0]), None), vec![rec(0xb, 0xc, 0, None)]);
         drop(d);
         assert!(!ctl.borrow().drop_pending);
+    }
+
+    #[test]
+    fn drag_out() {
+        let ctl = Rc::new(RefCell::new(DragCtl::default()));
+        ctl.borrow_mut().default_path = "C:\\Desktop".into();
+        let mut s = DragDropService::new(ctl.clone());
+        assert!(s.receive(&req(&[6, 8]), None).is_empty());
+        // released outside the window: the drop directory, no Escape
+        assert!(!ctl.borrow_mut().drag_ended(false));
+        let r = s.poll();
+        assert_eq!(r[0].len(), 0x8e);
+        assert_eq!(&r[0][..8], &req(&[7, 0x8e])[..]);
+        assert_eq!(&r[0][0xe..0x18], b"C:\\Desktop");
+        // GlobalView names the files it wrote there
+        let mut names = req(&[8, 0xe + 0x80, 0]);
+        names.extend([1u8, 0]);
+        let mut slot = b"REPORT.DOC".to_vec();
+        slot.resize(0x80, 0);
+        names.extend(slot);
+        assert_eq!(s.receive(&names, None), vec![rec(9, 0xc, 0, None)]);
+        assert_eq!(ctl.borrow().dropped_out, vec!["C:\\Desktop\\REPORT.DOC".to_string()]);
     }
 }

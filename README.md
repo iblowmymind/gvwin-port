@@ -58,7 +58,8 @@ GVWIN.INI is read like GVWin did (`[Window] WorkspaceWidth/Height`, `[Display] M
 * PC services as GVWin's companion programs provided them: PC File Access (long file names,
   `[Drives] C=/home/me` maps DOS drives on non-Windows hosts), Cut & Paste with the host
   clipboard, window control, launcher, install agent, drag and drop (files dropped on the
-  window from the host's file manager: X11, Windows, macOS), DDE (on Windows GlobalView is
+  window from the host's file manager: X11, Windows, macOS; icons dragged out of the window are
+  written by GlobalView into `[DragDrop] DefaultPath`, by default the host's Desktop folder), DDE (on Windows GlobalView is
   the DDE server "CUSPDDE" for other programs, as with GVDDE.EXE).
 * GV Admin: `gvwin --dir gvwin-2.2 --admin` opens GVWADMIN's options before GlobalView boots:
   Extended Language Printing Enhancement on/off (larger print-formatter workspace for
