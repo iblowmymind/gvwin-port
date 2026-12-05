@@ -129,7 +129,9 @@ impl Machine {
                 }
                 self.tick_timer();
                 self.transferred = true;
-                if self.wp == 0 {
+                // nothing to wake (or interrupts disabled): idle and give the host control
+                // back; spinning here would hang the host loop
+                if self.wp == 0 || self.wdc != 0 {
                     if let Some(mut a) = self.agents.take() {
                         a.idle(self, 1);
                         self.agents = Some(a);
