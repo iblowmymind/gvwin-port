@@ -47,3 +47,16 @@ SQLAllocEnv, SQLAllocConnect, SQLDriverConnect(hdbc, hwnd, string, length, compl
 (SQL_AUTOCOMMIT 102, on), SQLGetInfo 0x10 (database name → +0x212, 0x7f), 0x11 (DBMS name →
 +0x292, 0x3f), 0x12 (DBMS version → +0x2d2, 0xf). Reply {0, status, 0}; errors also through
 0x2c2e.
+
+### 6 query (0x18bc)
++4: the length of the statement text, +6: the text (NUL-terminated). The texts
+"SELECT table_name FROM cat", "SELECT TABLES" and "select tables" (DS:0x10, 0x2b, 0x39) list
+the tables instead: SQLTables(hstmt, ..., "'TABLE','SYSTEM TABLE'"). Otherwise SQLAllocStmt
+(once per connection, context +0x2e4) and SQLExecDirect(hstmt, text, SQL_NTS). Then
+SQLNumResultCols and, for each column, SQLDescribeCol(hstmt, n, name → DS:0x880 (DS:[0x60]
+bytes), &namelen → col+0xc, &sqltype → col+2, &precision (32-bit) → col+8, &scale → col+6,
+&nullable → col+4) into a table of 0x1c-byte column records (GlobalAlloc, context +0x2e8,
+count +0x2f0); col+0 = the GlobalView field type for the SQL type (0x2dde).
+Reply: from +0xa, for each column: {type, precision (at most 0x3fff), name length} words and
+the name (0xac0); +0 = 6, the record length in context +0x304 (0xa without columns), sent with
+0x4bb6.
