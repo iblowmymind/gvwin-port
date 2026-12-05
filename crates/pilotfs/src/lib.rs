@@ -9,3 +9,5 @@ pub mod makevol;
 pub use page::{copy_pages, open_disk, DynamicDisk, PageStore, RawDisk, PAGE};
 pub mod nativins;
 pub mod x86;
+pub mod timeparams;
+pub use timeparams::TimeParams;

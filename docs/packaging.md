@@ -52,6 +52,9 @@ gvwin unpacks the archive into that directory, which takes about a second, in tw
 - on the first run;
 - whenever GVWIN.INI or the disk it names (`[Disk] DiskPath`) is missing.
 
+After unpacking, gvwin writes the host's time zone into the disk, as GVWin Setup did with the
+zone chosen during installation (`gvdisk timezone DISK host|TZ` shows or changes it later).
+
 Unpacking never replaces files that are already there. A GVWIN.INI you have edited stays as it
 is; delete the disk to get a fresh one.
 

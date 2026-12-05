@@ -23,6 +23,9 @@ downloads the two CD images from bitsavers (or takes them as arguments:
    Xerox TrueType fonts, GV Admin's files and a GVWIN.INI next to the disk. The GVWIN.INI asks
    for 16 MB of real memory (`nRealPages=32768`, `gvbuild --real-pages N`; Setup offered this
    in Advanced Config): with GVWin's default 4 MB, font processing can deadlock Pilot's paging.
+   Like Setup, it writes Pilot's time zone into the disk: the host's, or `gvbuild --timezone
+   TZ` with a POSIX rule such as `CET-1CEST,M3.5.0,M10.5.0/3` (`gvdisk timezone` changes it
+   later).
 2. With `--printer-fonts` the printer fonts of the CD go in 25 at a time: `gvbuild
    --add-fonts` puts a batch on the disk, then `gvwin` runs GlobalView unattended
    (scripts/postinstall.gvs): logs on, catalogs the batch in the Font Loader (Save Font

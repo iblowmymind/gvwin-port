@@ -98,12 +98,18 @@ pub fn find_payload() -> Option<Payload> {
 
 /// True when `dir` holds a GVWin installation: GVWIN.INI and the disk it names.
 pub fn installed(dir: &Path) -> bool {
-    let ini = dir.join("GVWIN.INI");
-    let Ok(ini) = super::ini::Ini::load(&ini) else { return false };
-    let disk = ini.get_or("Disk", "DiskPath", "GVWIN001.DSK");
-    let name = disk.trim().rsplit(['\\', '/']).next().unwrap_or("");
-    let p = Path::new(disk.trim());
-    (p.is_absolute() && !disk.contains('\\') && p.is_file()) || (!name.is_empty() && find_ci(dir, name).is_some())
+    disk_path(dir).is_some()
+}
+
+/// The disk GVWIN.INI names, if it exists.
+fn disk_path(dir: &Path) -> Option<PathBuf> {
+    let ini = super::ini::Ini::load(&dir.join("GVWIN.INI")).ok()?;
+    let disk = ini.get_or("Disk", "DiskPath", "GVWIN001.DSK").trim().to_string();
+    let p = Path::new(&disk);
+    if p.is_absolute() && !disk.contains('\\') && p.is_file() {
+        return Some(p.to_path_buf());
+    }
+    find_ci(dir, disk.rsplit(['\\', '/']).next().unwrap_or(""))
 }
 
 /// `name` in `dir`, matching regardless of case (DOS names).
@@ -165,6 +171,12 @@ pub fn prepare(args: &[String]) -> Option<Result<PathBuf, String>> {
         }
         if !installed(&dir) {
             return Some(Err(format!("{}: the packaged GlobalView has no GVWIN.INI or disk", dir.display())));
+        }
+        // as GVWin Setup did for the time zone chosen at installation: the host's
+        if let (Some(tp), Some(disk)) = (crate::hosttz::host(), disk_path(&dir)) {
+            if let Ok(mut d) = pilotfs::open_disk(&disk) {
+                let _ = pilotfs::timeparams::set_time_parameters(d.as_mut(), &tp);
+            }
         }
     }
     Some(Ok(dir))

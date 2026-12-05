@@ -10,6 +10,7 @@
 pub mod frontend;
 pub mod helpview;
 pub mod hostsvc;
+pub mod hosttz;
 pub mod iso9660;
 pub mod packdesc;
 pub mod szdd;

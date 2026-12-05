@@ -3,6 +3,7 @@
 //!   gvdisk info <disk>                show format, logical size and space in use
 //!   gvdisk to-raw <disk> <out>        plain GVWIN001.DSK (as the original GVWIN uses)
 //!   gvdisk to-dynamic <disk> <out>    dynamically allocated GVWDSK container
+//!   gvdisk timezone <disk> [host|TZ]  show or set Pilot's time zone (as GVWin Setup set it)
 use pilotfs::{copy_pages, open_disk, DynamicDisk, PageStore, RawDisk};
 use std::path::Path;
 
@@ -12,8 +13,9 @@ fn main() {
         (Some("info"), 3) => info(Path::new(&a[2])),
         (Some("to-raw"), 4) => convert(Path::new(&a[2]), Path::new(&a[3]), false),
         (Some("to-dynamic"), 4) => convert(Path::new(&a[2]), Path::new(&a[3]), true),
+        (Some("timezone"), 3 | 4) => timezone(Path::new(&a[2]), a.get(3).map(|s| s.as_str())),
         _ => {
-            eprintln!("usage: gvdisk info <disk> | to-raw <disk> <out> | to-dynamic <disk> <out>");
+            eprintln!("usage: gvdisk info <disk> | to-raw <disk> <out> | to-dynamic <disk> <out> | timezone <disk> [host|TZ]");
             std::process::exit(2)
         }
     };
@@ -46,5 +48,24 @@ fn convert(from: &Path, to: &Path, dynamic: bool) -> std::io::Result<()> {
     };
     copy_pages(src.as_mut(), dst.as_mut())?;
     println!("{} -> {} ({} pages)", from.display(), to.display(), pages);
+    Ok(())
+}
+
+fn timezone(p: &Path, spec: Option<&str>) -> std::io::Result<()> {
+    let mut d = open_disk(p)?;
+    if let Some(spec) = spec {
+        let tp = gvwin::hosttz::params(spec).ok_or_else(|| std::io::Error::other(format!("{spec}: not a time-zone rule")))?;
+        pilotfs::timeparams::set_time_parameters(d.as_mut(), &tp)?;
+    }
+    match pilotfs::timeparams::time_parameters(d.as_mut())? {
+        Some(t) => println!(
+            "{} {}h{:02} of Greenwich, daylight-saving time {}",
+            if t.direction == 0 { "west" } else { "east" },
+            t.zone,
+            t.minutes,
+            if t.begin_dst == 0 && t.end_dst == 0 { "none".to_string() } else { format!("from day {} to day {}", t.begin_dst, t.end_dst) }
+        ),
+        None => println!("no time parameters"),
+    }
     Ok(())
 }

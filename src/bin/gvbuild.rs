@@ -35,6 +35,8 @@ struct Opts {
     dynamic: bool,
     /// GVWIN.INI [GVWin] nRealPages (Setup's Advanced Config "real pages")
     real_pages: u32,
+    /// Pilot's time zone (Setup's SetMesaTimeParameters): a POSIX TZ rule, "host" or "none"
+    timezone: String,
 }
 
 fn usage() -> ! {
@@ -44,7 +46,8 @@ fn usage() -> ! {
          \t[--out GVWIN001.DSK] [--work DIR] [--developer on|off] [--printer-fonts on|off|FILE,FILE,...] (both default on)\n\
          \t[--add-fonts FILE,FILE,... (add printer fonts to the existing disk --out)] [--list-printer-fonts]\n\
          \t[--format dynamic|raw (default dynamic: space is allocated as the disk fills)]\n\
-         \t[--real-pages N (GVWIN.INI nRealPages, 512-byte pages; default 32768 = 16 MB)]",
+         \t[--real-pages N (GVWIN.INI nRealPages, 512-byte pages; default 32768 = 16 MB)]\n\
+         \t[--timezone host|none|TZ (Pilot's time zone, as Setup set it; a POSIX TZ rule like EST5EDT,M3.2.0,M11.1.0; default host)]",
         makevol::max_megabytes()
     );
     std::process::exit(2)
@@ -76,6 +79,7 @@ fn parse_args() -> Opts {
         list_fonts: false,
         dynamic: true,
         real_pages: 32768,
+        timezone: "host".into(),
     };
     let mut i = 0;
     while i < a.len() {
@@ -99,6 +103,7 @@ fn parse_args() -> Opts {
                 "raw" => false,
                 _ => usage(),
             },
+            "--timezone" => o.timezone = v,
             "--real-pages" => o.real_pages = v.parse().unwrap_or_else(|_| usage()),
             "--add-fonts" => o.add_fonts = Some(v.split(',').map(|n| n.trim().to_ascii_uppercase()).filter(|n| !n.is_empty()).collect()),
             "--printer-fonts" => match v.to_ascii_lowercase().as_str() {
@@ -403,6 +408,13 @@ fn run(o: Opts) -> Result<(), String> {
         drop(raw);
         let _ = std::fs::remove_file(&o.out);
         o.out = final_out;
+    }
+    // Setup's SetMesaTimeParameters: the time zone in both physical-volume roots
+    if !o.timezone.eq_ignore_ascii_case("none") {
+        let tp = gvwin::hosttz::params(&o.timezone).ok_or_else(|| format!("--timezone {}: not a time-zone rule", o.timezone))?;
+        let mut d = pilotfs::open_disk(&o.out).map_err(|e| e.to_string())?;
+        pilotfs::timeparams::set_time_parameters(d.as_mut(), &tp).map_err(|e| e.to_string())?;
+        eprintln!("time zone: {} {}h{:02} {}, DST days {}..{}", if tp.direction == 0 { "west" } else { "east" }, tp.zone, tp.minutes, o.timezone, tp.begin_dst, tp.end_dst);
     }
     // the files GVWMAIN needs next to the disk (2.2 versions override 2.1)
     let run_dir = o.out.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).unwrap_or(Path::new(".")).to_path_buf();
