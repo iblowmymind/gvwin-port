@@ -14,8 +14,9 @@
 //! | 3 | {3} | go to the parent (at a root: 0x1c) |
 //! | 4 | {4, word n, pattern} | list the directory (`*.*` if empty): one entry record each |
 //! | 5 | {5, word n, name} | entry record of one file or directory |
-//! | 6 | entry record | open the file for reading |
-//! | 7, 0xa | entry record | create (replace) the file for writing; time and attributes are applied at close |
+//! | 6 | entry record | delete the file (LZOpenFile OF_DELETE) |
+//! | 7 | entry record | open the file for reading (LZOpenFile: SZDD-compressed files are read expanded) |
+//! | 0xa | entry record | create (replace) the file for writing; time and attributes are applied at close |
 //! | 8 | {8} | read the open file: {5, dword size, bytes} as one record |
 //! | 9 | {9} | entry record of the open file |
 //! | 0xb | {0xb, dword n, bytes} | write to the open file |
@@ -29,7 +30,7 @@
 use super::dospath::Drives;
 use mesa::agents::StreamService;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 
 pub const SERVER: u32 = 1;
@@ -80,6 +81,7 @@ mod err {
     pub const NO_ACCESS: u16 = 0xb;
     pub const CANNOT_CREATE: u16 = 0xe;
     pub const WRITE_FAILED: u16 = 0xf;
+    #[allow(dead_code)]
     pub const READ_FAILED: u16 = 0x10;
     pub const ALREADY_OPEN: u16 = 0x11;
     pub const NO_FILE: u16 = 0x12;
@@ -92,7 +94,9 @@ mod err {
 }
 
 enum Open {
-    Read(PathBuf, File),
+    /// contents as LZRead returns them: SZDD-compressed files expanded (PCFILACC opens files
+    /// with LZOpenFile)
+    Read(PathBuf, Vec<u8>),
     Write { path: PathBuf, file: File, time: u32, attr: u8 },
 }
 
@@ -265,16 +269,36 @@ impl PcFileService {
                 Ok(vec![entry(&name, &meta)])
             }
             6 => {
+                // delete the file (0x4c2a: LZOpenFile with OF_DELETE)
+                let (_, _, _, name) = entry_arg(r);
+                let p = self.host(&self.join(&name))?;
+                let meta = std::fs::metadata(&p).map_err(|_| err::NOT_FOUND)?;
+                if meta.is_dir() {
+                    return Err(err::NOT_FOUND);
+                }
+                if meta.permissions().readonly() {
+                    return Err(err::NO_ACCESS);
+                }
+                std::fs::remove_file(&p).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { err::NOT_FOUND } else { err::NO_ACCESS })?;
+                Ok(Vec::new())
+            }
+            7 => {
+                // open for reading (0x50f2: LZOpenFile OF_READ, so SZDD files read expanded)
                 if self.open.is_some() {
                     return Err(err::ALREADY_OPEN);
                 }
                 let (_, _, _, name) = entry_arg(r);
                 let p = self.host(&self.join(&name))?;
-                let f = File::open(&p).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { err::NOT_FOUND } else { err::NO_ACCESS })?;
-                self.open = Some(Open::Read(p, f));
+                if p.is_dir() {
+                    return Err(0x1d);
+                }
+                let raw = std::fs::read(&p).map_err(|_| err::NOT_FOUND)?;
+                let data = crate::szdd::expand(&raw).unwrap_or(raw);
+                self.open = Some(Open::Read(p, data));
                 Ok(Vec::new())
             }
-            7 | 0xa => {
+            0xa => {
+                // create (replace) for writing (0x5980: OpenFile OF_CREATE | OF_WRITE)
                 if self.open.is_some() {
                     return Err(err::ALREADY_OPEN);
                 }
@@ -288,24 +312,26 @@ impl PcFileService {
                 Ok(Vec::new())
             }
             8 => {
-                let Some(Open::Read(_, f)) = self.open.as_mut() else { return Err(err::NO_FILE) };
-                let mut data = Vec::new();
-                use std::io::Seek;
-                f.seek(std::io::SeekFrom::Start(0)).map_err(|_| err::READ_FAILED)?;
-                f.read_to_end(&mut data).map_err(|_| err::READ_FAILED)?;
+                let Some(Open::Read(_, data)) = self.open.as_ref() else { return Err(err::NO_FILE) };
                 let mut rec = vec![5];
                 rec.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                rec.extend_from_slice(&data);
+                rec.extend_from_slice(data);
                 Ok(vec![rec])
             }
             9 => {
-                let p = match &self.open {
-                    Some(Open::Read(p, _)) | Some(Open::Write { path: p, .. }) => p.clone(),
+                let (p, size) = match &self.open {
+                    Some(Open::Read(p, d)) => (p.clone(), Some(d.len() as u32)),
+                    Some(Open::Write { path: p, .. }) => (p.clone(), None),
                     None => return Err(err::NO_FILE),
                 };
                 let meta = std::fs::metadata(&p).map_err(|_| err::NOT_FOUND)?;
                 let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                Ok(vec![entry(&name, &meta)])
+                let mut e = entry(&name, &meta);
+                if let Some(n) = size {
+                    // LZSeek(h, 0, 2): the expanded size
+                    e[9..13].copy_from_slice(&n.to_le_bytes());
+                }
+                Ok(vec![e])
             }
             0xb => {
                 let Some(Open::Write { file, .. }) = self.open.as_mut() else { return Err(err::NO_FILE) };
@@ -402,7 +428,7 @@ mod tests {
         assert_eq!(svc.receive(&s(2, "sub"), None), vec![vec![0]]);
         assert_eq!(svc.cwd, "D:\\sub");
         // write a file
-        assert_eq!(svc.receive(&e(7, "HELLO.TXT"), None), vec![vec![0]]);
+        assert_eq!(svc.receive(&e(0xa, "HELLO.TXT"), None), vec![vec![0]]);
         let mut w = vec![0xb];
         w.extend_from_slice(&5u32.to_le_bytes());
         w.extend_from_slice(b"hello");
@@ -414,10 +440,26 @@ mod tests {
         assert_eq!(l.len(), 2);
         assert_eq!(&l[0][0xf..], b"HELLO.TXT");
         assert_eq!(u32::from_le_bytes(l[0][5..9].try_into().unwrap()), PILOT_UNIX as u32 + 1_000_000_000);
-        assert_eq!(svc.receive(&e(6, "hello.txt"), None), vec![vec![0]]);
+        assert_eq!(svc.receive(&e(7, "hello.txt"), None), vec![vec![0]]);
         let d = svc.receive(&[8], None);
         assert_eq!(&d[0][5..], b"hello");
         assert_eq!(svc.receive(&[0xd], None), vec![vec![0]]);
+        // SZDD-compressed files read expanded, as through LZOpenFile
+        let mut z = b"SZDD\x88\xf0\x27\x33A_".to_vec();
+        z.extend_from_slice(&5u32.to_le_bytes());
+        z.push(0xff);
+        z.extend_from_slice(b"world");
+        std::fs::write(dir.join("Sub/W.TX_"), &z).unwrap();
+        assert_eq!(svc.receive(&e(7, "W.TX_"), None), vec![vec![0]]);
+        let d = svc.receive(&[8], None);
+        assert_eq!(&d[0][1..], [&5u32.to_le_bytes()[..], b"world"].concat());
+        assert_eq!(u32::from_le_bytes(svc.receive(&[9], None)[0][9..13].try_into().unwrap()), 5);
+        assert_eq!(svc.receive(&[0xd], None), vec![vec![0]]);
+        assert_eq!(std::fs::read(dir.join("Sub/W.TX_")).unwrap(), z);
+        // delete
+        assert_eq!(svc.receive(&e(6, "hello.txt"), None), vec![vec![0]]);
+        assert!(!dir.join("Sub/HELLO.TXT").exists());
+        assert_eq!(svc.receive(&e(6, "hello.txt"), None)[0][0], 0xff);
         assert_eq!(svc.receive(&[3], None), vec![vec![1], vec![0]]);
         assert_eq!(svc.receive(&[3], None)[0][0], 0xff);
         let _ = std::fs::remove_dir_all(&dir);
