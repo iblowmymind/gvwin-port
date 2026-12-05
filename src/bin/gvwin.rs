@@ -527,6 +527,12 @@ fn run(cfg: Config) -> Result<(), String> {
         file: Default::default(),
     })))
         .map_err(|e| format!("{}: {e}", cfg.disk_path.display()))?;
+    // the Ethernet agent's network (GVWMAIN: EVD.386 over NDIS / ODI)
+    let mut ga = ga;
+    match gvwin::frontend::net::open(&cfg.ini) {
+        Ok(dev) => ga.network.device = dev,
+        Err(e) => eprintln!("gvwin: network: {e}; running without a network"),
+    }
     m.agents = Some(Box::new(ga));
     m.display_type = display_type;
     if !resume(&cfg, &mut m) {

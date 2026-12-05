@@ -185,6 +185,7 @@ impl AgentBus for GuamAgents {
         self.keyboard.update(m, self.fcb[idx::KEYBOARD]);
         self.mouse.update(m, self.fcb[idx::MOUSE]);
         self.disk.poll(m, self.fcb[idx::DISK]);
+        self.network.poll(m, self.fcb[idx::NETWORK]);
         self.stream.service(m, self.fcb[idx::STREAM]);
     }
 

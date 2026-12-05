@@ -549,6 +549,7 @@ dependencies = [
  "cpal",
  "fontdue",
  "libc",
+ "libloading",
  "lzma-rust2",
  "mesa",
  "minifb",

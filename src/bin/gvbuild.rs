@@ -489,6 +489,9 @@ fn run(o: Opts) -> Result<(), String> {
                 let t = l.trim_start();
                 if t.to_ascii_lowercase().starts_with("nrealpages=") {
                     format!("nRealPages={}", o.real_pages)
+                } else if t.to_ascii_lowercase().starts_with("network_type=") {
+                    // no network until one is configured (NetHub or PCap, docs/network.md)
+                    "Network_Type=None".to_string()
                 } else if t.to_ascii_lowercase().starts_with("nvirtualpages=") {
                     // 64 MB, as GVWin 2.3 installs
                     "nVirtualPages=131072".to_string()

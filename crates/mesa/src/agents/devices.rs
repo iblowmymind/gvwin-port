@@ -248,44 +248,170 @@ impl FloppyAgent {
 }
 
 // ------------------------------------------------------------------ network (3)
+/// A host network the Ethernet agent sends and receives whole Ethernet frames on (GVWMAIN used
+/// its EVD.386 driver over NDIS or ODI).
+pub trait NetDevice {
+    /// Send one frame (destination, source, type, data).
+    fn send(&mut self, frame: &[u8]) -> bool;
+    /// The next frame that arrived, if any (non-blocking).
+    fn recv(&mut self) -> Option<Vec<u8>>;
+}
+
+/// GVWMAIN ethagent.c (0x7020 transition, 0x72a8 call, 0x7430 poll). FCB (15 words): 0-1
+/// receive IOCB chain, 2-3 transmit IOCB chain, 4 receive / 5 transmit interrupt selector, 6
+/// stopAgent, 7 receiveStopped, 8 transmitStopped, 9 hearSelf, 10-12 processor ID, 13
+/// packetsMissed. IOCB: 0-1 buffer, 2 buffer length (bytes), 3 actual length, 4 status in the
+/// low byte (1 in progress, 2 completed OK, 8 bad CRC, 0x20 packet too long), 5 retries, 6-7
+/// next IOCB. Frame bytes are packed two to a word, the first in the high byte.
 pub struct NetworkAgent {
     id: [u16; 3],
+    pub device: Option<Box<dyn NetDevice>>,
+    /// receive IOCBs handed over by Pilot, not yet filled
+    receive: std::collections::VecDeque<u32>,
+    stopped: bool,
+    pub sent: u64,
+    pub received: u64,
 }
+
+/// The largest frame GVWMAIN sends (0x600 bytes) or receives.
+const MAX_FRAME: usize = 0x600;
+const S_COMPLETED: u16 = 2;
+const S_BAD_CRC: u16 = 8;
+const S_TOO_LONG: u16 = 0x20;
+
 impl NetworkAgent {
     pub fn new(id: [u16; 3]) -> Self {
-        NetworkAgent { id }
+        NetworkAgent { id, device: None, receive: Default::default(), stopped: true, sent: 0, received: 0 }
     }
     pub fn init(&mut self, m: &mut Machine, f: u32) {
         for i in 0..15 {
             wr(m, f + i, 0);
         }
+        // GVWMAIN 0x71b6: both directions stopped, hearSelf off
+        wr(m, f + 7, 1);
+        wr(m, f + 8, 1);
         for i in 0..3 {
             wr(m, f + 10 + i, self.id[i as usize]);
         }
+    }
+    fn status(m: &mut Machine, iocb: u32, st: u16) {
+        let w = rd(m, iocb + 4);
+        wr(m, iocb + 4, (w & 0xFF00) | st);
     }
     pub fn call(&mut self, m: &mut Machine, f: u32) {
         if rd(m, f + 6) != 0 {
             wr(m, f + 7, 1);
             wr(m, f + 8, 1);
+            self.stopped = true;
+            self.receive.clear();
+            if let Some(d) = self.device.as_mut() {
+                while d.recv().is_some() {}
+            }
             return;
         }
         wr(m, f + 7, 0);
         wr(m, f + 8, 0);
-        // transmissions complete immediately (no network attached)
-        let mut t = rdl(m, f + 2);
-        let mut sent = false;
+        if self.stopped {
+            self.receive.clear();
+            self.stopped = false;
+        }
+        // receive buffers: every IOCB of the chain not queued yet
+        let mut r = rdl(m, f);
         let mut guard = 0;
-        while t != 0 && guard < 1000 {
+        while r != 0 && guard < 256 {
             guard += 1;
-            let w = rd(m, t + 4);
-            if w & 0xFF == 1 {
-                wr(m, t + 4, (w & 0xFF00) | 2);
-                sent = true;
+            // not one already filled and not yet taken back by Pilot
+            if rd(m, r + 4) & 0xFF <= 1 && !self.receive.contains(&r) {
+                self.receive.push_back(r);
             }
+            r = rdl(m, r + 6);
+        }
+        // transmissions: the whole chain, in order
+        let mut t = rdl(m, f + 2);
+        let hear_self = rd(m, f + 9) != 0;
+        let mut any = false;
+        guard = 0;
+        while t != 0 && guard < 256 {
+            guard += 1;
+            any = true;
+            let len = rd(m, t + 2) as usize;
+            let st = if len > MAX_FRAME {
+                S_TOO_LONG
+            } else {
+                let buf = rdl(m, t);
+                let mut frame = Vec::with_capacity(len + 1);
+                for i in 0..(len as u32).div_ceil(2) {
+                    let w = rd(m, buf + i);
+                    frame.push((w >> 8) as u8);
+                    frame.push(w as u8);
+                }
+                frame.truncate(len);
+                let ok = match self.device.as_mut() {
+                    Some(d) => len >= 14 && d.send(&frame),
+                    None => false,
+                };
+                if ok {
+                    self.sent += 1;
+                    wr(m, t + 3, len as u16);
+                    wr(m, t + 5, 0);
+                    if hear_self {
+                        self.deliver(m, f, &frame);
+                    }
+                    S_COMPLETED
+                } else {
+                    S_BAD_CRC
+                }
+            };
+            Self::status(m, t, st);
             t = rdl(m, t + 6);
         }
-        if sent {
+        if any {
             m.raise_interrupt(rd(m, f + 5));
+        }
+    }
+    /// Put a frame into the next receive buffer (GVWMAIN 0x75b6); without one it is missed.
+    fn deliver(&mut self, m: &mut Machine, f: u32, frame: &[u8]) -> bool {
+        let Some(iocb) = self.receive.pop_front() else {
+            wr(m, f + 13, rd(m, f + 13).wrapping_add(1));
+            return false;
+        };
+        let buf = rdl(m, iocb);
+        let cap = rd(m, iocb + 2) as usize;
+        let n = frame.len().min(cap);
+        for (i, c) in frame[..n].chunks(2).enumerate() {
+            let w = ((c[0] as u16) << 8) | *c.get(1).unwrap_or(&0) as u16;
+            wr(m, buf + i as u32, w);
+        }
+        wr(m, iocb + 3, n as u16);
+        Self::status(m, iocb, if n == frame.len() { S_COMPLETED } else { S_TOO_LONG });
+        self.received += 1;
+        true
+    }
+    /// Frames from the host network for this machine: its processor ID, broadcast or
+    /// multicast (the low bit of the first byte); its own frames only with hearSelf.
+    pub fn poll(&mut self, m: &mut Machine, f: u32) {
+        if self.stopped {
+            if let Some(d) = self.device.as_mut() {
+                while d.recv().is_some() {}
+            }
+            return;
+        }
+        let me: Vec<u8> = self.id.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut any = false;
+        while !self.receive.is_empty() {
+            let Some(frame) = self.device.as_mut().and_then(|d| d.recv()) else { break };
+            if frame.len() < 14 || frame.len() > MAX_FRAME {
+                continue;
+            }
+            let to_me = frame[..6] == me[..] || frame[0] & 1 != 0;
+            let from_me = frame[6..12] == me[..];
+            if !to_me || from_me {
+                continue;
+            }
+            any |= self.deliver(m, f, &frame);
+        }
+        if any {
+            m.raise_interrupt(rd(m, f + 4));
         }
     }
 }

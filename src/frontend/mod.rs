@@ -8,6 +8,7 @@ pub mod hostwin;
 pub mod hostprint;
 pub mod ini;
 pub mod keyboard;
+pub mod net;
 pub mod png;
 pub mod script;
 pub mod userdata;

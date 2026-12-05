@@ -130,9 +130,6 @@ a remote debugger.
 ## Differences from GVWin still open
 What GVWin 2.2 does that the port does not, found by going through GVWMAIN's string table,
 its Windows calls and the companion programs:
-* **Ethernet agent** (GVWMAIN ethagent.c with EVD.386 over NDIS or ODI; `[Network]
-  Network_Type`, `/l=net`): the port's network agent is a stub, so there is no XNS
-  networking (file, print and mail servers, Clearinghouse, booting the Installer from the net).
 * **Floppy agent** (fpyagent.c, GVWMAIN 0x584c/0x5968/0x5a34: drive geometry from the BIOS,
   `[Floppy] BootDrive`, `/l=floppy`): the port reports the drive as not ready.
 * **PostScript printing** (PSLINK.EXE, stream server 0x66 "IP2PS Link": the Interpress master

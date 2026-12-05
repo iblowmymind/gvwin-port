@@ -21,6 +21,7 @@ winhelp = { path = "crates/winhelp" }
 tar = { version = "0.4", default-features = false }
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "optimization"] }
 cpal = "0.15"
+libloading = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

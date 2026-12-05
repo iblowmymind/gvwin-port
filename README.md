@@ -68,6 +68,9 @@ GVWIN.INI is read like GVWin did (`[Window] WorkspaceWidth/Height`, `[Display] M
   installer script into it (`gvwin --admin elo-on` etc. runs one task without the menu).
   GVWADMIN's Reserved Disk Administration is not needed: the disk is created at the largest
   size GVWMAIN can address and only grows as it fills (move it with `[Disk] DiskPath`).
+* Network: the Ethernet agent attaches to Dodo's NetHub (XNS servers, other emulators) or to a
+  real interface through Npcap / libpcap (`[Network] Network_Type=NetHub|PCap`,
+  docs/network.md).
 * `/l=disk|net|stream` and `/s=SWITCHES` work as on GVWMAIN's command line.
 * Exit with Quick Restart (confirm the caution with YES) saves the machine to `OUTLOAD` in the
   GVWin directory; the next start resumes from it, as GVWMAIN did.
