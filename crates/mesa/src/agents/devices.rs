@@ -528,6 +528,9 @@ pub struct DisplayAgent {
     pub clt: [u32; 256],
     pub complemented: bool,
     pub cursor: [u16; 16],
+    /// GVWMAIN (WRMP, 0x20cd0) shows a non-zero maintenance-panel code as the mouse cursor
+    /// until Pilot sets a cursor pattern again (or writes MP 0)
+    pub mp_cursor: Option<u16>,
 }
 impl DisplayAgent {
     pub fn new(display_type: u16, width: u16, height: u16, first_real_page: u32) -> Self {
@@ -539,7 +542,7 @@ impl DisplayAgent {
         } else {
             clt[0] = 0xFFFFFF;
         }
-        DisplayAgent { display_type, width, height, first_real_page, clt, complemented: false, cursor: [0; 16] }
+        DisplayAgent { display_type, width, height, first_real_page, clt, complemented: false, cursor: [0; 16], mp_cursor: None }
     }
     /// Words per scan line in display memory (byte colour lines are padded to 512 pixels).
     pub fn words_per_line(&self) -> usize {
@@ -647,6 +650,7 @@ impl DisplayAgent {
         for i in 0..16 {
             self.cursor[i] = rd(m, f + 14 + i as u32);
         }
+        self.mp_cursor = None;
         host.cursor_pattern(&self.cursor);
     }
 }

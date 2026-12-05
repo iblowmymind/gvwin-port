@@ -120,6 +120,51 @@ pub fn draw_cursor(
     }
 }
 
+/// 5x7 digit glyphs (one row per byte, bit 4 = leftmost column).
+const DIGITS: [[u8; 7]; 10] = [
+    [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+    [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+    [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
+    [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
+    [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+    [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+    [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
+    [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+    [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+    [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+];
+
+/// The maintenance-panel code as GVWMAIN shows it in place of the cursor (WRMP 0x20cd0): a
+/// 32x32 cursor, white with the code printed "%04d" in black (GVWMAIN uses Courier New shrunk to
+/// fit; here built-in digit glyphs drawn twice as tall).
+pub fn draw_mp_cursor(out: &mut [u32], width: usize, height: usize, mp: u16, x: i32, y: i32) {
+    let text = format!("{:04}", mp % 10000);
+    let mut put = |px: i32, py: i32, c: u32| {
+        if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
+            out[py as usize * width + px as usize] = c;
+        }
+    };
+    for dy in 0..32 {
+        for dx in 0..32 {
+            put(x + dx, y + dy, 0xffffff);
+        }
+    }
+    for (i, ch) in text.bytes().enumerate() {
+        let g = &DIGITS[(ch - b'0') as usize];
+        let gx = x + 1 + i as i32 * 8;
+        let gy = y + 9;
+        for (row, bits) in g.iter().enumerate() {
+            for col in 0..5 {
+                if bits >> (4 - col) & 1 != 0 {
+                    for k in 0..2 {
+                        put(gx + col + 1, gy + row as i32 * 2 + k, 0x000000);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Nearest-neighbour integer up-scaling for high-DPI hosts (scale >= 1).
 pub fn upscale(src: &[u32], w: usize, h: usize, scale: usize, dst: &mut Vec<u32>) {
     if scale <= 1 {

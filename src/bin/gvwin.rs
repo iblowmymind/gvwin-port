@@ -196,7 +196,7 @@ impl Screen {
         m.mem.display_words(&mut self.words);
         let a = agents(m);
         let stride = a.display.words_per_line();
-        let (lut, invert, cursor) = (a.display.clt, a.display.complemented, a.display.cursor);
+        let (lut, invert, cursor, mp_cursor) = (a.display.clt, a.display.complemented, a.display.cursor, a.display.mp_cursor);
         let (cx, cy) = (a.mouse.host_x as i32, a.mouse.host_y as i32);
         display::convert(
             self.kind,
@@ -208,6 +208,10 @@ impl Screen {
             invert,
             &mut self.pixels,
         );
+        if let Some(mp) = mp_cursor {
+            display::draw_mp_cursor(&mut self.pixels, self.width, self.height, mp, cx, cy);
+            return;
+        }
         let ink = if invert { 0xFFFFFF } else { 0x000000 };
         display::draw_cursor(
             &mut self.pixels,

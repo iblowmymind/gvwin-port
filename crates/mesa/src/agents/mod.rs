@@ -182,6 +182,7 @@ impl AgentBus for GuamAgents {
     }
 
     fn set_mp(&mut self, mp: u16) {
+        self.display.mp_cursor = if mp == 0 { None } else { Some(mp) };
         self.host.maintenance_panel(mp);
     }
 

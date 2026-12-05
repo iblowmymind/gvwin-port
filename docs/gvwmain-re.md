@@ -381,3 +381,12 @@ The timeout tick: a Windows timer (WM_TIMER 0x113) handled by the processor agen
 * GVWIN.INI template (GVWININI.TE_): `[Window] WorkspaceWidth/WorkspaceHeight`, `[Display] Mode`
   (default 1), `[Disk] DiskPath`, `[GVWin] nRealPages/nVirtualPages`, `[TimeZone]`, `[Help]`,
   `[AutoRun] CommandLine*` (helper programs started with GVWin).
+
+### Maintenance panel code as the cursor (WRMP, ESC 0x77 -> 0x20cd0)
+GVWMAIN has no panel window: a non-zero MP code becomes the mouse cursor. It creates two 32x32
+monochrome masks (GetSystemMetrics SM_CXCURSOR/SM_CYCURSOR), clears them with BLACKNESS and
+WHITENESS (a white square), prints `sprintf("%04d", mp)` with DrawText in "Courier New",
+shrinking the font until DT_CALCRECT fits, builds the cursor and sets it. MP 0 restores the
+normal cursor (0x172a0); the next cursor pattern from Pilot (display agent) replaces it, which is
+why 8000 shows briefly at the end of booting. Port: DisplayAgent::mp_cursor,
+frontend::display::draw_mp_cursor (built-in digit glyphs).
