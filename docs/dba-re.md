@@ -81,3 +81,15 @@ the column table). With a row (0x2812), each column is written after a length wo
 (indicator -1) specially; by SQL type (table 0x2ba6, type + 1): DATE / TIME / TIMESTAMP as text
 (0x2ee0, formats "11-Nov-11 00:00:00" with %02d fields), binary types copied (col+0x14 bytes),
 everything else as a NUL-terminated string.
+
+### Dates and times (0x2ee0)
+DATE `DD-Mon-YY` (%02d day, English month abbreviation, %02d year), TIME `HH:MM:SS`,
+TIMESTAMP `DD-Mon-YY HH:MM:SS`; anything else "Unknown date/time format".
+(Correction to the row table: CHAR, VARCHAR and LONGVARCHAR are copied with their bound length,
+the other non-date types as NUL-terminated strings.)
+
+### Other replies
+8-byte records {command, status, ...}: 4 execute {4, status, status, 1} after SQLExecDirect and
+SQLTransact (commit); 5 prepare {5, status, -, status} (parameters bound with
+SQLBindParameter); 9 close {9, status, status, 1}; 11 execute prepared {0xb, status, status,
+status}; 2 disconnect {0x4d2, 0, 0, 0}.
