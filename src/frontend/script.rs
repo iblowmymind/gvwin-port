@@ -35,6 +35,8 @@ pub enum Cmd {
     WaitChange(i16, i16, i16, i16),
     /// the window's close box
     Close,
+    /// host files dropped on the window at (x, y)
+    Drop(i16, i16, Vec<std::path::PathBuf>),
 }
 
 /// Low-level steps; clicks expand to move / press / pause / release.
@@ -99,6 +101,16 @@ pub fn parse(text: &str) -> Result<Vec<Cmd>, String> {
             "shot" => out.push(Cmd::Shot(rest.to_string())),
             "wait-exit" => out.push(Cmd::WaitExit),
             "close" => out.push(Cmd::Close),
+            "drop" => {
+                let mut it = rest.split_whitespace();
+                let x = it.next().and_then(|v| v.parse().ok());
+                let y = it.next().and_then(|v| v.parse().ok());
+                let files: Vec<std::path::PathBuf> = it.map(std::path::PathBuf::from).collect();
+                match (x, y) {
+                    (Some(x), Some(y)) if !files.is_empty() => out.push(Cmd::Drop(x, y, files)),
+                    _ => return Err(format!("line {}: drop X Y FILE...", n + 1)),
+                }
+            }
             "wait-quiet" => out.push(Cmd::WaitQuiet(num()?)),
             "wait-change" => {
                 let v: Vec<i16> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();

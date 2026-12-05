@@ -3,6 +3,7 @@
 //! here they are [`mesa::agents::StreamService`] objects created by the front end's host.
 pub mod cutpaste;
 pub mod dospath;
+pub mod dragdrop;
 pub mod help;
 pub mod install;
 pub mod launcher;

@@ -45,6 +45,26 @@ impl Drives {
         Some(p)
     }
 
+    /// The DOS path of a host file: the mapped drive whose directory holds it (the deepest
+    /// one if several do). None if no drive maps it.
+    pub fn dos(&self, host: &std::path::Path) -> Option<String> {
+        if cfg!(windows) {
+            return Some(host.to_string_lossy().to_string());
+        }
+        let mut best: Option<(usize, char, std::path::PathBuf)> = None;
+        for (&c, root) in &self.map {
+            if let Ok(rel) = host.strip_prefix(root) {
+                let depth = root.components().count();
+                if best.as_ref().map_or(true, |b| depth > b.0) {
+                    best = Some((depth, c, rel.to_path_buf()));
+                }
+            }
+        }
+        let (_, c, rel) = best?;
+        let parts: Vec<String> = rel.components().map(|p| p.as_os_str().to_string_lossy().to_string()).collect();
+        Some(format!("{c}:\\{}", parts.join("\\")))
+    }
+
     pub fn drives(&self) -> Vec<char> {
         let mut v: Vec<char> = self.map.keys().copied().collect();
         v.sort();
@@ -85,6 +105,8 @@ mod tests {
         let d = Drives::new([('d', PathBuf::from("/data"))]);
         assert_eq!(d.host(r"D:\X\..\Y\Z.TXT"), Some(PathBuf::from("/data/Y/Z.TXT")));
         assert_eq!(d.host(r"Q:\A"), None);
+        assert_eq!(d.dos(std::path::Path::new("/data/Y/Z.TXT")).as_deref(), Some(r"D:\Y\Z.TXT"));
+        assert_eq!(d.dos(std::path::Path::new("/elsewhere/Z")), None);
         // ".." never climbs above the mapped directory, as DOS stops at the root
         assert_eq!(d.host(r"D:\..\..\etc\X"), Some(PathBuf::from("/data/etc/X")));
         assert_eq!(d.host(r"D:\A\..\..\B"), Some(PathBuf::from("/data/B")));

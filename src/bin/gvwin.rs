@@ -26,6 +26,34 @@ struct Shared {
     jobs: Vec<Vec<u8>>,
     /// window control service state (WNDCTRL)
     win: Rc<RefCell<WinCtl>>,
+    /// drag-and-drop service state (DRAGDROP)
+    drag: Rc<RefCell<hostsvc::dragdrop::DragCtl>>,
+}
+
+/// Host files dropped on the window (WM_DROPFILES): GlobalView gets them on a stream to server
+/// 0x68 (DRAGDROP), as DOS paths of the mapped drives.
+fn drop_files(m: &mut Machine, shared: &Rc<RefCell<Shared>>, drives: &hostsvc::dospath::Drives, x: i16, y: i16, files: &[std::path::PathBuf]) {
+    let names: Vec<String> = files.iter().filter_map(|f| drives.dos(f)).collect();
+    let ctl = shared.borrow().drag.clone();
+    let r = ctl.borrow_mut().drop_files(x, y, &names);
+    if let Err(e) = r {
+        eprintln!("drop: {e}");
+    }
+    while let Some(s) = hostsvc::dragdrop::DragDropService::take_drop(&ctl) {
+        agents(m).stream.create(hostsvc::dragdrop::DROP_SERVER, Box::new(s));
+    }
+}
+
+/// A mouse button changed: a drag GlobalView started (DRAGDROP cmd 6) ends here. Outside the
+/// window nothing accepts the icons, so GlobalView gets Escape (WM_KEYDOWN/UP VK_ESCAPE).
+fn end_drag(m: &mut Machine, keys: &KeyTable, shared: &Rc<RefCell<Shared>>, inside: bool) {
+    let ctl = shared.borrow().drag.clone();
+    let escape = ctl.borrow_mut().drag_ended(inside);
+    if escape {
+        let esc = PcKey { vk: 0x1b, scan: 1, extended: false };
+        push_key(m, keys, esc, true);
+        push_key(m, keys, esc, false);
+    }
 }
 
 /// The user closed the window: GlobalView decides (Logoff option sheet), like GVWin's
@@ -99,6 +127,7 @@ impl Host for FrontHost {
             hostsvc::server::PCFILE => Some(Box::new(hostsvc::pcfile::PcFileService::new(self.2.clone()))),
             hostsvc::server::LAUNCHER => Some(Box::new(hostsvc::launcher::LauncherService::new(self.2.clone()))),
             hostsvc::server::WINDOW => Some(Box::new(WindowService::new(self.0.borrow().win.clone()))),
+            hostsvc::dragdrop::SERVER => Some(Box::new(hostsvc::dragdrop::DragDropService::new(self.0.borrow().drag.clone()))),
             hostsvc::server::INSTALL => Some(Box::new(hostsvc::install::InstallService::new(self.2.clone(), &self.3.dir, self.3.file.clone()))),
             hostsvc::server::HELP => Some(Box::new(HelpService::new(
                 self.1.help_file.clone(),
@@ -552,7 +581,11 @@ fn run_headless(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTa
                 }
                 Cmd::Sleep(s) => until = Instant::now() + Duration::from_secs_f64(*s),
                 Cmd::Move(x, y) => agents(m).mouse.pointer(*x, *y),
-                Cmd::Button(b, down) => push_key(m, keys, PcKey { vk: [0, 1, 2, 0, 4][*b as usize], scan: 0, extended: false }, *down),
+                Cmd::Button(b, down) => {
+                    end_drag(m, keys, shared, true);
+                    push_key(m, keys, PcKey { vk: [0, 1, 2, 0, 4][*b as usize], scan: 0, extended: false }, *down)
+                }
+                Cmd::Drop(x, y, files) => drop_files(m, shared, &drives(cfg), *x, *y, files),
                 Cmd::Type(t) => {
                     for c in t.chars() {
                         if let Some((k, shift)) = script::char_key(c) {
@@ -733,6 +766,8 @@ fn run_window(
             let down = win.get_mouse_down(b);
             if down != buttons[i] {
                 buttons[i] = down;
+                let inside = win.get_mouse_pos(MouseMode::Discard).is_some();
+                end_drag(m, keys, shared, inside);
                 let k = PcKey {
                     vk: vk as i32,
                     scan: 0,
