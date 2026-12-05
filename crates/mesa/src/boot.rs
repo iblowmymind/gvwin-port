@@ -125,6 +125,12 @@ impl Machine {
                     let r = self.ring.as_mut().unwrap();
                     let n = r.entries.len();
                     r.entries[r.pos] = e;
+                    let sp = self.sp;
+                    r.stk[r.pos] = (
+                        sp as u8,
+                        if sp > 0 { self.stack[sp - 1] } else { 0 },
+                        if sp > 1 { self.stack[sp - 2] } else { 0 },
+                    );
                     r.pos = (r.pos + 1) % n;
                 }
                 match self.step() {

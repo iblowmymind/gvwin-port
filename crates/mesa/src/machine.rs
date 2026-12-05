@@ -123,6 +123,8 @@ pub struct Machine {
 
 pub struct Ring {
     pub entries: Vec<(u64, u16, u16, u32, u16, u32, u16)>,
+    /// stack depth and top two words before each entry's instruction
+    pub stk: Vec<(u8, u16, u16)>,
     pub pos: usize,
     pub dumped: bool,
     /// GVWIN_RING_FULL: dump every entry
@@ -137,11 +139,12 @@ impl Ring {
         let mut last = (u16::MAX, u16::MAX);
         for i in 0..n {
             let (insn, psb, gfi, cb, pc, bytes, wdc) = self.entries[(self.pos + i) % n];
+            let (sp, s0, s1) = self.stk[(self.pos + i) % n];
             if insn == 0 {
                 continue;
             }
             if self.full || i + 3000 >= n || (psb, gfi) != last || (i > 0 && self.entries[(self.pos + i - 1) % n].6 != wdc) {
-                eprintln!("R {insn} psb={psb} gfi={gfi:#x} cb={cb:#x} pc={pc:#x} code={bytes:08x} wdc={wdc}");
+                eprintln!("R {insn} psb={psb} gfi={gfi:#x} cb={cb:#x} pc={pc:#x} code={bytes:08x} wdc={wdc} sp={sp} tos={s0:04x} {s1:04x}");
             }
             last = (psb, gfi);
         }
@@ -188,6 +191,7 @@ impl Machine {
             trace_faults: std::env::var_os("GVWIN_TRACE_FAULTS").is_some(),
             ring: std::env::var("GVWIN_RING").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).map(|n| Ring {
                 entries: vec![(0, 0, 0, 0, 0, 0, 0); n],
+                stk: vec![(0, 0, 0); n],
                 pos: 0,
                 dumped: false,
                 full: std::env::var_os("GVWIN_RING_FULL").is_some(),
