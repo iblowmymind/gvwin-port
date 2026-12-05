@@ -112,6 +112,9 @@ pub struct Machine {
     /// GVWIN_RING=N: the last N instructions (insn, psb, gfi, cb, pc, first code bytes), dumped
     /// when Pilot posts its error report on the maintenance panel (MP 9999)
     pub ring: Option<Ring>,
+    /// GVWIN_CHECK_READY: verify after control transfers that the running process is on the
+    /// ready queue; report (and dump the ring) the first time it is not
+    pub check_ready: bool,
 }
 
 pub struct Ring {
@@ -174,6 +177,7 @@ impl Machine {
             agents: Some(Box::new(NullAgents)),
             it_base: std::time::Instant::now(),
             last_tick: std::time::Instant::now(),
+            check_ready: std::env::var_os("GVWIN_CHECK_READY").is_some(),
             ring: std::env::var("GVWIN_RING").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).map(|n| Ring {
                 entries: vec![(0, 0, 0, 0, 0, 0); n],
                 pos: 0,
@@ -881,6 +885,27 @@ impl Machine {
         let mds = self.nf_rd(Self::psb_addr(psb) + 4)?;
         self.mds = (mds as u32) << 16;
         Ok(frame)
+    }
+
+    /// Is the running process on the ready queue? (debug check)
+    pub fn running_is_ready(&mut self) -> bool {
+        let q = self.mem.peek(PDA).unwrap_or(0);
+        let tail = Self::tail(q);
+        let me = self.psb_index();
+        if tail == 0 {
+            return false;
+        }
+        let mut p = tail;
+        for _ in 0..1100 {
+            if p == me {
+                return true;
+            }
+            p = Self::next_of(self.mem.peek(Self::psb_addr(p)).unwrap_or(0));
+            if p == tail {
+                return false;
+            }
+        }
+        false
     }
 
     /// PrincOps 10.4.1 scheduler.
