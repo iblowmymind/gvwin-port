@@ -28,6 +28,8 @@ struct Opts {
     printer_fonts: bool,
     /// only these printer font files (CD names, any case); None = all
     font_list: Option<Vec<String>>,
+    /// add these printer fonts to the existing disk --out instead of building one
+    add_fonts: Option<Vec<String>>,
     dynamic: bool,
 }
 
@@ -36,6 +38,7 @@ fn usage() -> ! {
         "usage: gvbuild --cd <2.1 iso|iso.gz|dir> [--upgrade <2.2 iso|iso.gz|dir>] [--lang US]\n\
          \t[--packages all|GVWORKS,DSA,...] [--modules all|\"A,B\"] [--size MB (default: maximum, {} MB)]\n\
          \t[--out GVWIN001.DSK] [--work DIR] [--developer on|off] [--printer-fonts on|off|FILE,FILE,...] (both default on)\n\
+         \t[--add-fonts FILE,FILE,... (add printer fonts to the existing disk --out)]\n\
          \t[--format dynamic|raw (default dynamic: space is allocated as the disk fills)]",
         makevol::max_megabytes()
     );
@@ -64,6 +67,7 @@ fn parse_args() -> Opts {
         developer: true,
         printer_fonts: true,
         font_list: None,
+        add_fonts: None,
         dynamic: true,
     };
     let mut i = 0;
@@ -83,6 +87,7 @@ fn parse_args() -> Opts {
                 "raw" => false,
                 _ => usage(),
             },
+            "--add-fonts" => o.add_fonts = Some(v.split(',').map(|n| n.trim().to_ascii_uppercase()).filter(|n| !n.is_empty()).collect()),
             "--printer-fonts" => match v.to_ascii_lowercase().as_str() {
                 "0" | "false" | "no" | "off" => o.printer_fonts = false,
                 "1" | "true" | "yes" | "on" | "all" => o.printer_fonts = true,
@@ -272,7 +277,63 @@ fn session(nv: &mut Nativins, out: &Path, work: &[(PathBuf, Action)], new_disk: 
     Ok(())
 }
 
+/// Printer fonts (Desktop Printing): every serialized file in the font folders of the CD that
+/// no package fetched (only those in `list`, if given).
+fn printer_font_actions(cd: &Path, work: &[(PathBuf, Action)], list: Option<&Vec<String>>) -> Result<Vec<(PathBuf, Action)>, String> {
+    let mut fonts: Vec<(PathBuf, Action)> = Vec::new();
+    for dir in ["PRNTFONT", "ARABIC", "HEBREW", "CHINJAPN"] {
+        let Some(d) = child(cd, dir) else { continue };
+        let mut names: Vec<_> = std::fs::read_dir(&d).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
+        names.sort();
+        for p in names {
+            let Ok(data) = std::fs::read(&p) else { continue };
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            let fetched = work.iter().any(|(_, a)| packdesc::resolve(&d, &action_file(a)).is_some_and(|q| q == p));
+            let listed = list.map_or(true, |l| l.contains(&name.to_ascii_uppercase()));
+            if data.len() >= 512 && data[0] == 0x17 && data[1] == 0xee && !fetched && listed {
+                fonts.push((d.clone(), Action::Fetch(name, None)));
+            }
+        }
+    }
+    Ok(fonts)
+}
+
+/// `--add-fonts LIST`: fetch these printer fonts into the existing disk `--out` (raw or
+/// dynamic); they are cataloged the next time the Font Loader saves its directory.
+fn add_fonts(o: &Opts, list: &[String]) -> Result<(), String> {
+    std::fs::create_dir_all(&o.work).map_err(|e| e.to_string())?;
+    let cd = stage_cd(&o.cd, &o.work)?;
+    let dirs = package_dirs(&cd, &o.packages);
+    let work = collect_actions(&dirs, &o.modules)?;
+    let fonts = printer_font_actions(&cd, &work, Some(&list.to_vec()))?;
+    eprintln!("adding {} printer fonts to {}", fonts.len(), o.out.display());
+    let dynamic = pilotfs::DynamicDisk::open(&o.out).is_ok();
+    let raw_path = if dynamic { o.work.join("GVWIN001.raw") } else { o.out.clone() };
+    if dynamic {
+        let mut d = pilotfs::DynamicDisk::open(&o.out).map_err(|e| e.to_string())?;
+        let mut r = pilotfs::RawDisk::create(&raw_path, pilotfs::PageStore::pages(&d)).map_err(|e| e.to_string())?;
+        pilotfs::copy_pages(&mut d, &mut r).map_err(|e| e.to_string())?;
+    }
+    let mut nv = load_nativins(&cd)?;
+    let patches = Patches { developer: o.developer, work: o.work.clone() };
+    session(&mut nv, &raw_path, &fonts, None, &patches)?;
+    if dynamic {
+        let mut r = pilotfs::RawDisk::open(&raw_path).map_err(|e| e.to_string())?;
+        let tmp = o.out.with_extension("new");
+        let mut d = pilotfs::DynamicDisk::create(&tmp, pilotfs::PageStore::pages(&r)).map_err(|e| e.to_string())?;
+        pilotfs::copy_pages(&mut r, &mut d).map_err(|e| e.to_string())?;
+        drop(d);
+        std::fs::rename(&tmp, &o.out).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&raw_path);
+    }
+    eprintln!("done");
+    Ok(())
+}
+
 fn run(o: Opts) -> Result<(), String> {
+    if let Some(list) = o.add_fonts.clone() {
+        return add_fonts(&o, &list);
+    }
     std::fs::create_dir_all(&o.work).map_err(|e| e.to_string())?;
     // Setup's code writes a plain disk file; it is converted to the requested format at the end
     let final_out = o.out.clone();
@@ -295,21 +356,7 @@ fn run(o: Opts) -> Result<(), String> {
     // printer fonts (Desktop Printing): every serialized file in the font folders of the CD that
     // no package fetched; they are cataloged afterwards in the Loader's font directory
     if o.printer_fonts {
-        let mut fonts: Vec<(PathBuf, Action)> = Vec::new();
-        for dir in ["PRNTFONT", "ARABIC", "HEBREW", "CHINJAPN"] {
-            let Some(d) = child(&cd, dir) else { continue };
-            let mut names: Vec<_> = std::fs::read_dir(&d).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
-            names.sort();
-            for p in names {
-                let Ok(data) = std::fs::read(&p) else { continue };
-                let name = p.file_name().unwrap().to_string_lossy().to_string();
-                let fetched = work.iter().any(|(_, a)| packdesc::resolve(&d, &action_file(a)).is_some_and(|q| q == p));
-                let listed = o.font_list.as_ref().map_or(true, |l| l.contains(&name.to_ascii_uppercase()));
-                if data.len() >= 512 && data[0] == 0x17 && data[1] == 0xee && !fetched && listed {
-                    fonts.push((d.clone(), Action::Fetch(name, None)));
-                }
-            }
-        }
+        let fonts = printer_font_actions(&cd, &work, o.font_list.as_ref())?;
         eprintln!("printer fonts: {} files", fonts.len());
         session(&mut nv, &o.out, &fonts, None, &patches)?;
         insns = nv.instructions();
