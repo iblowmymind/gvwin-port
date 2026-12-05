@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GlobalView
+Comment=Xerox GlobalView for Windows 2.2, re-implemented in Rust
+Exec=gvwin
+Icon=gvwin
+Categories=Office;Emulator;
+Terminal=false

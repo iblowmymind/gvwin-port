@@ -8,3 +8,4 @@ pub mod ini;
 pub mod keyboard;
 pub mod png;
 pub mod script;
+pub mod userdata;

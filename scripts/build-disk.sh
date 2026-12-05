@@ -3,7 +3,7 @@
 #
 #   scripts/build-disk.sh [--printer-fonts] [GV21.iso|GV21.iso.gz|dir] [GV22.iso|dir] [output-dir]
 #
-# Without arguments the two CD images are downloaded from bitsavers (mirrorservice.org).
+# Without arguments the two CD images are downloaded from bitsavers (scripts/fetch-cds.sh).
 # Steps:
 #   1. gvbuild: create a disk of the maximum size GVWMAIN can address (1020 MB), install
 #      every GVWin 2.1 package and module, apply the 2.2 upgrade
@@ -26,18 +26,14 @@ while [ $# -gt 0 ]; do
 done
 here=$(cd "$(dirname "$0")/.." && pwd)
 out=${3:-gvwin-2.2}
-mirror=https://www.mirrorservice.org/sites/www.bitsavers.org/bits/Xerox/XSoft/GVWin
 cd21=$1
 cd22=$2
 mkdir -p "$out/.work"
 out=$(cd "$out" && pwd)
-if [ -z "$cd21" ]; then
-  cd21="$out/.work/300E57640_GVWin_2.1.iso.gz"
-  [ -f "$cd21" ] || curl -fL -o "$cd21" "$mirror/300E57640_GVWin_2.1.iso.gz"
-fi
-if [ -z "$cd22" ]; then
-  cd22="$out/.work/301E57641_GVWin_2.2.iso"
-  [ -f "$cd22" ] || curl -fL -o "$cd22" "$mirror/301E57641_GVWin_2.2.iso"
+if [ -z "$cd21" ] || [ -z "$cd22" ]; then
+  "$here/scripts/fetch-cds.sh" "$out/.work"
+  cd21=${cd21:-$out/.work/300E57640_GVWin_2.1.iso.gz}
+  cd22=${cd22:-$out/.work/301E57641_GVWin_2.2.iso}
 fi
 (cd "$here" && cargo build --release --bin gvbuild --bin gvwin --bin gvhelp)
 "$here/target/release/gvbuild" --cd "$cd21" --upgrade "$cd22" --lang US --printer-fonts off \

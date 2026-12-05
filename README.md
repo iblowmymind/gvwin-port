@@ -31,6 +31,13 @@ downloads the two CD images from bitsavers (or takes them as arguments:
    processing them at logoff with an error report. Without the option the fonts are installed
    as with GVWin: copied from the CD into the Font Loader through PC File Access.
 
+## Desktop packages
+The Package workflow builds a Linux AppImage, a macOS app and a Windows .exe. Each carries the
+whole installation (about 18 MB compressed), built in CI from the bitsavers CD images. On the
+first run it unpacks into the per-user data directory, then runs from there. That directory is
+`%APPDATA%\gvwin-port`, `~/Library/Application Support/gvwin-port` or
+`~/.local/share/gvwin-port`. See [docs/packaging.md](docs/packaging.md).
+
 ## Running
 ```bash
 target/release/gvwin --dir gvwin-2.2

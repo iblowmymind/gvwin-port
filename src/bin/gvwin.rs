@@ -3,6 +3,9 @@
 //! The window plays the role of GVWMAIN.EXE's main window: the workspace bitmap is shown at
 //! its native size (any size, not limited to 1280x1024), the mouse and keyboard feed the Guam
 //! keyboard/mouse agents through KEYBD.DAT, and the Pilot cursor is drawn at the host pointer.
+// a GUI program on Windows (no console window of its own); attach_console() gives a command
+// line that started it the output
+#![cfg_attr(windows, windows_subsystem = "windows")]
 use gvwin::frontend::config::Config;
 use gvwin::frontend::display::{self, DisplayKind};
 use gvwin::frontend::hostprint::{self, PrintMode};
@@ -345,8 +348,47 @@ impl Screen {
     }
 }
 
+/// Windows: print to the console of the command line that started gvwin, if any.
+#[cfg(windows)]
+fn attach_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+#[cfg(not(windows))]
+fn attach_console() {}
+
+/// A packaged gvwin cannot start: say why where a user sees it (a message box on Windows,
+/// gvwin.log in the data directory) as well as on stderr.
+fn startup_failed(msg: &str, log_dir: Option<&std::path::Path>) -> ! {
+    eprintln!("gvwin: {msg}");
+    if let Some(d) = log_dir {
+        let _ = std::fs::create_dir_all(d);
+        let _ = std::fs::write(d.join("gvwin.log"), format!("{msg}\n"));
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let text: Vec<u16> = msg.encode_utf16().chain([0]).collect();
+        let title: Vec<u16> = "GlobalView".encode_utf16().chain([0]).collect();
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+    std::process::exit(1);
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    attach_console();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // packaged: run from the per-user data directory, unpacking the installation on first run
+    let data_dir = match gvwin::frontend::userdata::prepare(&args) {
+        Some(Ok(d)) => {
+            args.splice(0..0, ["--dir".to_string(), d.to_string_lossy().into_owned()]);
+            Some(d)
+        }
+        Some(Err(e)) => startup_failed(&e, gvwin::frontend::userdata::data_dir().as_deref()),
+        None => None,
+    };
     let cfg = match Config::from_args(&args) {
         Ok(c) => c,
         Err(e) => {
@@ -397,6 +439,9 @@ fn main() {
         std::process::exit(2);
     }
     if let Err(e) = run(cfg) {
+        if data_dir.is_some() {
+            startup_failed(&e, data_dir.as_deref());
+        }
         eprintln!("gvwin: {e}");
         std::process::exit(1);
     }

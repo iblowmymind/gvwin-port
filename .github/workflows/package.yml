@@ -1,0 +1,152 @@
+name: Package
+
+# Builds the GVWin installation from the two CD images on bitsavers (every package and module,
+# no printer fonts), packs it into one xz archive and builds the three desktop packages with
+# the archive inside (docs/packaging.md). The packages are workflow artifacts; with "publish"
+# set, they also replace the rolling "nightly" pre-release.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Replace the nightly pre-release with these packages
+        type: boolean
+        default: false
+  push:
+    # every tag; on branches only when the packaging itself changes
+    branches:
+      - "**"
+    tags:
+      - "v*"
+    paths:
+      - ".github/workflows/package.yml"
+      - "scripts/fetch-cds.sh"
+      - "scripts/build-disk.sh"
+      - "scripts/make-payload.sh"
+      - "scripts/package-*"
+      - "packaging/**"
+      - "src/frontend/userdata.rs"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+
+jobs:
+  disk:
+    name: GVWin installation archive
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev pkg-config xz-utils
+      - name: CD images cache
+        uses: actions/cache@v4
+        with:
+          path: cds
+          key: gvwin-cds-2.1-2.2
+      - name: Fetch the CD images (bitsavers and mirrors)
+        run: scripts/fetch-cds.sh cds
+      - name: Build the disk (every application, no printer fonts)
+        run: scripts/build-disk.sh cds/300E57640_GVWin_2.1.iso.gz cds/301E57641_GVWin_2.2.iso gvwin-2.2
+      - name: Compress the installation
+        run: scripts/make-payload.sh gvwin-2.2 dist/gvwin-data.tar.xz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gvwin-data-${{ github.sha }}
+          path: dist/gvwin-data.tar.xz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  package:
+    name: Package (${{ matrix.os }})
+    needs: disk
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            artifact: linux-x86_64
+            command: bash scripts/package-linux.sh
+            path: dist/*.AppImage
+          - os: macos-15
+            artifact: macos-universal
+            command: bash scripts/package-macos.sh
+            path: dist/*.tar.gz
+          - os: windows-2022
+            artifact: windows-x86_64
+            command: pwsh -File scripts/package-windows.ps1
+            path: dist/*.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux package dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev pkg-config patchelf file
+      - uses: actions/download-artifact@v7
+        with:
+          name: gvwin-data-${{ github.sha }}
+          path: dist
+      - name: Build package
+        run: ${{ matrix.command }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gvwin-${{ matrix.artifact }}-${{ github.sha }}
+          path: ${{ matrix.path }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    name: Publish the nightly pre-release
+    needs: package
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: gvwin-*-${{ github.sha }}
+          path: dist
+          merge-multiple: true
+      - name: Create or replace the nightly release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rm -f dist/gvwin-data.tar.xz
+          previous=$(git rev-parse --verify 'refs/tags/nightly^{commit}' 2>/dev/null || true)
+          if [ -n "$previous" ]; then
+            changelog=$(git log --no-merges --format='- %s (%h)' "$previous..$GITHUB_SHA")
+          else
+            changelog=$(git log --no-merges --format='- %s (%h)' -n 50 "$GITHUB_SHA")
+          fi
+          notes=$(printf 'Commit: %s/%s/commit/%s\n\n## Commit changelog\n\n%s' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "${changelog:-- No commits since the previous package.}")
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release delete nightly --yes --cleanup-tag
+          fi
+          gh release create nightly dist/* --target "$GITHUB_SHA" --prerelease --latest=false --title nightly --notes "$notes"

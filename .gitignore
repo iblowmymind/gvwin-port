@@ -6,3 +6,6 @@
 *.iso.gz
 *.whl
 /*.png
+/dist
+/gvwin-2.2
+/cds
