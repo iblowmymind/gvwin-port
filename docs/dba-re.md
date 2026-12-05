@@ -93,3 +93,9 @@ the other non-date types as NUL-terminated strings.)
 SQLTransact (commit); 5 prepare {5, status, -, status} (parameters bound with
 SQLBindParameter); 9 close {9, status, status, 1}; 11 execute prepared {0xb, status, status,
 status}; 2 disconnect {0x4d2, 0, 0, 0}.
+
+### Reply headers (exact)
+* 6 query: {6, column count, warning (SQL_SUCCESS_WITH_INFO), error, column count} then the
+  columns; length 10 + columns (10 on error).
+* 10 row: {0xa, warning, status (0 row, 1 error, 0x1cb2 no more rows), row number, data length}
+  then, per column, a length word and the value (0 for NULL); length 10 + data.
