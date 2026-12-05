@@ -155,7 +155,7 @@ impl Machine {
             }
             if self.transferred {
                 self.transferred = false;
-                if self.check_ready && self.running && !self.running_is_ready() {
+                if self.check_ready && self.running && self.psb_index() != 0 && !self.running_is_ready() {
                     self.check_ready = false;
                     eprintln!(
                         "CHECK: running PSB {} is not on the ready queue (insn {}, gfi {:#x}, pc {:#x}, ready word {:#06x})",
