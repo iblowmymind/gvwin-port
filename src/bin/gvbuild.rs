@@ -26,6 +26,8 @@ struct Opts {
     work: PathBuf,
     developer: bool,
     printer_fonts: bool,
+    /// only these printer font files (CD names, any case); None = all
+    font_list: Option<Vec<String>>,
     dynamic: bool,
 }
 
@@ -33,7 +35,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: gvbuild --cd <2.1 iso|iso.gz|dir> [--upgrade <2.2 iso|iso.gz|dir>] [--lang US]\n\
          \t[--packages all|GVWORKS,DSA,...] [--modules all|\"A,B\"] [--size MB (default: maximum, {} MB)]\n\
-         \t[--out GVWIN001.DSK] [--work DIR] [--developer on|off] [--printer-fonts on|off] (both default on)\n\
+         \t[--out GVWIN001.DSK] [--work DIR] [--developer on|off] [--printer-fonts on|off|FILE,FILE,...] (both default on)\n\
          \t[--format dynamic|raw (default dynamic: space is allocated as the disk fills)]",
         makevol::max_megabytes()
     );
@@ -61,6 +63,7 @@ fn parse_args() -> Opts {
         work: std::env::temp_dir().join("gvbuild"),
         developer: true,
         printer_fonts: true,
+        font_list: None,
         dynamic: true,
     };
     let mut i = 0;
@@ -80,7 +83,15 @@ fn parse_args() -> Opts {
                 "raw" => false,
                 _ => usage(),
             },
-            "--printer-fonts" => o.printer_fonts = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+            "--printer-fonts" => match v.to_ascii_lowercase().as_str() {
+                "0" | "false" | "no" | "off" => o.printer_fonts = false,
+                "1" | "true" | "yes" | "on" | "all" => o.printer_fonts = true,
+                // a comma-separated list of font file names
+                l => {
+                    o.printer_fonts = true;
+                    o.font_list = Some(l.split(',').map(|n| n.trim().to_ascii_uppercase()).filter(|n| !n.is_empty()).collect());
+                }
+            },
             "--developer" => o.developer = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
             _ => usage(),
         }
@@ -293,7 +304,8 @@ fn run(o: Opts) -> Result<(), String> {
                 let Ok(data) = std::fs::read(&p) else { continue };
                 let name = p.file_name().unwrap().to_string_lossy().to_string();
                 let fetched = work.iter().any(|(_, a)| packdesc::resolve(&d, &action_file(a)).is_some_and(|q| q == p));
-                if data.len() >= 512 && data[0] == 0x17 && data[1] == 0xee && !fetched {
+                let listed = o.font_list.as_ref().map_or(true, |l| l.contains(&name.to_ascii_uppercase()));
+                if data.len() >= 512 && data[0] == 0x17 && data[1] == 0xee && !fetched && listed {
                     fonts.push((d.clone(), Action::Fetch(name, None)));
                 }
             }
