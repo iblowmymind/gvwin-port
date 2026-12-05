@@ -115,6 +115,17 @@ impl Machine {
             if self.running {
                 self.saved_pc = self.pc;
                 self.saved_sp = self.sp;
+                if self.ring.is_some() {
+                    let (cb, pc) = (self.cb, self.pc);
+                    let w = self.mem.peek(cb + (pc as u32 >> 1)).unwrap_or(0) as u32;
+                    let w2 = self.mem.peek(cb + (pc as u32 >> 1) + 1).unwrap_or(0) as u32;
+                    let bytes = if pc & 1 == 0 { w << 16 | w2 } else { (w << 24) | (w2 << 8) };
+                    let e = (self.insns, self.psb >> 3, self.gfi, cb, pc, bytes);
+                    let r = self.ring.as_mut().unwrap();
+                    let n = r.entries.len();
+                    r.entries[r.pos] = e;
+                    r.pos = (r.pos + 1) % n;
+                }
                 match self.step() {
                     Ok(()) | Err(Ex::Abort) => {}
                     Err(e) => return Some(e),

@@ -342,6 +342,15 @@ impl Machine {
                 let mp = self.top(0);
                 self.sp -= 1;
                 self.mp = mp;
+                if mp == 8888 || mp == 9999 {
+                    if let Some(r) = self.ring.as_mut() {
+                        if !r.dumped {
+                            r.dumped = true;
+                            eprintln!("---- last instructions before MP {mp}");
+                            r.dump();
+                        }
+                    }
+                }
                 if std::env::var_os("GVWIN_TRACE_MP").is_some() {
                     eprintln!("MP={} insn={} gfi={:#x} pc={:#x} cb={:#x}", mp, self.insns, self.gfi, self.saved_pc, self.cb);
                 }

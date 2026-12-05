@@ -109,6 +109,34 @@ pub struct Machine {
     pub agents: Option<Box<dyn AgentBus>>,
     pub it_base: std::time::Instant,
     pub last_tick: std::time::Instant,
+    /// GVWIN_RING=N: the last N instructions (insn, psb, gfi, cb, pc, first code bytes), dumped
+    /// when Pilot posts its error report on the maintenance panel (MP 9999)
+    pub ring: Option<Ring>,
+}
+
+pub struct Ring {
+    pub entries: Vec<(u64, u16, u16, u32, u16, u32)>,
+    pub pos: usize,
+    pub dumped: bool,
+}
+
+impl Ring {
+    pub fn dump(&self) {
+        // older entries only where the global frame (module) or process changes, the last
+        // 3000 in full
+        let n = self.entries.len();
+        let mut last = (u16::MAX, u16::MAX);
+        for i in 0..n {
+            let (insn, psb, gfi, cb, pc, bytes) = self.entries[(self.pos + i) % n];
+            if insn == 0 {
+                continue;
+            }
+            if i + 3000 >= n || (psb, gfi) != last {
+                eprintln!("R {insn} psb={psb} gfi={gfi:#x} cb={cb:#x} pc={pc:#x} code={bytes:08x}");
+            }
+            last = (psb, gfi);
+        }
+    }
 }
 
 pub const TRANSFER_BUDGET: i32 = 2000;
@@ -146,6 +174,11 @@ impl Machine {
             agents: Some(Box::new(NullAgents)),
             it_base: std::time::Instant::now(),
             last_tick: std::time::Instant::now(),
+            ring: std::env::var("GVWIN_RING").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).map(|n| Ring {
+                entries: vec![(0, 0, 0, 0, 0, 0); n],
+                pos: 0,
+                dumped: false,
+            }),
         }
     }
 
@@ -602,12 +635,22 @@ impl Machine {
         if Self::next_of(link) != psb {
             prev = if src == 0 { psb } else { Self::tail(queue) };
             let mut temp;
+            let mut guard = 0;
             loop {
                 temp = self.link(prev)?;
                 if Self::next_of(temp) == psb {
                     break;
                 }
                 prev = Self::next_of(temp);
+                guard += 1;
+                if guard > 1024 {
+                    return Err(Ex::Error(format!(
+                        "dequeue: PSB {psb} is not on the queue at {src:#x} (word {queue:#06x}, running {}, current PSB {}, insn {})",
+                        self.running,
+                        self.psb >> 3,
+                        self.insns
+                    )));
+                }
             }
             temp = Self::with_next(temp, Self::next_of(link));
             self.set_link(prev, temp)?;
