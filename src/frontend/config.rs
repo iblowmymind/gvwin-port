@@ -207,11 +207,27 @@ impl Config {
             )
             .max(64) as usize;
         let (width, height) = size.unwrap_or((w, h));
-        let virtual_pages = ini.get_int("GVWin", "nVirtualPages", 65536).clamp(256, 1 << 22) as u32;
-        // GVWin 2.3 writes nRealPages=-1 for its default; a 2.3 OutLoad header made with it
-        // records 8192 real pages
-        let real = ini.get_int("GVWin", "nRealPages", 8192);
-        let real_pages = if real <= 0 { 8192 } else { (real as u32).clamp(256, 65536) }.min(virtual_pages);
+        // GVWMAIN 0x2548: both values must be digits only (defaults 4096 and 65536), and at
+        // least 16 MB of virtual memory
+        let digits = |key: &str, default: &str, msg: &str| -> Result<i64, String> {
+            let v = ini.get("GVWin", key).map(str::trim).filter(|v| !v.is_empty()).unwrap_or(default);
+            // GVWin 2.3 writes nRealPages=-1 for its default; a 2.3 OutLoad header made with it
+            // records 8192 real pages
+            if key == "nRealPages" && v == "-1" {
+                return Ok(8192);
+            }
+            if !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(msg.to_string());
+            }
+            v.parse::<i64>().map_err(|_| msg.to_string())
+        };
+        let virt = digits("nVirtualPages", "65536", "Invalid selection for nVirtualPages in GVWin.ini!")?;
+        if virt < 0x8000 {
+            return Err("Mesa Virtual memory is less than the minimum requirement, 16MB.".into());
+        }
+        let virtual_pages = virt.min(1 << 22) as u32;
+        let real = digits("nRealPages", "4096", "Invalid selection for nRealPages in GVWin.ini!")?;
+        let real_pages = (real as u32).clamp(256, 65536).min(virtual_pages);
         Ok(Config {
             real_pages,
             virtual_pages,

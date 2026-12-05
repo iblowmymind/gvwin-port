@@ -11,7 +11,7 @@ out=$2
 [ -f "$src/GVWIN.INI" ] || { echo "$src: no GVWIN.INI (run scripts/build-disk.sh first)" >&2; exit 1; }
 list=$(mktemp)
 trap 'rm -f "$list"' EXIT
-(cd "$src" && find . -type f ! -path './.work/*' ! -path './SPOOL/*' ! -iname 'OUTLOAD*' ! -name '*.log' ! -name '*.png' \
+(cd "$src" && find . -type f ! -path './.work/*' ! -path './SPOOL/*' ! -iname 'OUTLOAD*' ! -name gvwin.lock ! -name '*.log' ! -name '*.png' \
   | sed 's|^\./||' | LC_ALL=C sort) > "$list"
 mkdir -p "$(dirname "$out")"
 # fixed owner and mode: the archive does not depend on who built it

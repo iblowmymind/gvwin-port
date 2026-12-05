@@ -1,8 +1,10 @@
 pub mod adminui;
+pub mod beep;
 pub mod config;
 pub mod display;
 pub mod hostdde;
 pub mod hostdrop;
+pub mod hostwin;
 pub mod hostprint;
 pub mod ini;
 pub mod keyboard;

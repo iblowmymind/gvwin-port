@@ -131,6 +131,54 @@ impl Ini {
     }
 }
 
+/// WritePrivateProfileString: set `key` in `section` of the file at `path`, editing the text in
+/// place (comments, order and other keys stay as they are); the section is added at the end
+/// when missing.
+pub fn write_profile_string(path: &std::path::Path, section: &str, key: &str, value: &str) -> std::io::Result<()> {
+    let text = std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    std::fs::write(path, set_in_text(&text, section, key, value))
+}
+
+fn set_in_text(text: &str, section: &str, key: &str, value: &str) -> String {
+    let nl = if text.contains("\r\n") || text.is_empty() { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    let line = format!("{key}={value}");
+    let sec = lines.iter().position(|l| {
+        let t = l.trim();
+        t.starts_with('[') && t.trim_start_matches('[').trim_end_matches(']').trim().eq_ignore_ascii_case(section)
+    });
+    match sec {
+        Some(i) => {
+            let end = lines[i + 1..].iter().position(|l| l.trim().starts_with('[')).map_or(lines.len(), |p| i + 1 + p);
+            let found = (i + 1..end).find(|&j| {
+                let t = lines[j].trim_start();
+                !t.starts_with(';') && t.split('=').next().is_some_and(|k| k.trim().eq_ignore_ascii_case(key)) && t.contains('=')
+            });
+            match found {
+                Some(j) => lines[j] = line,
+                None => {
+                    // after the section's last non-blank line
+                    let mut at = end;
+                    while at > i + 1 && lines[at - 1].trim().is_empty() {
+                        at -= 1;
+                    }
+                    lines.insert(at, line);
+                }
+            }
+        }
+        None => {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push(format!("[{section}]"));
+            lines.push(line);
+        }
+    }
+    let mut out = lines.join(nl);
+    out.push_str(nl);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,5 +188,16 @@ mod tests {
         assert_eq!(ini.get_int("gvwin", "NREALPAGES", 0), 8192);
         assert!(ini.get_bool("window", "fullscreen", false));
         assert_eq!(ini.get("Window", "Adv"), Some("1048576"));
+    }
+
+    #[test]
+    fn write_in_place() {
+        let t = "[Window]\r\nFullScreen=FALSE\r\n;c=1\r\n\r\n[Disk]\r\nDiskPath=X\r\n";
+        let u = set_in_text(t, "window", "fullscreen", "TRUE");
+        assert_eq!(u, "[Window]\r\nfullscreen=TRUE\r\n;c=1\r\n\r\n[Disk]\r\nDiskPath=X\r\n");
+        let u = set_in_text(t, "Window", "Window", "1,2,3,4,0");
+        assert_eq!(u, "[Window]\r\nFullScreen=FALSE\r\n;c=1\r\nWindow=1,2,3,4,0\r\n\r\n[Disk]\r\nDiskPath=X\r\n");
+        let u = set_in_text("[A]\nb=1\n", "C", "d", "2");
+        assert_eq!(u, "[A]\nb=1\n\n[C]\nd=2\n");
     }
 }

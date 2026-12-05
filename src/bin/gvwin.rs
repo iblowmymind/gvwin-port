@@ -34,6 +34,10 @@ struct Shared {
     /// GV Admin: the boot file BOOTSTR serves (NSINSTLR.DAT) and the script fed to the TTY
     boot_file: Option<Vec<u8>>,
     admin: Option<hostsvc::admin::ScriptFeeder>,
+    /// Pilot moved the mouse: warp the host pointer there (GVWMAIN SetCursorPos)
+    warp: Option<(i16, i16)>,
+    /// the beep agent's latest frequency (0 = silence)
+    beep: Option<u16>,
 }
 
 /// GV Admin task: boot the NS Installer from the boot stream and feed it the task's script
@@ -210,6 +214,12 @@ impl Host for FrontHost {
     fn maintenance_panel(&mut self, code: u16) {
         self.0.borrow_mut().mp = code;
     }
+    fn warp_mouse(&mut self, x: i16, y: i16) {
+        self.0.borrow_mut().warp = Some((x, y));
+    }
+    fn beep(&mut self, freq: u16) {
+        self.0.borrow_mut().beep = Some(freq);
+    }
     fn tty_transmit(&mut self, byte: u8) {
         if let Some(f) = self.0.borrow_mut().admin.as_mut() {
             f.transmit(byte);
@@ -377,6 +387,32 @@ fn startup_failed(msg: &str, log_dir: Option<&std::path::Path>) -> ! {
     std::process::exit(1);
 }
 
+/// Lock `gvwin.lock` in the GVWin directory for as long as this process runs. If another
+/// gvwin holds it, bring that one's window forward (Windows) and exit, as GVWMAIN did.
+fn single_instance(cfg: &Config) -> Option<std::fs::File> {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(cfg.gvwin_dir.join("gvwin.lock")).ok()?;
+    match f.try_lock() {
+        Ok(()) => Some(f),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            #[cfg(windows)]
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
+                let title: Vec<u16> = "GlobalView".encode_utf16().chain([0]).collect();
+                let w = FindWindowW(std::ptr::null(), title.as_ptr());
+                if !w.is_null() {
+                    if IsIconic(w) != 0 {
+                        ShowWindow(w, SW_RESTORE);
+                    }
+                    SetForegroundWindow(w);
+                }
+            }
+            eprintln!("gvwin: GlobalView is already running in {}", cfg.gvwin_dir.display());
+            std::process::exit(0);
+        }
+        Err(_) => None,
+    }
+}
+
 fn main() {
     attach_console();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -396,6 +432,9 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // one GlobalView per GVWin directory (GVWMAIN 0xdbc: FindWindow, then restore or activate
+    // the running one and exit)
+    let _instance = single_instance(&cfg);
     // gvwin --admin without a task: GV Admin's menu first (GVWADMIN ran instead of GlobalView)
     if cfg.admin == Some(None) && !cfg.headless {
         loop {
@@ -552,7 +591,9 @@ fn flush_print_jobs(cfg: &Config, shared: &Rc<RefCell<Shared>>) {
                     job.len(),
                     path.display()
                 );
-                if let Err(e) = hostprint::deliver(&path, &PrintMode::from_ini(&cfg.print_mode)) {
+                static JOBS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if let Err(e) = hostprint::deliver(&path, &PrintMode::from_ini(&cfg.print_mode), &hostprint::job_title(n)) {
                     eprintln!("print: {e}");
                 }
             }
@@ -884,9 +925,18 @@ fn run_window(
     let mut win = Window::new("GlobalView", cfg.width * scale, cfg.height * scale, opts)
         .map_err(|e| e.to_string())?;
     win.set_cursor_visibility(false);
+    // GVWMAIN 0x1ab4: the window goes where [Window] Window=left,top,width,height,state left it
+    let saved: Vec<isize> = cfg.ini.get("Window", "Window").unwrap_or("").split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    if saved.len() >= 2 && !cfg.fullscreen {
+        win.set_position(saved[0].max(-8), saved[1].max(-8));
+    }
+    let mut last_pos = win.get_position();
     // files dropped from the host desktop (DRAGDROP's WM_DROPFILES)
     let mut host_drop = gvwin::frontend::hostdrop::HostDrop::new(win.get_window_handle() as u64);
     let drop_drives = drives(cfg);
+    // pointer warps, window states, lock keys, the Control menu (GVWMAIN's own window code)
+    let mut host_win = gvwin::frontend::hostwin::HostWin::new(win.get_window_handle() as u64);
+    let mut beeper = gvwin::frontend::beep::Beeper::default();
     // other Windows programs' DDE transactions (GVDDE's "CUSPDDE" service)
     let mut host_dde = gvwin::frontend::hostdde::HostDde::new();
     let mut dde_running: Option<Rc<RefCell<hostsvc::dde::Outcome>>> = None;
@@ -967,6 +1017,9 @@ fn run_window(
             for a in acts {
                 if let WinAction::SetState(st) = a {
                     shared.borrow().win.borrow_mut().size_changed(st);
+                    if let Some(h) = host_win.as_mut() {
+                        h.set_state(st);
+                    }
                 } else if dialog.is_none() {
                     dialog = Dialog::from_action(&a);
                 }
@@ -1080,6 +1133,44 @@ fn run_window(
         }
         // losing the focus releases every key (no key-up events arrive while unfocused)
         let active = win.is_active();
+        // GVWMAIN 0x9bfc: on activation the lock keys follow the host's lock state
+        if active && !was_active {
+            let host_locks = host_win.as_ref().and_then(|h| h.locks());
+            for (i, lk) in [Key::CapsLock, Key::NumLock, Key::ScrollLock].into_iter().enumerate() {
+                let Some((key, true)) = pc_key(lk).and_then(|p| keys.lookup(p)) else { continue };
+                let on = host_locks.map_or(toggled.contains(&key), |l| l[i]);
+                if on {
+                    toggled.insert(key);
+                } else {
+                    toggled.remove(&key);
+                }
+                agents(m).keyboard.push(key, on);
+            }
+        }
+        // Pilot moved the mouse: the host pointer follows while it is over the window
+        if let Some((x, y)) = shared.borrow_mut().warp.take() {
+            if let (Some(h), true, Some(_)) = (host_win.as_ref(), active, win.get_mouse_pos(MouseMode::Discard)) {
+                h.warp(x as i32 * scale as i32, y as i32 * scale as i32);
+            }
+        }
+        if let Some(f) = shared.borrow_mut().beep.take() {
+            beeper.set(f);
+        }
+        // the Control menu's Help and Terminate (Windows)
+        match host_win.as_mut().and_then(|h| h.menu_command()) {
+            Some(gvwin::frontend::hostwin::MenuCommand::Help) => {
+                run_help(HelpRequest::Index(cfg.help_file.clone()));
+            }
+            Some(gvwin::frontend::hostwin::MenuCommand::Terminate) if dialog.is_none() => {
+                dialog = Dialog::from_action(&WinAction::Terminate);
+                if !fonts_tried {
+                    fonts_tried = true;
+                    fonts = FontSet::load(&font_dirs(&cfg.gvwin_dir)).ok();
+                }
+            }
+            Some(gvwin::frontend::hostwin::MenuCommand::EndSession) => break,
+            _ => {}
+        }
         if was_active && !active {
             agents(m).keyboard.release_all();
             for (i, b) in buttons.iter_mut().enumerate() {
@@ -1107,6 +1198,9 @@ fn run_window(
         );
         win.update_with_buffer(&scaled, screen.width * scale, screen.height * scale)
             .map_err(|e| e.to_string())?;
+        if win.is_open() {
+            last_pos = win.get_position();
+        }
         let mp = shared.borrow().mp;
         if mp != last_mp {
             last_mp = mp;
@@ -1117,5 +1211,10 @@ fn run_window(
             });
         }
     }
+    // GVWMAIN 0x1dff at exit: [Window] Window=left,top,width,height,state and FullScreen
+    let full = shared.borrow().win.borrow().state == window::WinState::Maximized;
+    let ini = &cfg.ini_path;
+    let _ = gvwin::frontend::ini::write_profile_string(ini, "Window", "Window", &format!("{},{},{},{},0", last_pos.0, last_pos.1, cfg.width * scale, cfg.height * scale));
+    let _ = gvwin::frontend::ini::write_profile_string(ini, "Window", "FullScreen", if full || cfg.fullscreen { "TRUE" } else { "FALSE" });
     Ok(())
 }

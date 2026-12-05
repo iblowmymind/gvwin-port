@@ -28,6 +28,11 @@ impl PrintMode {
     }
 }
 
+/// GVWMAIN 0x8278: the spooler job's name, numbered from 1 in each session.
+pub fn job_title(n: u32) -> String {
+    format!("GVWin Print Job Number: {n}")
+}
+
 /// Write the PDF into `spool_dir` with a unique name and return its path.
 pub fn spool(pdf: &[u8], spool_dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(spool_dir)?;
@@ -43,8 +48,9 @@ pub fn spool(pdf: &[u8], spool_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(p)
 }
 
-/// Deliver a spooled PDF according to `mode`. Errors are returned as text for the status line.
-pub fn deliver(pdf_path: &Path, mode: &PrintMode) -> Result<(), String> {
+/// Deliver a spooled PDF according to `mode`, as the job `title` where the print service takes
+/// one. Errors are returned as text for the status line.
+pub fn deliver(pdf_path: &Path, mode: &PrintMode, title: &str) -> Result<(), String> {
     let p = pdf_path.to_string_lossy().to_string();
     let run = |cmd: &mut Command| -> Result<(), String> {
         cmd.spawn()
@@ -65,12 +71,14 @@ pub fn deliver(pdf_path: &Path, mode: &PrintMode) -> Result<(), String> {
                 run(Command::new("powershell").args(["-NoProfile", "-Command", &script]))
             } else {
                 let mut c = Command::new("lp");
+                c.args(["-t", title]);
                 if let Some(pr) = printer {
                     c.args(["-d", pr]);
                 }
                 c.arg(&p);
                 run(&mut c).or_else(|_| {
                     let mut c = Command::new("lpr");
+                    c.args(["-T", title]);
                     if let Some(pr) = printer {
                         c.args(["-P", pr]);
                     }
