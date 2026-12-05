@@ -8,7 +8,8 @@
 //! Extensions of this port (ignored by the original): [Display] Scale, ColorDepth;
 //! [Window] Width/Height above 1280x1024; [Print] Mode=dialog|direct|file|printer:<name>,
 //! SpoolDir, Paper=Letter|A4|Legal|A5|A3|Executive (the LaserJet's default paper: GlobalView
-//! formats for the size chosen on its print sheet but sends no page size); [Files] Root=<host dir exposed through PC File Access>.
+//! formats for the size chosen on its print sheet but sends no page size); [Files] Root=<host dir exposed through PC File Access>;
+//! [Floppy] Image=<diskette image for drive A:>.
 use super::ini::Ini;
 use std::path::{Path, PathBuf};
 
@@ -91,7 +92,7 @@ impl Config {
          \t--color | --mono       display type\n\
          \t--scale <n>            integer window scaling\n\
          \t--fullscreen           borderless window covering the screen\n\
-         \t--floppy <img>         1.44MB floppy image\n\
+         \t--floppy <img>         diskette image in drive A: (360K-2.88MB raw sectors)\n\
          \t--switches <s>         Pilot boot switches\n\
          \t--headless             no window (for scripted installs/tests)\n\
          \t--seconds <n>          stop after n seconds of emulated time (headless)\n\
@@ -240,7 +241,8 @@ impl Config {
             fullscreen: fullscreen.unwrap_or(ini.get_bool("Window", "FullScreen", false)),
             title_bar: ini.get_bool("Window", "TitleBar", true),
             network: ini.get_or("Network", "Network_Type", "None").to_string(),
-            floppy_image: floppy,
+            // the port's diskette: a disk image ([Floppy] Image, relative to the GVWin directory)
+            floppy_image: floppy.or_else(|| ini.get("Floppy", "Image").filter(|v| !v.is_empty()).map(|v| gvwin_dir.join(v))),
             boot_switches: switches.unwrap_or_default(),
             print_mode: ini.get_or("Print", "Mode", "dialog").to_string(),
             paper: ini.get("Print", "Paper").and_then(pcl2pdf::paper_code).unwrap_or(pcl2pdf::PAPER_LETTER),

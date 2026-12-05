@@ -28,7 +28,7 @@ and the Launcher are further companions started from the `[AutoRun]` section of 
                      and byte-colour COLORBLT ported from GVWMAIN, and the agents: disk, display
                      (monochrome and byte colour), keyboard, mouse, beep, parallel (the LaserJet
                      print job), processor, stream (with a native host-services hub), TTY,
-                     network (stub), floppy (always "not ready"). SUSPEND / quick restart writes
+                     network, floppy (a diskette image as drive A:). SUSPEND / quick restart writes
                      the machine to `OUTLOAD` (snapshot.rs). Primary source: docs/gvwmain-re.md.
 * `crates/pilotfs` – what Setup's GVEXTRAS.DLL / NATIVINS.DLL did: Pilot volume creation, and
                      the NATIVINS install and fetch code run in an x86-32 interpreter (x86.rs,
@@ -133,8 +133,8 @@ a remote debugger.
 ## Differences from GVWin still open
 What GVWin 2.2 does that the port does not, found by going through GVWMAIN's string table,
 its Windows calls and the companion programs:
-* **Floppy agent** (fpyagent.c, GVWMAIN 0x584c/0x5968/0x5a34: drive geometry from the BIOS,
-  `[Floppy] BootDrive`, `/l=floppy`): the port reports the drive as not ready.
+* **Booting from a floppy** (`[Floppy] BootDrive`, `/l=floppy`): the floppy agent reads and
+  writes diskette images, but the port does not boot from one.
 * **PostScript printing** (PSLINK.EXE, stream server 0x66 "IP2PS Link": the Interpress master
   is converted to PostScript by IP2PS.DLL with the IPproc.ps prolog and printed on the Windows
   printer; `[PSPrint] Banner`): not implemented; printing works through the LaserJet path.
@@ -147,3 +147,31 @@ its Windows calls and the companion programs:
   command line was `gvwin.exe /l=disk`).
 * The Control menu's Help and Terminate items exist on Windows only (X11 and macOS windows have
   no such menu; Terminate follows from closing the window when GlobalView does not answer).
+
+## Floppy agent (GVWMAIN fpyagent.c)
+GVWMAIN drove the PC's floppy drives through the BIOS (INT 13h) with a DMA buffer
+(0x5a34 transition, 0x584c call, 0x5d6c start, 0x6008 completion). The FCB (0x2c bytes) holds
+the next IOCB, interrupt selector, stop / stopped words, the number of drives (from the BIOS)
+and a 16-byte DCB per drive: device type from INT 13h AH=8 (0x13; 80 cylinders with 15 / 18 /
+36 sectors: 0x15 / 0x17 / 0x16), cylinders, heads, sectors per track, ready 1, changed 0, two
+sided 1, tries 1. An IOCB: device, function (0 nop, 1 read, 2 write, 3 write deleted, 4 read
+ID, 5 format), cylinder, head / sector, data pointer, increment flag (bit 15), count, density,
+sector length (words), sectors per track, status, next IOCB.
+* nop reads cylinder 1 sector 1 and writes it back: the status tells a missing, changed or
+  write-protected diskette.
+* read / write move up to the DMA buffer's worth of sectors per BIOS call; each sector's first
+  `sector length` words are copied with their bytes swapped (big-endian words on the diskette),
+  so GlobalView's 128-byte track-0 sectors are the first 128 bytes of 512-byte PC sectors. The
+  address then advances by sector, head and cylinder, the data pointer by the sector length.
+* format formats every track of the diskette, whatever the IOCB asks, then leaves the address
+  `count` tracks on.
+* BIOS status → FloppyDiskFace.Status: 0 good (1), 2 / 4 / 0xa record not found (6), 3 write
+  protected (10, writeFault), 5 / 0x20 / 0x40 / 0x80 / other not ready (3), 6 disk change (2),
+  0xb cylinder error (4), 0xc header error (7), 0x10 CRC data error (8); a device above 2: 14.
+
+The port (`FloppyAgent` in crates/mesa/src/agents/devices.rs) does the same on a raw sector
+image (360 KB to 2.88 MB, geometry from its size) as drive A:; a read-only file is a
+write-protected diskette. Write-deleted and read-ID requests, which GVWMAIN never completes,
+get invalidOperation. Checked in GlobalView: Floppy Disk Properties → Format on a blank 1.44 MB
+image, a document copied onto it and back, the volume read again after a restart.
+

@@ -215,34 +215,263 @@ impl DiskAgent {
 }
 
 // ------------------------------------------------------------------ floppy (2)
+/// A diskette in the drive: a raw sector image (sectors in cylinder, head, sector order).
+pub struct FloppyImage {
+    file: std::fs::File,
+    writable: bool,
+    cylinders: u32,
+    heads: u32,
+    sectors: u32,
+}
+
+impl FloppyImage {
+    /// The PC formats by image size: (cylinders, heads, sectors per track).
+    fn geometry(len: u64) -> Option<(u32, u32, u32)> {
+        Some(match len {
+            163_840 => (40, 1, 8),
+            184_320 => (40, 1, 9),
+            327_680 => (40, 2, 8),
+            368_640 => (40, 2, 9),
+            737_280 => (80, 2, 9),
+            1_228_800 => (80, 2, 15),
+            1_474_560 => (80, 2, 18),
+            1_720_320 => (80, 2, 21),
+            2_949_120 => (80, 2, 36),
+            _ => return None,
+        })
+    }
+
+    /// Open an image; read-only files are write-protected diskettes.
+    pub fn open(path: &std::path::Path) -> Result<FloppyImage, String> {
+        let (file, writable) = match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+            Ok(f) => (f, true),
+            Err(_) => (std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?, false),
+        };
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        let (cylinders, heads, sectors) =
+            Self::geometry(len).ok_or_else(|| format!("{}: {len} bytes is not a floppy image size", path.display()))?;
+        Ok(FloppyImage { file, writable, cylinders, heads, sectors })
+    }
+
+    /// Byte offset of (cylinder, head, sector 1-based), if on the diskette.
+    fn offset(&self, cyl: u32, head: u32, sector: u32) -> Option<u64> {
+        (cyl < self.cylinders && head < self.heads && sector >= 1 && sector <= self.sectors)
+            .then(|| (((cyl * self.heads + head) * self.sectors + sector - 1) as u64) * 512)
+    }
+
+    fn read(&mut self, at: u64, buf: &mut [u8; 512]) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        self.file.seek(SeekFrom::Start(at)).is_ok() && self.file.read_exact(buf).is_ok()
+    }
+
+    fn write(&mut self, at: u64, buf: &[u8]) -> bool {
+        use std::io::{Seek, SeekFrom, Write};
+        self.file.seek(SeekFrom::Start(at)).is_ok() && self.file.write_all(buf).is_ok()
+    }
+}
+
+/// GVWMAIN fpyagent.c (0x5a34 transition, 0x584c call, 0x5d6c start, 0x6008 completion), with
+/// a disk image in place of the PC's drive A: through the BIOS (INT 13h). FCB (0x2c bytes):
+/// 0-1 next IOCB, 2 interrupt selector, 3 stop agent, 4 agent stopped, 5 number of DCBs, then
+/// 16-byte DCBs: device type, cylinders, heads, sectors per track, ready, disk changed, two
+/// sided, suggested tries. IOCB: 0 device, 1 function (0 nop, 1 read, 2 write, 3 write deleted,
+/// 4 read ID, 5 format), 2 cylinder, 3 head (high byte) / sector (low byte, from 1), 4-5 data,
+/// 6 bit 15 increment data pointer, 7 count, 8 density, 9 sector length (words), 10 sectors
+/// per track, 11 status (FloppyDiskFace.Status), 12-13 next IOCB.
 #[derive(Default)]
-pub struct FloppyAgent;
+pub struct FloppyAgent {
+    fcb: u32,
+    image: Option<FloppyImage>,
+    /// the diskette was changed since the last operation (the BIOS change line)
+    changed: bool,
+}
+
+/// FloppyDiskFace.Status as GVWMAIN 0x6008 maps the BIOS status bytes.
+mod fstatus {
+    pub const GOOD: u16 = 1;
+    /// BIOS 6, change line active
+    pub const DISK_CHANGE: u16 = 2;
+    /// BIOS 0x80 time-out (no diskette), 0x20 / 0x40 / 5
+    pub const NOT_READY: u16 = 3;
+    /// BIOS 2 / 4 (address mark or sector not found)
+    pub const RECORD_NOT_FOUND: u16 = 6;
+    /// BIOS 3, write protected
+    pub const WRITE_FAULT: u16 = 10;
+    pub const MEMORY_ERROR: u16 = 11;
+    pub const INVALID_OPERATION: u16 = 12;
+    /// a device number above 2
+    pub const OTHER_ERROR: u16 = 14;
+}
+
 impl FloppyAgent {
     pub fn init(&mut self, m: &mut Machine, f: u32) {
+        self.fcb = f;
         wrl(m, f, 0);
         wr(m, f + 2, 0);
         wr(m, f + 3, 0);
         wr(m, f + 4, 0);
+        // GVWMAIN 0x5a34: one DCB per BIOS floppy drive; the port has drive A:
         wr(m, f + 5, 1);
-        let d = f + 6;
-        for (i, v) in [17u16, 80, 2, 18, 0, 0, 1, 1].iter().enumerate() {
+        self.set_dcb(m);
+    }
+
+    /// The DCB from the drive's BIOS parameters (0x6d78 device type from INT 13h AH=8: 40
+    /// cylinders 0x13; 80 cylinders with 15 / 18 / 36 sectors 0x15 / 0x17 / 0x16; else 0x13),
+    /// ready, not changed, two sided, one try. Without a diskette it is a 1.44 MB drive.
+    fn set_dcb(&self, m: &mut Machine) {
+        let (c, h, s) = self.image.as_ref().map(|i| (i.cylinders, i.heads, i.sectors)).unwrap_or((80, 2, 18));
+        let kind = match (c, s) {
+            (80, 15) => 0x15,
+            (80, 18) => 0x17,
+            (80, 36) => 0x16,
+            _ => 0x13,
+        };
+        let d = self.fcb + 6;
+        for (i, v) in [kind, c as u16, h as u16, s as u16, 1, 0, 1, 1].iter().enumerate() {
             wr(m, d + i as u32, *v);
         }
     }
+
+    /// Put a diskette in the drive (None: take it out). The next operation reports the change.
+    pub fn insert(&mut self, m: &mut Machine, image: Option<FloppyImage>) {
+        self.image = image;
+        self.changed = true;
+        if self.fcb != 0 {
+            self.set_dcb(m);
+        }
+    }
+
+    /// A diskette is in the drive from the start (no change to report).
+    pub fn load(&mut self, m: &mut Machine, image: FloppyImage) {
+        self.insert(m, Some(image));
+        self.changed = false;
+    }
+
     pub fn call(&mut self, m: &mut Machine, f: u32) {
-        if rd(m, f + 3) != 0 {
+        // GVWMAIN 0x584c: stopping finishes the current operation and acknowledges
+        if rd(m, f + 3) == 1 {
             wr(m, f + 4, 1);
             return;
         }
+        // a chain whose first IOCB is done has nothing new
         let mut iocb = rdl(m, f);
+        if iocb == 0 || rd(m, iocb + 11) != 0 {
+            return;
+        }
         let mut guard = 0;
         while iocb != 0 && guard < 1000 {
             guard += 1;
-            if rd(m, iocb + 11) == 0 {
-                wr(m, iocb + 11, 2); // notReady: no diskette
-                m.raise_interrupt(rd(m, f + 2));
-            }
+            let status = self.execute(m, iocb);
+            wr(m, iocb + 11, status);
+            m.raise_interrupt(rd(m, f + 2));
             iocb = rdl(m, iocb + 12);
+        }
+    }
+
+    /// One IOCB, returning its status.
+    fn execute(&mut self, m: &mut Machine, iocb: u32) -> u16 {
+        use fstatus::*;
+        let device = rd(m, iocb);
+        if device > 2 {
+            return OTHER_ERROR;
+        }
+        let function = rd(m, iocb + 1);
+        let count = rd(m, iocb + 7);
+        // 0x613e: a transfer of nothing is done at once
+        if function != 0 && count == 0 {
+            return GOOD;
+        }
+        // drives B: and C: are not there (BIOS time-out)
+        let Some(img) = self.image.as_mut().filter(|_| device == 0) else { return NOT_READY };
+        if std::mem::take(&mut self.changed) {
+            return DISK_CHANGE;
+        }
+        match function {
+            // 0x60e2: read cylinder 1 sector 1 and write it back: the drive's state, write
+            // protection included
+            0 => {
+                let mut buf = [0u8; 512];
+                let at = img.offset(1, 0, 1).unwrap_or(0);
+                if !img.read(at, &mut buf) {
+                    return RECORD_NOT_FOUND;
+                }
+                if !img.writable {
+                    return WRITE_FAULT;
+                }
+                if img.write(at, &buf) { GOOD } else { WRITE_FAULT }
+            }
+            1 | 2 => {
+                if function == 2 && !img.writable {
+                    return WRITE_FAULT;
+                }
+                let incr = rd(m, iocb + 6) & 0x8000 != 0;
+                let words = (rd(m, iocb + 9) as u32).clamp(1, 256);
+                let mut data = rdl(m, iocb + 4);
+                let mut left = count;
+                while left > 0 {
+                    let cyl = rd(m, iocb + 2) as u32;
+                    let hs = rd(m, iocb + 3);
+                    let (head, sector) = ((hs >> 8) as u32, (hs & 0xff) as u32);
+                    let Some(at) = img.offset(cyl, head, sector) else { return RECORD_NOT_FOUND };
+                    let mut buf = [0u8; 512];
+                    // the sector's bytes are big-endian words in Pilot's memory (0xd005 swaps)
+                    if function == 1 {
+                        if !img.read(at, &mut buf) {
+                            return RECORD_NOT_FOUND;
+                        }
+                        for i in 0..words {
+                            let w = u16::from_be_bytes([buf[2 * i as usize], buf[2 * i as usize + 1]]);
+                            if !m.mem.poke(data + i, w) {
+                                return MEMORY_ERROR;
+                            }
+                        }
+                    } else {
+                        if !img.read(at, &mut buf) {
+                            return RECORD_NOT_FOUND;
+                        }
+                        for i in 0..words {
+                            let Some(w) = m.mem.peek(data + i) else { return MEMORY_ERROR };
+                            buf[2 * i as usize..2 * i as usize + 2].copy_from_slice(&w.to_be_bytes());
+                        }
+                        if !img.write(at, &buf) {
+                            return WRITE_FAULT;
+                        }
+                    }
+                    // 0x6af8: the address moves on (sector, head, cylinder), the data pointer
+                    // by the sector length when asked, the count down
+                    let linear = (cyl * img.heads + head) * img.sectors + sector;
+                    let (track, s) = (linear / img.sectors, linear % img.sectors + 1);
+                    wr(m, iocb + 2, (track / img.heads) as u16);
+                    wr(m, iocb + 3, (((track % img.heads) as u16) << 8) | s as u16);
+                    if incr {
+                        data += words;
+                        wrl(m, iocb + 4, data);
+                    }
+                    left -= 1;
+                    wr(m, iocb + 7, left);
+                }
+                GOOD
+            }
+            // 0x5f19: every track of the diskette is formatted (the BIOS fills sectors with
+            // 0xF6); 0x637b: the address is left after `count` tracks and the count at 0
+            5 => {
+                if !img.writable {
+                    return WRITE_FAULT;
+                }
+                let track = vec![0xf6u8; img.sectors as usize * 512];
+                for t in 0..img.cylinders * img.heads {
+                    if !img.write(t as u64 * track.len() as u64, &track) {
+                        return WRITE_FAULT;
+                    }
+                }
+                let sector = rd(m, iocb + 3) & 0xff;
+                wr(m, iocb + 3, (((count as u32 % img.heads) as u16) << 8) | sector);
+                wr(m, iocb + 2, (count as u32 / img.heads) as u16);
+                wr(m, iocb + 7, 0);
+                GOOD
+            }
+            // GVWMAIN leaves write-deleted-data and read-ID requests unanswered
+            _ => INVALID_OPERATION,
         }
     }
 }
@@ -828,4 +1057,75 @@ impl DisplayAgent {
 fn clt_from_words(w0: u16, w1: u16) -> u32 {
     let (r, g, b) = (w0 & 0xFF, w0 >> 8, w1 & 0xFF);
     ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+}
+
+#[cfg(test)]
+mod floppy_tests {
+    use super::*;
+    use crate::mem::Memory;
+
+    const FCB: u32 = 0x1000;
+    const IOCB: u32 = 0x1100;
+    const DATA: u32 = 0x2000;
+
+    /// Run one IOCB: function, cylinder, head, sector, count; returns its status.
+    fn run(m: &mut Machine, fl: &mut FloppyAgent, function: u16, c: u16, h: u16, s: u16, count: u16) -> u16 {
+        let fields = [0, function, c, (h << 8) | s, DATA as u16, (DATA >> 16) as u16, 0x8000, count, 1, 256, 18, 0, 0, 0];
+        for (i, v) in fields.iter().enumerate() {
+            wr(m, IOCB + i as u32, *v);
+        }
+        wrl(m, FCB, IOCB);
+        fl.call(m, FCB);
+        rd(m, IOCB + 11)
+    }
+
+    #[test]
+    fn image_io() {
+        let dir = std::env::temp_dir().join(format!("gvwin-fpy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.img");
+        let mut bytes = vec![0u8; 1_474_560];
+        // cylinder 0 head 1 sector 18: the last sector of the first cylinder
+        bytes[(18 + 17) * 512] = 0x12;
+        bytes[(18 + 17) * 512 + 1] = 0x34;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut m = Machine::new(Memory::new(2048, 65536, 0, 8));
+        let mut fl = FloppyAgent::default();
+        fl.init(&mut m, FCB);
+        assert_eq!((rd(&m, FCB + 5), rd(&m, FCB + 6), rd(&m, FCB + 9)), (1, 0x17, 18));
+        // no diskette: not ready
+        assert_eq!(run(&mut m, &mut fl, 1, 0, 0, 1, 1), fstatus::NOT_READY);
+        // a diskette put in: the change is reported once
+        fl.insert(&mut m, Some(FloppyImage::open(&path).unwrap()));
+        assert_eq!(run(&mut m, &mut fl, 0, 0, 0, 0, 1), fstatus::DISK_CHANGE);
+        assert_eq!(run(&mut m, &mut fl, 0, 0, 0, 0, 1), fstatus::GOOD);
+        // two sectors across the head: big-endian words, the address and count move on
+        assert_eq!(run(&mut m, &mut fl, 1, 0, 1, 18, 2), fstatus::GOOD);
+        assert_eq!(m.mem.peek(DATA), Some(0x1234));
+        assert_eq!((rd(&m, IOCB + 2), rd(&m, IOCB + 3), rd(&m, IOCB + 7)), (1, 0x0002, 0));
+        assert_eq!(rdl(&m, IOCB + 4), DATA + 512);
+        // a write lands in the file
+        m.mem.poke(DATA, 0xabcd);
+        assert_eq!(run(&mut m, &mut fl, 2, 79, 1, 18, 1), fstatus::GOOD);
+        drop(fl);
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(&b[b.len() - 512..b.len() - 510], &[0xab, 0xcd]);
+        // past the last cylinder: record not found
+        let mut fl = FloppyAgent::default();
+        fl.init(&mut m, FCB);
+        fl.load(&mut m, FloppyImage::open(&path).unwrap());
+        assert_eq!(run(&mut m, &mut fl, 1, 80, 0, 1, 1), fstatus::RECORD_NOT_FOUND);
+        // a read-only image is a write-protected diskette
+        let mut perm = std::fs::metadata(&path).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&path, perm).unwrap();
+        let ro = FloppyImage::open(&path).unwrap();
+        if !ro.writable {
+            fl.load(&mut m, ro);
+            assert_eq!(run(&mut m, &mut fl, 2, 0, 0, 1, 1), fstatus::WRITE_FAULT);
+            assert_eq!(run(&mut m, &mut fl, 0, 0, 0, 0, 1), fstatus::WRITE_FAULT);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

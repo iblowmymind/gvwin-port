@@ -72,6 +72,11 @@ Shift + wheel sideways). Its place and size are kept in `[Window] Window=`.
   installer script into it (`gvwin --admin elo-on` etc. runs one task without the menu).
   GVWADMIN's Reserved Disk Administration is not needed: the disk is created at the largest
   size GVWMAIN can address and only grows as it fills (move it with `[Disk] DiskPath`).
+* Floppy: a diskette image (raw sectors, 360 KB to 2.88 MB, e.g. a blank 1.44 MB file made
+  with `truncate -s 1440k a.img`) is drive A:: `--floppy a.img` or `[Floppy] Image=a.img`, or
+  drop a `.img` / `.ima` / `.vfd` / `.flp` file on the window to put it in the drive. Open
+  Workstation → Local Devices → Floppy Drive; Props (F12) has Format. A read-only file is a
+  write-protected diskette.
 * Network: the Ethernet agent attaches to Dodo's NetHub (XNS servers, other emulators) or to a
   real interface through Npcap / libpcap (`[Network] Network_Type=NetHub|PCap`,
   docs/network.md).

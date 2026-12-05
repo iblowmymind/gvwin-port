@@ -312,6 +312,19 @@ impl Dialog {
     }
 }
 
+/// Names of diskette image files (.img, .ima, .vfd, .flp).
+fn is_floppy_name(p: &std::path::Path) -> bool {
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    ["img", "ima", "vfd", "flp"].contains(&ext.as_str())
+}
+
+/// The floppy agent with the machine it writes its DCB into.
+fn with_floppy(m: &mut Machine, f: impl FnOnce(&mut mesa::agents::FloppyAgent, &mut Machine)) {
+    let mut fl = std::mem::take(&mut agents(m).floppy);
+    f(&mut fl, m);
+    agents(m).floppy = fl;
+}
+
 fn agents(m: &mut Machine) -> &mut GuamAgents {
     m.agents
         .as_mut()
@@ -571,6 +584,13 @@ fn run(cfg: Config) -> Result<(), String> {
         }
         m.set_boot_request(dev, &cfg.boot_switches);
         m.start().map_err(|e| format!("start: {e:?}"))?;
+    }
+    // the diskette in drive A: (GVWMAIN used the PC's drive through the BIOS)
+    if let Some(p) = &cfg.floppy_image {
+        match mesa::agents::FloppyImage::open(p) {
+            Ok(img) => with_floppy(&mut m, |fl, m| fl.load(m, img)),
+            Err(e) => eprintln!("gvwin: floppy: {e}"),
+        }
     }
 
     let keys = std::fs::read_to_string(cfg.gvwin_dir.join("KEYBD.DAT"))
@@ -1111,7 +1131,17 @@ fn run_window(
         if let Some((x, y, files)) = host_drop.as_mut().and_then(|h| h.poll()) {
             eprintln!("drop: {} file(s) at {x},{y}", files.len());
             let (cx, cy) = view.to_content(x as f32, y as f32, ww, wh, cw, ch).unwrap_or((0, 0));
-            drop_files(m, shared, &drop_drives, (cx / scale) as i16, (cy / scale) as i16, &files);
+            // a diskette image dropped alone goes into drive A: instead of being copied
+            let image = match files.as_slice() {
+                [f] if is_floppy_name(f) => mesa::agents::FloppyImage::open(f).ok(),
+                _ => None,
+            };
+            if let Some(img) = image {
+                eprintln!("floppy: {} inserted", files[0].display());
+                with_floppy(m, |fl, m| fl.insert(m, Some(img)));
+            } else {
+                drop_files(m, shared, &drop_drives, (cx / scale) as i16, (cy / scale) as i16, &files);
+            }
         }
         // the scroll bars take the left button over them (and while a thumb is dragged)
         let left = win.get_mouse_down(MouseButton::Left);
