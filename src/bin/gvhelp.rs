@@ -3,7 +3,7 @@
 //! starts this program instead.
 //!
 //! ```text
-//! gvhelp FILE.HLP [--context N] [--index] [--about] [--size WxH]
+//! gvhelp FILE.HLP [--context N | --hash H] [--index] [--about] [--size WxH]
 //!        [--png OUT.png [--topic I] [--scroll PX]]      render one page without a window
 //! ```
 use gvwin::frontend::png;
@@ -24,6 +24,8 @@ enum Page_ {
 
 struct Viewer {
     help: HlpFile,
+    /// directory of the help file (other help files a link names are looked up there)
+    dir: std::path::PathBuf,
     fonts: FontSet,
     pictures: HashMap<u16, Option<Picture>>,
     history: Vec<usize>,
@@ -170,7 +172,24 @@ impl Viewer {
                     self.run_macro(m);
                 }
             }
-            _ => eprintln!("gvhelp: links into other help files are not supported: {link:?}"),
+            Link::Jump { hash, file: Some(f) } | Link::Popup { hash, file: Some(f) } => self.open_other(f, *hash),
+        }
+    }
+
+    /// A link into another help file: WinHelp opens that file at the topic; here a second
+    /// viewer window does (the file is looked up next to this one, any case).
+    fn open_other(&mut self, file: &str, hash: u32) {
+        let name = file.rsplit(['\\', '/', ':']).next().unwrap_or(file);
+        let path = std::fs::read_dir(&self.dir)
+            .ok()
+            .and_then(|rd| rd.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name)))
+            .map(|e| e.path());
+        let Some(path) = path else {
+            eprintln!("gvhelp: {file} not found next to this help file");
+            return;
+        };
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).arg(&path).arg("--hash").arg(hash.to_string()).spawn();
         }
     }
 
@@ -274,6 +293,7 @@ fn main() {
     let mut file = None;
     let mut context = None;
     let mut topic = None;
+    let mut hash: Option<u32> = None;
     let mut png_out = None;
     let mut scroll = 0;
     let mut start_index = false;
@@ -289,6 +309,7 @@ fn main() {
         match a {
             "--context" => context = next(&mut i).parse::<u32>().ok(),
             "--topic" => topic = next(&mut i).parse::<usize>().ok(),
+            "--hash" => hash = next(&mut i).parse::<u32>().ok(),
             "--png" => png_out = Some(next(&mut i)),
             "--scroll" => scroll = next(&mut i).parse().unwrap_or(0),
             "--index" => start_index = true,
@@ -335,12 +356,14 @@ fn main() {
         Page_::Index
     } else if let Some(t) = topic {
         Page_::Topic(t)
+    } else if let Some(t) = hash.and_then(|h| help.topic_by_hash(h)) {
+        Page_::Topic(t)
     } else if let Some(n) = context {
         Page_::Topic(help.topic_by_number(n).unwrap_or_else(|| help.contents_topic()))
     } else {
         Page_::Topic(help.contents_topic())
     };
-    let mut v = Viewer { help, fonts, pictures: HashMap::new(), history: Vec::new(), current: first, page: Page::default(), scroll: 0, popup: None, width, height };
+    let mut v = Viewer { help, dir: if near.as_os_str().is_empty() { ".".into() } else { near.clone() }, fonts, pictures: HashMap::new(), history: Vec::new(), current: first, page: Page::default(), scroll: 0, popup: None, width, height };
     v.lay();
     if let Some(out) = png_out {
         v.scroll_by(scroll);
