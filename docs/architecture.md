@@ -126,3 +126,32 @@ COLORBLT of GVWMAIN is not ported, and Pilot runs the same in either mode.
 every 15 s), `GVWIN_KEEP_PCL`, `WINHELP_DEBUG`; in crates/mesa/tests/germ_agents.rs
 `GVWIN_SAMPLE`, `GVWIN_UNTIL_MP`, `GVWIN_RING_FROM`. MP 0915 means Pilot gave up and waits for
 a remote debugger.
+
+## Differences from GVWin still open
+What GVWin 2.2 does that the port does not, found by going through GVWMAIN's string table,
+its Windows calls and the companion programs:
+* **Ethernet agent** (GVWMAIN ethagent.c with EVD.386 over NDIS or ODI; `[Network]
+  Network_Type`, `/l=net`): the port's network agent is a stub, so there is no XNS
+  networking (file, print and mail servers, Clearinghouse, booting the Installer from the net).
+* **Floppy agent** (fpyagent.c, GVWMAIN 0x584c/0x5968/0x5a34: drive geometry from the BIOS,
+  `[Floppy] BootDrive`, `/l=floppy`): the port reports the drive as not ready.
+* **PostScript printing** (PSLINK.EXE, stream server 0x66 "IP2PS Link": the Interpress master
+  is converted to PostScript by IP2PS.DLL with the IPproc.ps prolog and printed on the Windows
+  printer; `[PSPrint] Banner`): not implemented; printing works through the LaserJet path.
+* **LP Windows printing** (GDIPRT.EXE, Windows printer drivers with the Xerox TrueType fonts):
+  not implemented.
+* **Document conversion** (MSLINK.EXE, stream server 0x67, with the Mastersoft W4W filter
+  DLLs): not implemented.
+* **Database access** (DBA.EXE over ODBC; its `[AutoRun]` line is commented out in a default
+  GVWIN.INI): not implemented.
+* **GlobalView Quick Tour** (TBOOK.EXE gvwinqt.tbk, a ToolBook book): the help service runs
+  `[Tutorial] TutorialCmdLine`, which only works where that program can run.
+* **Dragging icons out of GlobalView** onto host windows (DRAGDROP request 6, record 7,
+  request 8): refused; dropping host files onto GlobalView works.
+* **Scroll bars** when the window is smaller than the workspace (GVWMAIN 0x13bf4): the port's
+  window always has the workspace's size (`--scale` enlarges it).
+* **The boot-option dialog** GVWMAIN shows without `/l=` ("Boot GVWin from Rigid Disk / Boot
+  Installer from Floppy / from Network"): the port boots from the disk (the GlobalView icon's
+  command line was `gvwin.exe /l=disk`).
+* The Control menu's Help and Terminate items exist on Windows only (X11 and macOS windows have
+  no such menu; Terminate follows from closing the window when GlobalView does not answer).
