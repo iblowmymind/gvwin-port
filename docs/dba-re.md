@@ -72,15 +72,34 @@ the name (0xac0); +0 = 6, the record length in context +0x304 (0xa without colum
 | 8 | TIME |
 | 9 | DATE, TIMESTAMP |
 
-### 7 bind (0x2068), 8 / 10 fetch (0x2526 / 0x2812), 9 close (0x26e0)
-Bind: each column gets a buffer (GlobalAlloc, col+0x12 handle, col+0x18 pointer) of col+0x14
-bytes (6 for DATE / TIME, 16 for TIMESTAMP, else from the precision) and SQLBindCol with the
-length / indicator at col+0xe; reply 10 bytes starting with 7.
-Fetch: SQLFetch; reply 8 bytes starting with 8 (100 = no more rows ends the query and frees
-the column table). With a row (0x2812), each column is written after a length word: NULL
-(indicator -1) specially; by SQL type (table 0x2ba6, type + 1): DATE / TIME / TIMESTAMP as text
-(0x2ee0, formats "11-Nov-11 00:00:00" with %02d fields), binary types copied (col+0x14 bytes),
-everything else as a NUL-terminated string.
+### 7 bind (0x2068), 8 start (0x2526), 10 next value (0x2812), 9 close (0x26e0)
+* 7: {column count (+0x2ee), then a display length per column}. Each column gets a buffer
+  (col+0x12 handle, col+0x18 pointer) of col+0x14 bytes (6 for DATE / TIME, 16 for TIMESTAMP,
+  else from the precision) and SQLBindCol with the length / indicator at col+0xe. Reply
+  {7, 0, 0, error (no columns), count}.
+* 8: {row limit} (+0x2f6). SQLFetch of the first row: none (100) frees the columns; an
+  error is reported. Rows sent (+0x2f4) and the column (+0x2f2) start at 0. Reply {8, warning,
+  error, row found}.
+* 10: one column value per request. When every column of the row was sent: the row limit
+  reached (rows == limit - 1) ends with {0xa, warning, 0x1cb2, rows}; else SQLFetch the next
+  row (no more: {0xa, warning, 0x1cb2, rows} and the columns freed; error: {0xa, warning, 1,
+  0}). A value: {0xa, warning, 0, 1, length} then the value (length 0 for NULL), by SQL type
+  (table 0x2ba6, type + 1): DATE / TIME / TIMESTAMP as text (0x2ee0); CHAR, VARCHAR and
+  LONGVARCHAR through the ANSI -> XCCS table 0xac0 at their bound length; binary types copied
+  (col+0x14 bytes); everything else as its text (strcpy, the NUL not sent).
+* The column descriptions of command 6 are {type, precision, name length} and the name, not
+  padded: the name goes through 0xac0 too; its length word becomes the converted length but
+  the next column follows the original length.
+* 0xac0 is the same ANSI -> XCCS table as PCFILACC's (src/hostsvc/xccs.rs): accented letters
+  as an accent byte and the letter, ß 0xfb, æ 0xf1, ÷ 0xb8, Æ 0xe1, a few symbols as
+  character-set shifts (0xff 0xef nn 0xff 0x00); it stops at a NUL.
+
+### 4 execute (0x3ade), 5 prepare (0x3cf6)
+* 4: {autocommit, commit flag, text length, text} (the text at +10). SQLSetConnectOption
+  (SQL_AUTOCOMMIT, +4), SQLExecDirect(text, SQL_NTS). A return other than SQL_SUCCESS is
+  committed (SQLTransact) when the flag is 1, else reported (1: warning, else error). Reply
+  {4, warning, error, 1}. GlobalView closes a session with `COMMIT WORK`, flag 1.
+* 5: {-, parameter count (+0x2ee), text length, text, parameter records from +0xc + length}.
 
 ### Dates and times (0x2ee0)
 DATE `DD-Mon-YY` (%02d day, English month abbreviation, %02d year), TIME `HH:MM:SS`,
@@ -89,21 +108,24 @@ TIMESTAMP `DD-Mon-YY HH:MM:SS`; anything else "Unknown date/time format".
 the other non-date types as NUL-terminated strings.)
 
 ### Other replies
-8-byte records {command, status, ...}: 4 execute {4, status, status, 1} after SQLExecDirect and
-SQLTransact (commit); 5 prepare {5, status, -, status} (parameters bound with
-SQLBindParameter); 9 close {9, status, status, 1}; 11 execute prepared {0xb, status, status,
-status}; 2 disconnect {0x4d2, 0, 0, 0}.
+5 prepare {5, status, -, status} (parameters bound with SQLBindParameter); 9 close {9, status,
+status, 1}; 11 execute prepared {0xb, status, status, status}; 2 disconnect {0x4d2, 0, 0, 0}.
+GlobalView sends the connection string as `DSN=<Database Name>;` (with the logon name and
+password when given): the icon's Database Name is an ODBC data source name.
 
 ### Reply headers (exact)
 * 6 query: {6, column count, warning (SQL_SUCCESS_WITH_INFO), error, column count} then the
   columns; length 10 + columns (10 on error).
-* 10 row: {0xa, warning, status (0 row, 1 error, 0x1cb2 no more rows), row number, data length}
-  then, per column, a length word and the value (0 for NULL); length 10 + data.
+* 10 value: {0xa, warning, status (0 value, 1 error, 0x1cb2 no more rows), row field, value
+  length} then one column's value; length 10 + value.
 
 ## Port
 `src/hostsvc/dba.rs` serves 0x70 with ODBC 3 entry points of the host's driver manager,
 loaded when GlobalView connects (odbc32.dll; libodbc.so.2 / libiodbc). The connection string
 is passed to SQLDriverConnect without prompting (no driver dialogs); errors DBA showed in a
-message box are printed. Values are read as text (SQL_C_CHAR) and dates and times as
-SQL_C_TYPE_TIMESTAMP, formatted as DBA did. Not yet decoded: the parameter records of
+message box are printed. Values are read as text (SQL_C_CHAR; character columns through the
+ANSI -> XCCS table), binary as bytes, dates and times as SQL_C_TYPE_TIMESTAMP, formatted as DBA
+did. Checked from GlobalView with SQLite through unixODBC: a Database Access icon (Database
+Name = the DSN) connects, Retrieve Data lists the tables and columns, Start retrieves the rows
+into a table document, Close commits and disconnects. Not yet decoded: the parameter records of
 command 5 (the port prepares the statement without parameters).
