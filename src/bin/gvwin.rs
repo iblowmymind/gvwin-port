@@ -692,6 +692,9 @@ fn run_window(
     // files dropped from the host desktop (DRAGDROP's WM_DROPFILES)
     let mut host_drop = gvwin::frontend::hostdrop::HostDrop::new(win.get_window_handle() as u64);
     let drop_drives = drives(cfg);
+    // other Windows programs' DDE transactions (GVDDE's "CUSPDDE" service)
+    let mut host_dde = gvwin::frontend::hostdde::HostDde::new();
+    let mut dde_running: Option<Rc<RefCell<hostsvc::dde::Outcome>>> = None;
     let mut scaled = Vec::new();
     let mut toggled = std::collections::HashSet::new();
     let mut buttons = [false; 3];
@@ -721,6 +724,23 @@ fn run_window(
             break;
         }
         flush_print_jobs(cfg, shared);
+        if let Some(dde) = host_dde.as_mut() {
+            if let Some(res) = &dde_running {
+                let r = res.borrow().clone();
+                if r.done {
+                    dde.answer(r.status, r.data);
+                    dde_running = None;
+                }
+            } else if let Some((kind, topic, item, data)) = dde.take_request() {
+                match hostsvc::dde::Transaction::new(kind, &topic, &item, &data) {
+                    Some((t, res)) => {
+                        agents(m).stream.create(hostsvc::dde::SERVER, Box::new(t));
+                        dde_running = Some(res);
+                    }
+                    None => dde.answer(1, Vec::new()),
+                }
+            }
+        }
         if dialog.is_none() {
             let acts: Vec<WinAction> = std::mem::take(&mut shared.borrow().win.borrow_mut().actions);
             for a in acts {

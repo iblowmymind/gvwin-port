@@ -1,5 +1,6 @@
 pub mod config;
 pub mod display;
+pub mod hostdde;
 pub mod hostdrop;
 pub mod hostprint;
 pub mod ini;
