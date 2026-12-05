@@ -140,8 +140,6 @@ its Windows calls and the companion programs:
   printer; `[PSPrint] Banner`): not implemented; printing works through the LaserJet path.
 * **LP Windows printing** (GDIPRT.EXE, Windows printer drivers with the Xerox TrueType fonts):
   not implemented.
-* **Database access** (DBA.EXE over ODBC; its `[AutoRun]` line is commented out in a default
-  GVWIN.INI): not implemented.
 * **GlobalView Quick Tour** (TBOOK.EXE gvwinqt.tbk, a ToolBook book): the help service runs
   `[Tutorial] TutorialCmdLine`, which only works where that program can run.
 * **Dragging icons out of GlobalView** onto host windows (DRAGDROP request 6, record 7,

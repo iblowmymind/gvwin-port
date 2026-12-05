@@ -204,6 +204,7 @@ impl Host for FrontHost {
             hostsvc::dragdrop::SERVER => Some(Box::new(hostsvc::dragdrop::DragDropService::new(self.0.borrow().drag.clone()))),
             hostsvc::server::INSTALL => Some(Box::new(hostsvc::install::InstallService::new(self.2.clone(), &self.3.dir, self.3.file.clone()))),
             hostsvc::admin::BOOT_SERVER => self.0.borrow_mut().boot_file.take().map(|f| Box::new(hostsvc::admin::BootStream::new(f)) as Box<dyn StreamService>),
+            hostsvc::dba::SERVER => Some(Box::new(hostsvc::dba::Dba::default())),
             hostsvc::mslink::SERVER => Some(Box::new(hostsvc::mslink::MsLink::new(self.1.gvwin_dir.clone()))),
             hostsvc::server::HELP => Some(Box::new(HelpService::new(
                 self.1.help_file.clone(),

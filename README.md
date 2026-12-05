@@ -73,6 +73,8 @@ GVWIN.INI is read like GVWin did (`[Window] WorkspaceWidth/Height`, `[Display] M
   docs/network.md).
 * Document conversion (MSLINK): GlobalView's file conversions run the original Word-For-Word
   filter DLLs from the CD in a built-in 16-bit Windows machine (crates/win16).
+* Database access (DBA): GlobalView's database queries go to the host's ODBC data sources
+  (odbc32 on Windows, unixODBC or iODBC elsewhere); docs/dba-re.md.
 * `/l=disk|net|stream` and `/s=SWITCHES` work as on GVWMAIN's command line.
 * Exit with Quick Restart (confirm the caution with YES) saves the machine to `OUTLOAD` in the
   GVWin directory; the next start resumes from it, as GVWMAIN did.

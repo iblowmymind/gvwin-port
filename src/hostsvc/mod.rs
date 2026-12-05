@@ -3,6 +3,7 @@
 //! here they are [`mesa::agents::StreamService`] objects created by the front end's host.
 pub mod admin;
 pub mod cutpaste;
+pub mod dba;
 pub mod dde;
 pub mod dospath;
 pub mod dragdrop;

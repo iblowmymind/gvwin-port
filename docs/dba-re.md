@@ -99,3 +99,11 @@ status}; 2 disconnect {0x4d2, 0, 0, 0}.
   columns; length 10 + columns (10 on error).
 * 10 row: {0xa, warning, status (0 row, 1 error, 0x1cb2 no more rows), row number, data length}
   then, per column, a length word and the value (0 for NULL); length 10 + data.
+
+## Port
+`src/hostsvc/dba.rs` serves 0x70 with ODBC 3 entry points of the host's driver manager,
+loaded when GlobalView connects (odbc32.dll; libodbc.so.2 / libiodbc). The connection string
+is passed to SQLDriverConnect without prompting (no driver dialogs); errors DBA showed in a
+message box are printed. Values are read as text (SQL_C_CHAR) and dates and times as
+SQL_C_TYPE_TIMESTAMP, formatted as DBA did. Not yet decoded: the parameter records of
+command 5 (the port prepares the statement without parameters).
