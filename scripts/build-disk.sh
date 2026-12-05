@@ -35,7 +35,10 @@ fi
 # Printer fonts go in in batches of 25: each batch is cataloged by one post-install run (log
 # on, Font Loader > Save Font Directory, log off). Logging off with the whole set at once never
 # finishes processing the contour fonts; batches of up to ~28 do.
-"$here/target/release/gvbuild" --cd "$cd21" --work "$out/.work" --list-printer-fonts > "$out/.work/fonts.txt"
+# The Chinese and Japanese printer fonts (CHIN*, JPN*) are left out: GlobalView stalls while
+# processing them at logoff (install them by hand from the CD if needed).
+"$here/target/release/gvbuild" --cd "$cd21" --work "$out/.work" --list-printer-fonts \
+  | grep -v -E '^(CHIN|JPN)' > "$out/.work/fonts.txt"
 rm -f "${out:?}"/.work/fontbatch.*
 split -l 25 "$out/.work/fonts.txt" "$out/.work/fontbatch."
 n=0

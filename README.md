@@ -22,7 +22,8 @@ downloads the two CD images from bitsavers (or takes them as arguments:
 2. the printer fonts of the CD go in 25 at a time: `gvbuild --add-fonts` puts a batch on the
    disk, then `gvwin` runs GlobalView unattended (scripts/postinstall.gvs): logs on, catalogs
    the batch in the Font Loader (Save Font Directory) and logs off with Exit. (Cataloging all
-   of them in one logoff never finishes; batches do.) The result is `GVWIN001.DSK`, ready to
+   of them in one logoff never finishes; batches do.) The Chinese and Japanese printer fonts
+   are left out: GlobalView stalls processing them at logoff. The result is `GVWIN001.DSK`, ready to
    boot. The GVWIN.INI it writes asks for 16 MB of real memory (`nRealPages=32768`,
    `gvbuild --real-pages N`; Setup offered this in Advanced Config): with GVWin's default 4 MB,
    processing the Chinese/Japanese printer fonts can deadlock Pilot's paging.
