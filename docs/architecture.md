@@ -35,6 +35,9 @@ and the Launcher are further companions started from the `[AutoRun]` section of 
                      nativins.rs; docs/nativins-re.md); the dynamic disk container GVWDSK
                      (page.rs).
 * `crates/pcl2pdf` – LaserJet PCL (Xerox soft fonts, raster graphics, rules) to PDF.
+* `crates/win16`   – a 16-bit Windows machine (286 CPU with the 386 operand-size extensions,
+                     x87 FPU, NE loader, KERNEL / USER / GDI / KEYBOARD functions, DOS INT 21h)
+                     that runs the Word-For-Word document filter DLLs for the MSLINK service.
 * `crates/winhelp` – WinHelp 3.x reader (topics, phrases, links, contexts, keywords, fonts,
                      bitmaps, metafile screen shots).
 * root crate:
@@ -137,8 +140,6 @@ its Windows calls and the companion programs:
   printer; `[PSPrint] Banner`): not implemented; printing works through the LaserJet path.
 * **LP Windows printing** (GDIPRT.EXE, Windows printer drivers with the Xerox TrueType fonts):
   not implemented.
-* **Document conversion** (MSLINK.EXE, stream server 0x67, with the Mastersoft W4W filter
-  DLLs): not implemented.
 * **Database access** (DBA.EXE over ODBC; its `[AutoRun]` line is commented out in a default
   GVWIN.INI): not implemented.
 * **GlobalView Quick Tour** (TBOOK.EXE gvwinqt.tbk, a ToolBook book): the help service runs

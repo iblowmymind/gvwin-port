@@ -9,6 +9,7 @@ pub mod dragdrop;
 pub mod help;
 pub mod install;
 pub mod launcher;
+pub mod mslink;
 pub mod pcfile;
 pub mod window;
 pub mod xccs;

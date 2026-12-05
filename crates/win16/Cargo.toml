@@ -1,0 +1,8 @@
+[package]
+name = "win16"
+version = "0.1.0"
+edition = "2021"
+description = "Runs 16-bit Windows DLLs (the Word-For-Word document filters GVWin's MSLINK used): a 286 CPU with an x87 FPU, an NE loader and the KERNEL/USER/GDI/DOS services they call"
+license = "BSD-3-Clause"
+
+[dependencies]

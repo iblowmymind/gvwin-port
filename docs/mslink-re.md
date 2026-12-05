@@ -60,3 +60,14 @@ Exports: W4WF / W4WT (ordinal 1), FILTERRUN, WFWFROM / WFWTO, ... Imports: KERNE
 (Global*, Local*), files (_lopen, _lread, _lwrite, _llseek, _lclose, _lcreat, DOS3Call),
 Catch/Throw, LoadLibrary/GetProcAddress, USER LoadString, KEYBOARD GetKBCodePage; the WinWord
 filters also GDI CreateFont / GetCharWidth / SelectObject with USER GetDC.
+
+## Port
+`src/hostsvc/mslink.rs` serves 0x67 with the same requests and replies; the filters (copied
+by gvbuild next to the disk as `W4W*.DLL` and `AUTOREC.DLL`, as Setup installed them) run in
+`crates/win16`, with a scratch directory as drive C: holding w4wSrc / w4wInt / w4wTar. The
+machine loads the NE DLLs (relocations, imports as API thunks, exports' `mov ax, ds` prologue
+patched to the data selector as Windows' loader did), runs their initialization and calls
+the entry points; their local heaps live inside their data segments as in Windows (the C
+runtime copies its data segment, heap included, into a new global block). Checked with the
+real filters: ASCII -> intermediate -> Word for Windows 6.0 (W4W49T, an OLE2 .doc),
+recognized by AUTOREC as format 49, read back with W4W49F and W4W01T to the same text.

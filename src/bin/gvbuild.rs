@@ -451,6 +451,25 @@ fn run(o: Opts) -> Result<(), String> {
             std::fs::copy(&src, run_dir.join(target)).map_err(|e| format!("{target}: {e}"))?;
         }
     }
+    // the Word-For-Word document filters MSLINK (document conversion) loads
+    let mut nfilters = 0;
+    for d in &sources {
+        let Ok(rd) = std::fs::read_dir(d) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_ascii_uppercase();
+            let Some((stem, ext)) = name.rsplit_once('.') else { continue };
+            if !((stem.starts_with("W4W") || stem == "AUTOREC") && (ext == "DLL" || ext == "DL_")) {
+                continue;
+            }
+            let data = std::fs::read(e.path()).map_err(|e| e.to_string())?;
+            let data = gvwin::szdd::expand(&data).unwrap_or(data);
+            std::fs::write(run_dir.join(format!("{stem}.DLL")), data).map_err(|e| e.to_string())?;
+            nfilters += 1;
+        }
+    }
+    if nfilters > 0 {
+        eprintln!("{nfilters} document filters -> {}", run_dir.display());
+    }
     // the Xerox TrueType fonts (Windows side of GVWin: the help viewer draws with them)
     let fonts_dir = run_dir.join("FONTS");
     let mut nfonts = 0;

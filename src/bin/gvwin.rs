@@ -158,6 +158,8 @@ struct HelpConfig {
     help_file: std::path::PathBuf,
     sysmsg_file: std::path::PathBuf,
     tutorial: String,
+    /// the GVWin directory (the document filters are there)
+    gvwin_dir: std::path::PathBuf,
 }
 
 /// Carry out a request of the on-line help service: the help viewer is our own `gvhelp`
@@ -202,6 +204,7 @@ impl Host for FrontHost {
             hostsvc::dragdrop::SERVER => Some(Box::new(hostsvc::dragdrop::DragDropService::new(self.0.borrow().drag.clone()))),
             hostsvc::server::INSTALL => Some(Box::new(hostsvc::install::InstallService::new(self.2.clone(), &self.3.dir, self.3.file.clone()))),
             hostsvc::admin::BOOT_SERVER => self.0.borrow_mut().boot_file.take().map(|f| Box::new(hostsvc::admin::BootStream::new(f)) as Box<dyn StreamService>),
+            hostsvc::mslink::SERVER => Some(Box::new(hostsvc::mslink::MsLink::new(self.1.gvwin_dir.clone()))),
             hostsvc::server::HELP => Some(Box::new(HelpService::new(
                 self.1.help_file.clone(),
                 self.1.sysmsg_file.clone(),
@@ -517,6 +520,7 @@ fn run(cfg: Config) -> Result<(), String> {
         help_file: cfg.help_file.clone(),
         sysmsg_file: cfg.help_sysmsg_file.clone(),
         tutorial: cfg.ini.get("Tutorial", "TutorialCmdLine").unwrap_or_default().to_string(),
+        gvwin_dir: cfg.gvwin_dir.clone(),
     }, drives(&cfg), InstallConfig {
         // GVWADMIN / the installer path start INSTALAG with /p=<GVWin directory>
         dir: if admin_task.is_some() || cfg.boot_from == "stream" {

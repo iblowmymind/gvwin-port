@@ -71,6 +71,8 @@ GVWIN.INI is read like GVWin did (`[Window] WorkspaceWidth/Height`, `[Display] M
 * Network: the Ethernet agent attaches to Dodo's NetHub (XNS servers, other emulators) or to a
   real interface through Npcap / libpcap (`[Network] Network_Type=NetHub|PCap`,
   docs/network.md).
+* Document conversion (MSLINK): GlobalView's file conversions run the original Word-For-Word
+  filter DLLs from the CD in a built-in 16-bit Windows machine (crates/win16).
 * `/l=disk|net|stream` and `/s=SWITCHES` work as on GVWMAIN's command line.
 * Exit with Quick Restart (confirm the caution with YES) saves the machine to `OUTLOAD` in the
   GVWin directory; the next start resumes from it, as GVWMAIN did.
