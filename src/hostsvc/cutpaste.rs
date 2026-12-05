@@ -30,13 +30,26 @@ pub trait Clipboard {
 /// Windows formats CUTPASTE exchanged.
 pub struct HostClipboard;
 
-fn open() -> Result<arboard::Clipboard, u32> {
-    arboard::Clipboard::new().map_err(|_| 7)
+thread_local! {
+    /// One clipboard connection for the life of the program: on X11 and Wayland the data put
+    /// on the clipboard is served by this object, so it must outlive the request.
+    static CLIPBOARD: std::cell::RefCell<Option<arboard::Clipboard>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` on the host clipboard; 7 (cannot open the clipboard) if there is none.
+fn with<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, u32>) -> Result<T, u32> {
+    CLIPBOARD.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_none() {
+            *c = Some(arboard::Clipboard::new().map_err(|_| 7u32)?);
+        }
+        f(c.as_mut().unwrap())
+    })
 }
 
 impl Clipboard for HostClipboard {
     fn get_text(&mut self) -> Result<Vec<u8>, u32> {
-        let t = open()?.get_text().map_err(|_| 6u32)?;
+        let t = with(|c| c.get_text().map_err(|_| 6u32))?;
         let t = t.replace("\r\n", "\n").replace('\n', "\r\n");
         Ok(winhelp::to_ansi(&t))
     }
@@ -45,10 +58,10 @@ impl Clipboard for HostClipboard {
         if !cfg!(windows) {
             t = t.replace("\r\n", "\n");
         }
-        open()?.set_text(t).map_err(|_| 1u32)
+        with(|c| c.set_text(t).map_err(|_| 1u32))
     }
     fn get_dib(&mut self) -> Result<Vec<u8>, u32> {
-        let img = open()?.get_image().map_err(|_| 6u32)?;
+        let img = with(|c| c.get_image().map_err(|_| 6u32))?;
         let (w, h) = (img.width, img.height);
         if w == 0 || h == 0 || w > 0x705f || h > 0x705f {
             return Err(4);
@@ -64,9 +77,7 @@ impl Clipboard for HostClipboard {
         for &c in &p.pixels {
             bytes.extend_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]);
         }
-        open()?
-            .set_image(arboard::ImageData { width: p.width, height: p.height, bytes: bytes.into() })
-            .map_err(|_| 1u32)
+        with(|c| c.set_image(arboard::ImageData { width: p.width, height: p.height, bytes: bytes.into() }).map_err(|_| 1u32))
     }
 }
 
