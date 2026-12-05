@@ -167,6 +167,27 @@ impl Machine {
                         self.mem.peek(crate::consts::PDA).unwrap_or(0),
                         self.wdc
                     );
+                    let pda = crate::consts::PDA;
+                    let count = self.mem.peek(pda + 1).unwrap_or(0) as u32;
+                    eprintln!("PDA ready {:#06x} count {} state {:04x?} wp {:#06x} ptc {}", self.mem.peek(pda).unwrap_or(0), count,
+                        (0..8).map(|i| self.mem.peek(pda + 8 + i).unwrap_or(0)).collect::<Vec<_>>(), self.wp, self.ptc);
+                    for i in 0..count {
+                        let a = pda + (8 + i) * 8;
+                        let w: Vec<u16> = (0..4).map(|k| self.mem.peek(a + k).unwrap_or(0)).collect();
+                        if w != [0, 0, 0, 0] {
+                            eprintln!("PSB {} link {:04x} (pri {} next {} {}{}{}) flags {:04x} (cleanup {} {}{}) context {:04x} timeout {}",
+                                8 + i, w[0], w[0] >> 13, (w[0] >> 3) & 0x3ff,
+                                if w[0] & 1 != 0 { "preempted " } else { "" }, if w[0] & 2 != 0 { "permanent " } else { "" }, if w[0] & 4 != 0 { "failed" } else { "" },
+                                w[1], (w[1] >> 3) & 0x3ff, if w[1] & 2 != 0 { "waiting " } else { "" }, if w[1] & 1 != 0 { "abort" } else { "" },
+                                w[2], w[3]);
+                        }
+                    }
+                    for lvl in 0..16u32 {
+                        let c = self.mem.peek(pda + 16 + lvl * 2).unwrap_or(0);
+                        if c != 0 {
+                            eprintln!("interrupt level {lvl} condition {c:#06x}");
+                        }
+                    }
                     if let Some(r) = self.ring.as_mut() {
                         r.dumped = true;
                         r.dump();
