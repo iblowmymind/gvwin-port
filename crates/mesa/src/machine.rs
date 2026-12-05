@@ -115,10 +115,12 @@ pub struct Machine {
     /// GVWIN_CHECK_READY: verify after control transfers that the running process is on the
     /// ready queue; report (and dump the ring) the first time it is not
     pub check_ready: bool,
+    /// WDC at the start of the current instruction (a fault restarts the instruction)
+    pub saved_wdc: u16,
 }
 
 pub struct Ring {
-    pub entries: Vec<(u64, u16, u16, u32, u16, u32)>,
+    pub entries: Vec<(u64, u16, u16, u32, u16, u32, u16)>,
     pub pos: usize,
     pub dumped: bool,
 }
@@ -130,12 +132,12 @@ impl Ring {
         let n = self.entries.len();
         let mut last = (u16::MAX, u16::MAX);
         for i in 0..n {
-            let (insn, psb, gfi, cb, pc, bytes) = self.entries[(self.pos + i) % n];
+            let (insn, psb, gfi, cb, pc, bytes, wdc) = self.entries[(self.pos + i) % n];
             if insn == 0 {
                 continue;
             }
-            if i + 3000 >= n || (psb, gfi) != last {
-                eprintln!("R {insn} psb={psb} gfi={gfi:#x} cb={cb:#x} pc={pc:#x} code={bytes:08x}");
+            if i + 3000 >= n || (psb, gfi) != last || (i > 0 && self.entries[(self.pos + i - 1) % n].6 != wdc) {
+                eprintln!("R {insn} psb={psb} gfi={gfi:#x} cb={cb:#x} pc={pc:#x} code={bytes:08x} wdc={wdc}");
             }
             last = (psb, gfi);
         }
@@ -178,8 +180,9 @@ impl Machine {
             it_base: std::time::Instant::now(),
             last_tick: std::time::Instant::now(),
             check_ready: std::env::var_os("GVWIN_CHECK_READY").is_some(),
+            saved_wdc: 1,
             ring: std::env::var("GVWIN_RING").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).map(|n| Ring {
-                entries: vec![(0, 0, 0, 0, 0, 0); n],
+                entries: vec![(0, 0, 0, 0, 0, 0, 0); n],
                 pos: 0,
                 dumped: false,
             }),
@@ -378,6 +381,17 @@ impl Machine {
     }
 
     pub fn fault(&mut self, fi: u32, params: &[u16]) -> Ex {
+        if self.wdc != self.saved_wdc && std::env::var_os("GVWIN_TRACE_MP").is_some() {
+            eprintln!(
+                "FAULT {fi} restarts an instruction that changed WDC {} -> {} (insn {}, psb {}, gfi {:#x}, pc {:#x})",
+                self.saved_wdc,
+                self.wdc,
+                self.insns,
+                self.psb >> 3,
+                self.gfi,
+                self.saved_pc
+            );
+        }
         let r: R<()> = (|| {
             let faulted = self.psb;
             let queue = PDA + 0x30 + fi * 2;

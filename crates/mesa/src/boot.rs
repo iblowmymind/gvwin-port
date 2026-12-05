@@ -115,12 +115,13 @@ impl Machine {
             if self.running {
                 self.saved_pc = self.pc;
                 self.saved_sp = self.sp;
+                self.saved_wdc = self.wdc;
                 if self.ring.is_some() {
                     let (cb, pc) = (self.cb, self.pc);
                     let w = self.mem.peek(cb + (pc as u32 >> 1)).unwrap_or(0) as u32;
                     let w2 = self.mem.peek(cb + (pc as u32 >> 1) + 1).unwrap_or(0) as u32;
                     let bytes = if pc & 1 == 0 { w << 16 | w2 } else { (w << 24) | (w2 << 8) };
-                    let e = (self.insns, self.psb >> 3, self.gfi, cb, pc, bytes);
+                    let e = (self.insns, self.psb >> 3, self.gfi, cb, pc, bytes, self.wdc);
                     let r = self.ring.as_mut().unwrap();
                     let n = r.entries.len();
                     r.entries[r.pos] = e;
@@ -158,12 +159,13 @@ impl Machine {
                 if self.check_ready && self.running && self.psb_index() != 0 && !self.running_is_ready() {
                     self.check_ready = false;
                     eprintln!(
-                        "CHECK: running PSB {} is not on the ready queue (insn {}, gfi {:#x}, pc {:#x}, ready word {:#06x})",
+                        "CHECK: running PSB {} is not on the ready queue (insn {}, gfi {:#x}, pc {:#x}, ready word {:#06x}, wdc {})",
                         self.psb_index(),
                         self.insns,
                         self.gfi,
                         self.pc,
-                        self.mem.peek(crate::consts::PDA).unwrap_or(0)
+                        self.mem.peek(crate::consts::PDA).unwrap_or(0),
+                        self.wdc
                     );
                     if let Some(r) = self.ring.as_mut() {
                         r.dumped = true;
