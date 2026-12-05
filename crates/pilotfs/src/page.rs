@@ -46,6 +46,9 @@ impl PageStore for RawDisk {
         self.file.read_exact(buf)
     }
     fn write_page(&mut self, n: u64, buf: &[u8; PAGE]) -> io::Result<()> {
+        if n >= self.pages {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "page beyond the end of the disk"));
+        }
         self.file.seek(SeekFrom::Start(n * PAGE as u64))?;
         self.file.write_all(buf)
     }

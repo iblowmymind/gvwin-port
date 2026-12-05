@@ -137,13 +137,16 @@ impl StreamService for CutPasteService {
                     Err(s) => short(5, s),
                 }
             }
+            // put (0x12c8): a request without data (under 0x15 bytes) -> 1; only CF_TEXT and
+            // CF_DIB are accepted, anything else (CF_DIB 8 included) -> 5
+            6 if r.len() < 0x15 => short(7, 1),
             6 => {
                 let format = le32(r, 0xc);
                 let n = le32(r, 0x10) as usize;
                 let data = &r[0x14.min(r.len())..(0x14 + n).min(r.len())];
                 let res = match format {
                     1 => self.clip.set_text(data),
-                    2 | 8 => self.clip.set_dib(data),
+                    2 => self.clip.set_dib(data),
                     _ => Err(5),
                 };
                 short(7, res.err().unwrap_or(0))

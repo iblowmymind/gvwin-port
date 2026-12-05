@@ -17,8 +17,10 @@
 //! * 0xe terminate (as 5/4) -> {0xf, 0xc, 0}
 //! * other -> {8, 0xc, 2}; a request shorter than 12 bytes -> {8, 0xc, 1}
 //!
-//! Notifications to Pilot: the window's close box -> {4, 0xc, 0} (GlobalView shows its Logoff
-//! option sheet); a size change -> {6, 0x10, 0, 3 maximized / 0 minimized / 1 restored}.
+//! Notifications to Pilot, each on a new stream to server 0x6a and only while no connection
+//! is open (otherwise WNDCTRL drops them): the window's close box -> {4, 0xc, 0} (GlobalView
+//! shows its Logoff option sheet); a size change -> {6, 0x10, 0, 3 maximized / 0 minimized /
+//! 1 restored}.
 use super::le32;
 use mesa::agents::StreamService;
 use std::cell::RefCell;
@@ -53,6 +55,7 @@ pub const TERMINATE_CAPTION: &str = "GVWin Terminate Warning";
 #[derive(Default)]
 pub struct WinCtl {
     pub state: WinState,
+    /// notifications waiting for their own stream to server 0x6a (see `notify`)
     pub notes: VecDeque<Vec<u8>>,
     pub actions: Vec<WinAction>,
     /// open service connections
@@ -68,10 +71,19 @@ fn rec(code: u32, len: u32, status: u32, value: Option<u32>) -> Vec<u8> {
 }
 
 impl WinCtl {
-    /// The user closed the window: ask GlobalView (its Logoff option sheet).
-    pub fn close_request(&mut self) {
-        self.notes.push_back(rec(4, 0xc, 0, None));
+    /// WNDCTRL's message hook (0x254) tells Pilot only while no connection is open: it then
+    /// creates a stream to server 0x6a for the notification. With a connection open the
+    /// message is dropped.
+    fn notify(&mut self, r: Vec<u8>) {
+        if self.connections == 0 {
+            self.notes.push_back(r);
+        }
     }
+    /// The user closed the window: ask GlobalView (its Logoff option sheet), WM_CLOSE -> 0x3ea.
+    pub fn close_request(&mut self) {
+        self.notify(rec(4, 0xc, 0, None));
+    }
+    /// The window was minimized, restored or maximized (WM_SIZE -> 0x464).
     pub fn size_changed(&mut self, s: WinState) {
         if s != self.state {
             self.state = s;
@@ -80,20 +92,29 @@ impl WinCtl {
                 WinState::Minimized => 0,
                 WinState::Normal => 1,
             };
-            self.notes.push_back(rec(6, 0x10, 0, Some(v)));
+            self.notify(rec(6, 0x10, 0, Some(v)));
         }
+    }
+    /// The next notification and the service of its 0x6a stream (the front end creates it).
+    pub fn take_notification(ctl: &Rc<RefCell<WinCtl>>) -> Option<WindowService> {
+        let note = ctl.borrow_mut().notes.pop_front()?;
+        let mut s = WindowService::new(ctl.clone());
+        s.note = Some(note);
+        Some(s)
     }
 }
 
 pub struct WindowService {
     ctl: Rc<RefCell<WinCtl>>,
+    /// the notification this (PC-created, server 0x6a) stream carries
+    note: Option<Vec<u8>>,
     done: bool,
 }
 
 impl WindowService {
     pub fn new(ctl: Rc<RefCell<WinCtl>>) -> Self {
         ctl.borrow_mut().connections += 1;
-        WindowService { ctl, done: false }
+        WindowService { ctl, note: None, done: false }
     }
 }
 
@@ -166,7 +187,7 @@ impl StreamService for WindowService {
         vec![out]
     }
     fn poll(&mut self) -> Vec<Vec<u8>> {
-        self.ctl.borrow_mut().notes.drain(..).collect()
+        self.note.take().into_iter().collect()
     }
     fn finished(&self) -> bool {
         self.done
@@ -188,9 +209,17 @@ mod tests {
         assert_eq!(s.receive(&req(&[0xc, 0x10, 0, 0]), None), vec![rec(0xd, 0x10, 0, Some(1))]);
         assert_eq!(s.receive(&req(&[6, 0x10, 0, 0]), None), vec![rec(7, 0xc, 0, None)]);
         assert_eq!(ctl.borrow().actions, vec![WinAction::SetState(WinState::Minimized)]);
+        // while a connection is open, notifications are dropped
         ctl.borrow_mut().close_request();
-        assert_eq!(s.poll(), vec![rec(4, 0xc, 0, None)]);
+        assert!(s.poll().is_empty() && ctl.borrow().notes.is_empty());
         drop(s);
         assert_eq!(ctl.borrow().connections, 0);
+        // without one, each goes out on a new 0x6a stream
+        ctl.borrow_mut().close_request();
+        let mut n = WinCtl::take_notification(&ctl).unwrap();
+        assert_eq!(n.poll(), vec![rec(4, 0xc, 0, None)]);
+        assert!(n.poll().is_empty());
+        assert_eq!(n.receive(&req(&[5, 0xc, 0, 0]), None), vec![rec(8, 0xc, 0, None)]);
+        assert!(WinCtl::take_notification(&ctl).is_none());
     }
 }

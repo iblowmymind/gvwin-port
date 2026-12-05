@@ -148,6 +148,11 @@ impl DiskAgent {
         let incr = rd(m, iocb + 18) != 0;
         let mut data = rdl(m, iocb + 16);
         let Some(file) = self.file.as_mut() else { return 2 };
+        // GVWMAIN 0x12af0 / 0x12c04: a transfer that runs past the end of the disk file fails
+        // as a whole before any page moves
+        if (lba + count) as u64 > file.pages() {
+            return if cmd == 2 { 12 } else { 8 };
+        }
         let mut buf = [0u8; 512];
         for p in 0..count {
             let page = (lba + p) as u64;

@@ -33,8 +33,14 @@ struct Shared {
 fn request_close(m: &mut Machine, shared: &Rc<RefCell<Shared>>) {
     let ctl = shared.borrow().win.clone();
     ctl.borrow_mut().close_request();
-    if ctl.borrow().connections == 0 {
-        agents(m).stream.create(window::NOTIFY_SERVER, Box::new(WindowService::new(ctl)));
+    open_notifications(m, shared);
+}
+
+/// Window notifications go to Pilot on streams the PC side creates (server 0x6a).
+fn open_notifications(m: &mut Machine, shared: &Rc<RefCell<Shared>>) {
+    let ctl = shared.borrow().win.clone();
+    while let Some(s) = WinCtl::take_notification(&ctl) {
+        agents(m).stream.create(window::NOTIFY_SERVER, Box::new(s));
     }
 }
 
@@ -658,6 +664,7 @@ fn run_window(
                     dialog = Dialog::from_action(&a);
                 }
             }
+            open_notifications(m, shared);
             if dialog.is_some() && !fonts_tried {
                 fonts_tried = true;
                 fonts = FontSet::load(&font_dirs(&cfg.gvwin_dir)).ok();

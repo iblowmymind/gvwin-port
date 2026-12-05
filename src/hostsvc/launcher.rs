@@ -35,23 +35,64 @@ fn be16(b: &[u8], o: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*b.get(o)?, *b.get(o + 1)?]))
 }
 
-/// Parse the launch request: (file, parameters, directory, operation, show).
+/// Parse the launch request (0x672 header, 0x6d6 strings): (file, parameters, directory,
+/// operation, show). Header: dword 0x2000 at 4, word 1 at 8 and word 1 at 0xa, else 0x23. A
+/// non-empty string must be followed by a NUL (the high byte of the next word), else 0x22.
 pub fn parse(r: &[u8]) -> Result<(String, String, String, String, u16), u16> {
-    if r.len() > 0x200 || r.len() < 0xc || u32::from_be_bytes([r[4], r[5], r[6], r[7]]) != 0x2000 || be16(r, 8) != Some(1) {
+    if r.len() > 0x200 || r.len() < 0xc || u32::from_be_bytes([r[4], r[5], r[6], r[7]]) != 0x2000 || be16(r, 8) != Some(1) || be16(r, 0xa) != Some(1) {
         return Err(0x23);
     }
     let mut p = 0xc;
     let mut strs = Vec::new();
     for _ in 0..4 {
-        let n = be16(r, p).ok_or(0x22u16)? as usize;
+        let n = be16(r, p).ok_or(0x23u16)? as usize;
         p += 2;
-        let s = r.get(p..p + n).ok_or(0x22u16)?;
+        if n == 0 {
+            strs.push(String::new());
+            continue;
+        }
+        if n + 2 > 0x200 {
+            return Err(0x22);
+        }
+        let s = r.get(p..p + n).ok_or(0x23u16)?;
+        if r.get(p + n).copied().unwrap_or(0) != 0 {
+            return Err(0x22);
+        }
         strs.push(winhelp::latin1(s).trim_end_matches('\0').to_string());
         // no padding: the NUL that ends the text is the high byte of the next length word
         p += n;
     }
     let show = be16(r, p).unwrap_or(5);
     Ok((strs[0].clone(), strs[1].clone(), strs[2].clone(), strs[3].clone(), show))
+}
+
+/// Split a parameter string as Windows programs do: on blanks, keeping "quoted" parts whole.
+fn split_params(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let (mut quoted, mut any) = (false, false);
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    out.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        out.push(cur);
+    }
+    out
 }
 
 impl LauncherService {
@@ -83,7 +124,7 @@ impl LauncherService {
             }
         };
         if !params.is_empty() {
-            cmd.args(params.split_whitespace());
+            cmd.args(split_params(params));
         }
         if let Some(d) = host_dir {
             cmd.current_dir(d);
@@ -95,16 +136,13 @@ impl LauncherService {
 impl StreamService for LauncherService {
     fn receive(&mut self, r: &[u8], _sst: Option<u8>) -> Vec<Vec<u8>> {
         let code = match parse(r) {
-            Ok((file, params, dir, op, _show)) => match be16(r, 0xa) {
-                Some(1) => match self.launch(&file, &params, &dir, &op) {
-                    Ok(c) => {
-                        eprintln!("launcher: started {file}");
-                        self.child = Some(c);
-                        return Vec::new();
-                    }
-                    Err(e) => e,
-                },
-                _ => return Vec::new(),
+            Ok((file, params, dir, op, _show)) => match self.launch(&file, &params, &dir, &op) {
+                Ok(c) => {
+                    eprintln!("launcher: started {file}");
+                    self.child = Some(c);
+                    return Vec::new();
+                }
+                Err(e) => e,
             },
             Err(e) => e,
         };
@@ -150,5 +188,15 @@ mod tests {
         r.extend_from_slice(&[0, 5]);
         assert_eq!(parse(&r).unwrap(), (r"C:\WINDOWS\NOTEPAD.EXE".into(), "a.txt".into(), "".into(), "open".into(), 5));
         assert_eq!(parse(&[0; 8]), Err(0x23));
+        // word 0xa must be 1
+        let mut bad = r.clone();
+        bad[0xb] = 2;
+        assert_eq!(parse(&bad), Err(0x23));
+        // a text must be followed by a NUL
+        let mut r2 = vec![0, 0, 0, 0, 0, 0, 0x20, 0, 0, 1, 0, 1];
+        r2.extend(s("A.TXT"));
+        r2.extend_from_slice(&[1, 0]);
+        assert_eq!(parse(&r2), Err(0x22));
+        assert_eq!(split_params(r#"a "b c" d"#), vec!["a", "b c", "d"]);
     }
 }
