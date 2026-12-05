@@ -22,10 +22,16 @@ Requests and replies are sequences of 4-byte slots, little-endian (0x177a reads 
 and skips 4 bytes, 0x17ca a 32-bit value; 0x188a / 0x18e8 write them). Strings (0x1962,
 0x19c6) are their bytes padded with zeros to a multiple of 4.
 
+GlobalView's requests as seen on the stream: room check `{0x2d, file length}` (8 bytes),
+recognition `{0x2f, sample length}` (8 bytes; GlobalView sends the first 4095 bytes of the
+file), conversion `{0x2e, file length, 0, source filter length, its options length, target
+filter length, its options length}` (28 bytes). Each request is one record; each job is its
+own connection, except that a room check is followed by the conversion on the same stream.
+
 ## State machine (DS:0xf63, dispatch 0xa2e, table 0xa42)
 | state | code | action |
 |---|---|---|
-| 1 | 0x56c | StrAccept(0x67); then expect a 28-byte request (state 2) |
+| 1 | 0x56c | StrAccept(0x67); then expect a request of up to 28 bytes (state 2; the read ends early at the end of a record) |
 | 2 | 0x5a3 | read the request; its first value is the job: 0x2d → 3, 0x2e → 5, 0x2f → 13 |
 | 3 | 0x616 | set the working directory (0xc40), reply status (state 4) |
 | 4 | 0x629 | send the reply; back to state 2 for the next request |
@@ -52,7 +58,8 @@ MSLINK's own directory and PATH.
 ## Recognition (0x1e6e)
 LoadLibrary("autorec.dll"), GetProcAddress("autorec"), `autorec(&result, 0, path)`: the return
 value is the W4W format number (-3 → error 8, -2 → 2, -1 → 1, 0 → 0xca "not recognized");
-the reply is the filter base name `w4w` + two digits (e.g. `w4w49`).
+the reply is {0, name length} and the source filter's name: `w4w`, the number (at least two
+digits) and `f` (e.g. `w4w49f`).
 
 ## Filters
 56 DLLs W4WnnF.DLL (from format nn) / W4WnnT.DLL (to format nn) plus AUTOREC.DLL, 16-bit NE.

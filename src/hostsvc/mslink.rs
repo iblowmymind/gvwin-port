@@ -113,7 +113,7 @@ impl MsLink {
         self.filter(&strings[2], "w4wt", &opt(&strings[3]), "w4wInt", "w4wTar")
     }
 
-    /// Recognition (0x1e6e): AUTOREC's format number as a filter base name.
+    /// Recognition (0x1e6e): AUTOREC's format number as the source filter's name.
     fn recognize(&mut self) -> Vec<u8> {
         let mut m = self.machine();
         let rc: i16 = (|| {
@@ -134,12 +134,28 @@ impl MsLink {
         if status != 0 {
             return slot16(status);
         }
-        let name = format!("w4w{:02}", rc);
+        // 0x1f18: "w4w", the number (two digits at least) and "f": the source filter's name
+        let name = format!("w4w{:02}f", rc);
         let mut b = slot16(0);
         b.extend(slot16(name.len() as u16));
         b.extend(name.bytes());
         b.resize(8 + pad4(name.len()), 0);
         b
+    }
+
+    /// One request (0xbf2 / 0xb8e): job 0x2d room check {job, file length}; 0x2e conversion
+    /// {job, file length, -, the four string lengths}; 0x2f recognition {job, sample length}.
+    fn request(&mut self, req: &[u8], out: &mut Vec<Vec<u8>>) {
+        match le16(req, 0) {
+            // the scratch directory has room (0xc40)
+            0x2d => out.push(slot16(0)),
+            0x2e => {
+                self.lens = [le16(req, 12), le16(req, 16), le16(req, 20), le16(req, 24)].map(|v| v as usize);
+                self.want = Want::File { len: le32(req, 4), convert: true };
+            }
+            0x2f => self.want = Want::File { len: le32(req, 4), convert: false },
+            _ => self.want = Want::Done,
+        }
     }
 
     /// The converted file (0x1018 / 0x1216): {status, length, padded length} and the data.
@@ -157,22 +173,22 @@ impl MsLink {
 
 impl StreamService for MsLink {
     fn receive(&mut self, record: &[u8], _sst: Option<u8>) -> Vec<Vec<u8>> {
-        self.input.extend_from_slice(record);
         let mut out = Vec::new();
+        // a request is read with StrGet for 28 bytes, which ends early at the end of a
+        // record (state 2, 0x5a3): the room check and recognition requests are 8 bytes
+        if self.want == Want::Request && self.input.is_empty() {
+            let n = record.len().min(28);
+            self.request(&record[..n], &mut out);
+            self.input.extend_from_slice(&record[n..]);
+        } else {
+            self.input.extend_from_slice(record);
+        }
         loop {
             match self.want {
-                Want::Request if self.input.len() >= 28 => {
-                    let req: Vec<u8> = self.input.drain(..28).collect();
-                    match le16(&req, 0) {
-                        // the scratch directory has room (0xc40)
-                        0x2d => out.push(slot16(0)),
-                        0x2e => {
-                            self.lens = [le16(&req, 12), le16(&req, 16), le16(&req, 20), le16(&req, 24)].map(|v| v as usize);
-                            self.want = Want::File { len: le32(&req, 4), convert: true };
-                        }
-                        0x2f => self.want = Want::File { len: le32(&req, 4), convert: false },
-                        _ => self.want = Want::Done,
-                    }
+                Want::Request if !self.input.is_empty() => {
+                    let n = self.input.len().min(28);
+                    let req: Vec<u8> = self.input.drain(..n).collect();
+                    self.request(&req, &mut out);
                 }
                 Want::File { len, convert } if self.input.len() >= pad4(len as usize) => {
                     let data: Vec<u8> = self.input.drain(..pad4(len as usize)).collect();
@@ -229,6 +245,9 @@ mod tests {
     #[test]
     fn request_flow() {
         let mut s = MsLink::new(PathBuf::from("/nonexistent"));
+        // GlobalView's room check is an 8-byte record {0x2d, file length}
+        assert_eq!(s.receive(&[0x2d, 0, 0, 0, 0, 0x16, 0, 0], None), vec![slot16(0)]);
+        assert!(!s.finished());
         let mut req = vec![0u8; 28];
         req[0] = 0x2d;
         assert_eq!(s.receive(&req, None), vec![slot16(0)]);
