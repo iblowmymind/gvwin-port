@@ -944,19 +944,29 @@ fn run_window(
 ) -> Result<(), String> {
     use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
     let scale = cfg.scale.max(1);
+    let borderless = cfg.fullscreen || !cfg.title_bar;
     let opts = WindowOptions {
-        borderless: cfg.fullscreen || !cfg.title_bar,
+        borderless,
+        // the window may be smaller than the workspace: it then scrolls (GVWMAIN 0x13bf4)
+        resize: !borderless,
+        scale_mode: minifb::ScaleMode::UpperLeft,
         ..WindowOptions::default()
     };
-    let mut win = Window::new("GlobalView", cfg.width * scale, cfg.height * scale, opts)
-        .map_err(|e| e.to_string())?;
-    win.set_cursor_visibility(false);
-    // GVWMAIN 0x1ab4: the window goes where [Window] Window=left,top,width,height,state left it
+    // GVWMAIN 0x1ab4: the window goes where [Window] Window=left,top,width,height,state left it,
+    // at that size (at most the workspace's)
     let saved: Vec<isize> = cfg.ini.get("Window", "Window").unwrap_or("").split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    let (cw, ch) = (cfg.width * scale, cfg.height * scale);
+    let (w0, h0) = match saved.get(2..4) {
+        Some(&[w, h]) if !borderless && w >= 64 && h >= 64 => ((w as usize).min(cw), (h as usize).min(ch)),
+        _ => (cw, ch),
+    };
+    let mut win = Window::new("GlobalView", w0, h0, opts).map_err(|e| e.to_string())?;
+    win.set_cursor_visibility(false);
     if saved.len() >= 2 && !cfg.fullscreen {
         win.set_position(saved[0].max(-8), saved[1].max(-8));
     }
     let mut last_pos = win.get_position();
+    let mut last_size = win.get_size();
     // files dropped from the host desktop (DRAGDROP's WM_DROPFILES)
     let mut host_drop = gvwin::frontend::hostdrop::HostDrop::new(win.get_window_handle() as u64);
     let drop_drives = drives(cfg);
@@ -968,6 +978,8 @@ fn run_window(
     let mut dde_running: Option<Rc<RefCell<hostsvc::dde::Outcome>>> = None;
     let mut machine_stopped = false;
     let mut scaled = Vec::new();
+    let mut view = gvwin::frontend::viewport::Viewport::default();
+    let mut frame_buf: Vec<u32> = Vec::new();
     let mut toggled = std::collections::HashSet::new();
     let mut buttons = [false; 3];
     let mut last_mp = u16::MAX;
@@ -1062,10 +1074,12 @@ fn run_window(
             display::upscale(&screen.pixels, screen.width, screen.height, scale, &mut scaled);
             let (w, h) = (screen.width * scale, screen.height * scale);
             d.draw(&mut fonts, &mut scaled, w, h);
-            win.update_with_buffer(&scaled, w, h).map_err(|e| e.to_string())?;
+            let (ww, wh) = win.get_size();
+            view.compose(&scaled, w, h, &mut frame_buf, ww, wh);
+            win.update_with_buffer(&frame_buf, ww, wh).map_err(|e| e.to_string())?;
             let down = win.get_mouse_down(MouseButton::Left);
             if down && !dlg_down {
-                if let Some((x, y)) = win.get_mouse_pos(MouseMode::Clamp) {
+                if let Some((x, y)) = win.get_mouse_pos(MouseMode::Clamp).and_then(|(x, y)| view.to_content(x, y, ww, wh, w, h)) {
                     match d.hit(w, h, x as i32, y as i32) {
                         Some(0) if d.terminate => break,
                         Some(_) => dialog = None,
@@ -1092,14 +1106,25 @@ fn run_window(
             );
         }
         frame += 1;
+        let (ww, wh) = win.get_size();
+        let (cw, ch) = (screen.width * scale, screen.height * scale);
         if let Some((x, y, files)) = host_drop.as_mut().and_then(|h| h.poll()) {
             eprintln!("drop: {} file(s) at {x},{y}", files.len());
-            drop_files(m, shared, &drop_drives, (x / scale as i32) as i16, (y / scale as i32) as i16, &files);
+            let (cx, cy) = view.to_content(x as f32, y as f32, ww, wh, cw, ch).unwrap_or((0, 0));
+            drop_files(m, shared, &drop_drives, (cx / scale) as i16, (cy / scale) as i16, &files);
         }
-        if let Some((x, y)) = win.get_mouse_pos(MouseMode::Clamp) {
-            agents(m)
-                .mouse
-                .pointer((x as usize / scale) as i16, (y as usize / scale) as i16);
+        // the scroll bars take the left button over them (and while a thumb is dragged)
+        let left = win.get_mouse_down(MouseButton::Left);
+        let on_bar = match win.get_mouse_pos(MouseMode::Pass) {
+            Some((x, y)) => view.mouse(x, y, left, left && !buttons[0], ww, wh, cw, ch),
+            None => false,
+        };
+        if let Some((_, dy)) = win.get_scroll_wheel() {
+            let sideways = win.is_key_down(Key::LeftShift) || win.is_key_down(Key::RightShift);
+            view.wheel(dy, sideways, ww, wh, cw, ch);
+        }
+        if let Some((x, y)) = win.get_mouse_pos(MouseMode::Clamp).and_then(|(x, y)| view.to_content(x, y, ww, wh, cw, ch)) {
+            agents(m).mouse.pointer((x / scale) as i16, (y / scale) as i16);
         }
         for (i, (b, vk)) in [
             (MouseButton::Left, 1u8),
@@ -1110,6 +1135,9 @@ fn run_window(
         .enumerate()
         {
             let down = win.get_mouse_down(b);
+            if i == 0 && on_bar {
+                continue;
+            }
             if down != buttons[i] {
                 buttons[i] = down;
                 let inside = win.get_mouse_pos(MouseMode::Discard).is_some();
@@ -1176,7 +1204,8 @@ fn run_window(
         // Pilot moved the mouse: the host pointer follows while it is over the window
         if let Some((x, y)) = shared.borrow_mut().warp.take() {
             if let (Some(h), true, Some(_)) = (host_win.as_ref(), active, win.get_mouse_pos(MouseMode::Discard)) {
-                h.warp(x as i32 * scale as i32, y as i32 * scale as i32);
+                let (wx, wy) = view.to_window(x.max(0) as usize * scale, y.max(0) as usize * scale);
+                h.warp(wx, wy);
             }
         }
         for f in std::mem::take(&mut shared.borrow().drag.borrow_mut().dropped_out) {
@@ -1225,10 +1254,12 @@ fn run_window(
             scale,
             &mut scaled,
         );
-        win.update_with_buffer(&scaled, screen.width * scale, screen.height * scale)
-            .map_err(|e| e.to_string())?;
+        let (ww, wh) = win.get_size();
+        view.compose(&scaled, screen.width * scale, screen.height * scale, &mut frame_buf, ww, wh);
+        win.update_with_buffer(&frame_buf, ww, wh).map_err(|e| e.to_string())?;
         if win.is_open() {
             last_pos = win.get_position();
+            last_size = win.get_size();
         }
         let mp = shared.borrow().mp;
         if mp != last_mp {
@@ -1243,7 +1274,7 @@ fn run_window(
     // GVWMAIN 0x1dff at exit: [Window] Window=left,top,width,height,state and FullScreen
     let full = shared.borrow().win.borrow().state == window::WinState::Maximized;
     let ini = &cfg.ini_path;
-    let _ = gvwin::frontend::ini::write_profile_string(ini, "Window", "Window", &format!("{},{},{},{},0", last_pos.0, last_pos.1, cfg.width * scale, cfg.height * scale));
+    let _ = gvwin::frontend::ini::write_profile_string(ini, "Window", "Window", &format!("{},{},{},{},0", last_pos.0, last_pos.1, last_size.0, last_size.1));
     let _ = gvwin::frontend::ini::write_profile_string(ini, "Window", "FullScreen", if full || cfg.fullscreen { "TRUE" } else { "FALSE" });
     Ok(())
 }

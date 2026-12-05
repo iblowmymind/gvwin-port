@@ -49,6 +49,9 @@ Options (`gvwin --help`): `--size WxH` any workspace size, `--color` / `--mono` 
 work on true-colour hosts too), `--scale n`, `--fullscreen`, `--headless`, `--script FILE`.
 GVWIN.INI is read like GVWin did (`[Window] WorkspaceWidth/Height`, `[Display] Mode`,
 `[Disk] DiskPath`, `[Help]`, `[Print]`, `[Processor] ID`).
+The window can be made smaller than the workspace; it then scrolls as GVWin's did, with scroll
+bars on the right and at the bottom (drag the thumb, click the track to page, mouse wheel,
+Shift + wheel sideways). Its place and size are kept in `[Window] Window=`.
 
 * Printing: GlobalView's LaserJet desktop printing (Xerox fonts sent as PCL soft fonts) is
   converted to a temporary PDF and handed to the host's print dialog / spooler. GlobalView

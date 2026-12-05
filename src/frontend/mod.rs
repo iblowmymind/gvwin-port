@@ -12,3 +12,4 @@ pub mod net;
 pub mod png;
 pub mod script;
 pub mod userdata;
+pub mod viewport;
