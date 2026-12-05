@@ -207,26 +207,28 @@ impl Config {
             )
             .max(64) as usize;
         let (width, height) = size.unwrap_or((w, h));
-        // GVWMAIN 0x2548: both values must be digits only (defaults 4096 and 65536), and at
-        // least 16 MB of virtual memory
+        // GVWMAIN 0x2548: both values must be digits only, and at least 16 MB of virtual
+        // memory
         let digits = |key: &str, default: &str, msg: &str| -> Result<i64, String> {
             let v = ini.get("GVWin", key).map(str::trim).filter(|v| !v.is_empty()).unwrap_or(default);
-            // GVWin 2.3 writes nRealPages=-1 for its default; a 2.3 OutLoad header made with it
-            // records 8192 real pages
+            // GVWin 2.3 writes nRealPages=-1 for "default": 16 MB here (with 4 MB font
+            // processing can deadlock Pilot's paging, docs/architecture.md)
             if key == "nRealPages" && v == "-1" {
-                return Ok(8192);
+                return Ok(32768);
             }
             if !v.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(msg.to_string());
             }
             v.parse::<i64>().map_err(|_| msg.to_string())
         };
-        let virt = digits("nVirtualPages", "65536", "Invalid selection for nVirtualPages in GVWin.ini!")?;
+        // defaults when the keys are missing: 16 MB real, 64 MB virtual (GVWMAIN's own were
+        // 4096 and 65536; GVWin 2.3 installs 131072 virtual pages)
+        let virt = digits("nVirtualPages", "131072", "Invalid selection for nVirtualPages in GVWin.ini!")?;
         if virt < 0x8000 {
             return Err("Mesa Virtual memory is less than the minimum requirement, 16MB.".into());
         }
         let virtual_pages = virt.min(1 << 22) as u32;
-        let real = digits("nRealPages", "4096", "Invalid selection for nRealPages in GVWin.ini!")?;
+        let real = digits("nRealPages", "32768", "Invalid selection for nRealPages in GVWin.ini!")?;
         let real_pages = (real as u32).clamp(256, 65536).min(virtual_pages);
         Ok(Config {
             real_pages,

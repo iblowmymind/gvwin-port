@@ -237,7 +237,7 @@ The 5 argument words are replaced by 2 result words: `found` (BOOLEAN, lower) an
      WDC=1), then 0xce44 starts the processor with the boot XFER through SD[sBoot].
 
 ## Memory (MVMACCES.C, init.c)
-* GVWIN.INI `[GVWin] nRealPages` (default 8192) and `nVirtualPages` (default 65536) are read in
+* GVWIN.INI `[GVWin] nRealPages` (default "4096") and `nVirtualPages` (default "65536"), digits only, are read in
   0x2548; nVirtualPages below 0x8000 is rejected (message 0x9c); nVirtualPages >= nRealPages is
   asserted in 0x35c4.
 * Page map: nVirtualPages dwords, initialised to 0xf0000000 (vacant). Write-protect bitmap: one

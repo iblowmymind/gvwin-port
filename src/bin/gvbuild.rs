@@ -46,7 +46,7 @@ fn usage() -> ! {
          \t[--out GVWIN001.DSK] [--work DIR] [--developer on|off] [--printer-fonts on|off|FILE,FILE,...] (both default on)\n\
          \t[--add-fonts FILE,FILE,... (add printer fonts to the existing disk --out)] [--list-printer-fonts]\n\
          \t[--format dynamic|raw (default dynamic: space is allocated as the disk fills)]\n\
-         \t[--real-pages N (GVWIN.INI nRealPages, 512-byte pages; default 32768 = 16 MB)]\n\
+         \t[--real-pages N (GVWIN.INI nRealPages, 512-byte pages; default 32768 = 16 MB; nVirtualPages is 131072 = 64 MB)]\n\
          \t[--timezone host|none|TZ (Pilot's time zone, as Setup set it; a POSIX TZ rule like EST5EDT,M3.2.0,M11.1.0; default host)]",
         makevol::max_megabytes()
     );
@@ -480,7 +480,7 @@ fn run(o: Opts) -> Result<(), String> {
         let template = sources.iter().rev().find_map(|d| packdesc::resolve(d, "GVWININI.TEM"));
         let mut text = match template {
             Some(t) => String::from_utf8_lossy(&std::fs::read(t).map_err(|e| e.to_string())?).replace('\r', ""),
-            None => String::from("[GVWin]\nnRealPages=8192\nnVirtualPages=65536\n\n[Window]\nWorkspaceWidth=1024\nWorkspaceHeight=768\n\n[Display]\nMode=2\n\n[Disk]\nDiskPath=C:\\gvwin001.dsk\n"),
+            None => String::from("[GVWin]\nnRealPages=32768\nnVirtualPages=131072\n\n[Window]\nWorkspaceWidth=1024\nWorkspaceHeight=768\n\n[Display]\nMode=2\n\n[Disk]\nDiskPath=C:\\gvwin001.dsk\n"),
         };
         let disk_name = o.out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or("GVWIN001.DSK".into());
         text = text
@@ -489,6 +489,9 @@ fn run(o: Opts) -> Result<(), String> {
                 let t = l.trim_start();
                 if t.to_ascii_lowercase().starts_with("nrealpages=") {
                     format!("nRealPages={}", o.real_pages)
+                } else if t.to_ascii_lowercase().starts_with("nvirtualpages=") {
+                    // 64 MB, as GVWin 2.3 installs
+                    "nVirtualPages=131072".to_string()
                 } else if t.to_ascii_lowercase().starts_with("diskpath=") {
                     format!("DiskPath={disk_name}")
                 } else if t.to_ascii_lowercase().starts_with("mode=") {
