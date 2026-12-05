@@ -689,6 +689,9 @@ fn run_window(
     let mut win = Window::new("GlobalView", cfg.width * scale, cfg.height * scale, opts)
         .map_err(|e| e.to_string())?;
     win.set_cursor_visibility(false);
+    // files dropped from the host desktop (DRAGDROP's WM_DROPFILES)
+    let mut host_drop = gvwin::frontend::hostdrop::HostDrop::new(win.get_window_handle() as u64);
+    let drop_drives = drives(cfg);
     let mut scaled = Vec::new();
     let mut toggled = std::collections::HashSet::new();
     let mut buttons = [false; 3];
@@ -769,6 +772,10 @@ fn run_window(
             );
         }
         frame += 1;
+        if let Some((x, y, files)) = host_drop.as_mut().and_then(|h| h.poll()) {
+            eprintln!("drop: {} file(s) at {x},{y}", files.len());
+            drop_files(m, shared, &drop_drives, (x / scale as i32) as i16, (y / scale as i32) as i16, &files);
+        }
         if let Some((x, y)) = win.get_mouse_pos(MouseMode::Clamp) {
             agents(m)
                 .mouse

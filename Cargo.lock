@@ -320,6 +320,7 @@ dependencies = [
  "pcl2pdf",
  "pilotfs",
  "winhelp",
+ "x11-dl",
 ]
 
 [[package]]

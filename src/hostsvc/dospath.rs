@@ -1,7 +1,7 @@
 //! DOS paths (as Pilot's PC services send them, e.g. `C:\GVWIN\README.TXT`) to host paths.
 //! On Windows they are used as they are. Elsewhere each drive letter maps to a host directory:
 //! GVWIN.INI `[Drives]` `C=/home/me` (a port-specific section); by default C: is the user's
-//! home directory and the other letters are unmapped.
+//! home directory, Z: the root of the file system (as in Wine), the other letters unmapped.
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -17,6 +17,10 @@ impl Drives {
             if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
                 map.insert('C', PathBuf::from(h));
             }
+        }
+        // and Z: is the whole file system (as in Wine), so any host file has a DOS path
+        if !cfg!(windows) && !map.contains_key(&'Z') {
+            map.insert('Z', PathBuf::from("/"));
         }
         Drives { map }
     }
@@ -106,7 +110,7 @@ mod tests {
         assert_eq!(d.host(r"D:\X\..\Y\Z.TXT"), Some(PathBuf::from("/data/Y/Z.TXT")));
         assert_eq!(d.host(r"Q:\A"), None);
         assert_eq!(d.dos(std::path::Path::new("/data/Y/Z.TXT")).as_deref(), Some(r"D:\Y\Z.TXT"));
-        assert_eq!(d.dos(std::path::Path::new("/elsewhere/Z")), None);
+        assert_eq!(d.dos(std::path::Path::new("/elsewhere/Z")).as_deref(), Some(r"Z:\elsewhere\Z"));
         // ".." never climbs above the mapped directory, as DOS stops at the root
         assert_eq!(d.host(r"D:\..\..\etc\X"), Some(PathBuf::from("/data/etc/X")));
         assert_eq!(d.host(r"D:\A\..\..\B"), Some(PathBuf::from("/data/B")));
