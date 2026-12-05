@@ -28,21 +28,31 @@ re-download the ISOs (scripts/build-disk.sh does it) and recreate the tools from
   run (Font Loader > Save Font Directory, logoff) is being verified (see below).
 
 ## In progress
-1. Post-install run: fonts saved; the logoff with EXIT + FINISH QUEUES did not finish in the
-   first attempt (no disk writes for 15 min after Start) - rerun in /home/user/work/out2 with
-   GVWIN_LIVE_SHOT to see the screen.
-2. Quick restart test in /home/user/work/qr1 (logoff with the default "Exit with Quick
-   Restart" must write OUTLOAD and stop; the next start must resume).
-3. Host services RE: a Sonnet reader is documenting WNDCTRL (0x6c, Pilot connects at boot),
-   CUTPASTE, LAUNCHER, DRAGDROP, INSTALAG, GVDDE, GDIPRT, PCFILACC into
-   /home/user/re/svc/PROTOCOLS.md; verify against the listings, then implement natively in
-   src/hostsvc and document in docs/hostsvc-re.md.
-4. LaserJet path: capture a real print job (GVWIN_KEEP_PCL=1 keeps SPOOL/last-job.pcl) and
-   check pcl2pdf against it.
-5. Four-bit-plane COLORBLT (0x1bb36) - optional, Mode 1 is shown in byte colour.
+1. **Pilot error during font processing** (blocks the post-install and LaserJet tests): after
+   Font Loader > Save Font Directory, logoff processes the printer fonts and Pilot posts the MP
+   error cycle 9999, 8049, 223 1919 2021 606 86 0 200, 223 1919 2021 606 85 1 0 (installation
+   guide: 80xx = problem after startup); the report process is PSB 85 (module gfi 0x198), woken
+   right after PSB 155 (font processing, module 0x154) does REQ + MW. The same report appears
+   when LP LJ4 Printing converts fonts on a disk damaged by killed sessions. On a fresh disk the
+   LJ4 conversion instead hit "running process not on the ready queue" (dequeue guard) after
+   17.7 G instructions. GVWIN_CHECK_READY=1 + GVWIN_RING=N now catch the first instruction that
+   leaves the running process off the ready queue; a run is in /home/user/work/pr1 (Xvfb :7,
+   driver $SCRATCH/gv.sh). GVWMAIN's REQ/SPP/save/load/fault were compared and match.
+2. LaserJet test (after 1): run LP LJ4 Printing, copy a document to the LJ4 printer icon,
+   GVWIN_KEEP_PCL=1 keeps SPOOL/last-job.pcl, check pcl2pdf.
+3. Host services left: DRAGDROP (needs host file drop support), INSTALAG, GVDDE (DDE).
+4. Four-bit-plane COLORBLT (0x1bb36) - optional.
+
+## Verified
+* Quick restart: Logoff > Exit with Quick Restart > Start, click YES in the attention window ->
+  SUSPEND -> OUTLOAD; the next start resumes from it (logon sheet, no boot).
+* MP code as cursor (GVWMAIN 0x20cd0), Courier New 13 ppem digits.
+* Help menu -> help service -> gvhelp; window control boot exchange.
 
 ## Debugging aids (env vars)
 GVWIN_TRACE_DISK, GVWIN_TRACE_AGENTS, GVWIN_TRACE_MP, GVWIN_TRACE_CLT, GVWIN_TRACE_STREAM,
-GVWIN_LIVE_SHOT=file.png (headless: screenshot every 15 s), GVWIN_KEEP_PCL, WINHELP_DEBUG;
+GVWIN_LIVE_SHOT=file.png (headless: screenshot every 15 s), GVWIN_KEEP_PCL, WINHELP_DEBUG,
+GVWIN_RING=N (instruction ring dumped at MP 8888/9999), GVWIN_CHECK_READY, GVWIN_TRACE_SV,
+GVWIN_STATS;
 in crates/mesa/tests/germ_agents.rs: GVWIN_SAMPLE, GVWIN_UNTIL_MP / GVWIN_RING_FROM.
 MP 0915 = Pilot gave up and waits for a remote debugger.

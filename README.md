@@ -35,7 +35,9 @@ GVWIN.INI is read like GVWin did (`[Window] WorkspaceWidth/Height`, `[Display] M
 * Printing: GlobalView's LaserJet desktop printing (Xerox fonts sent as PCL soft fonts) is
   converted to a temporary PDF and handed to the host's print dialog / spooler.
 * Help: the Help menu opens `gvhelp`, a WinHelp viewer drawing with the Xerox fonts.
-* Exit with Quick Restart saves the machine to `OUTLOAD`; the next start resumes from it.
+* Exit with Quick Restart (confirm the caution with YES) saves the machine to `OUTLOAD` in the
+  GVWin directory; the next start resumes from it, as GVWMAIN did.
+* While booting or on errors the maintenance-panel code is shown in place of the cursor.
 * `gvdisk info|to-raw|to-dynamic` converts disks between the raw and dynamic formats.
 
 ## Layout
