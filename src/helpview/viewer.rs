@@ -1,40 +1,41 @@
-//! GlobalView's on-line help window, opened in help mode by the GVWin executable.
-//!
-//! ```text
-//! gvwin --winhelp FILE.HLP [--context N | --hash H] [--index] [--about] [--size WxH]
-//!                  [--png OUT.png [--topic I] [--scroll PX]]
-//! ```
-use super::{font_dirs, render, Canvas, FontSet, Hotspot, Layouter, Page, Style, LINK_COLOR};
-use crate::frontend::png;
+//! GlobalView's in-window online help.
+use super::{font_dirs, render, Canvas, FontSet, Layouter, Page, Style};
+use minifb::Key;
 use std::collections::HashMap;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use winhelp::{HlpFile, Item, Link, Paragraph, Picture, Topic};
 
-const BAR: i32 = 30;
+const CAPTION: i32 = 24;
+const BAR: i32 = CAPTION + 30;
 const BG: u32 = 0xffffff;
 const BAR_BG: u32 = 0xc0c0c0;
 const BUTTONS: [&str; 5] = ["Contents", "Search", "Back", "<<", ">>"];
-pub const MODE: &str = "--winhelp";
+const CLOSE_WIDTH: i32 = 56;
 
-pub fn command() -> std::io::Result<Command> {
-    let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.arg(MODE);
-    Ok(cmd)
+fn close_left(width: usize) -> i32 {
+    (width as i32 - CLOSE_WIDTH).max(0)
 }
 
+fn toolbar_buttons(width: usize) -> [(i32, i32); BUTTONS.len()] {
+    let w = (width as i32 / BUTTONS.len() as i32).min(76);
+    std::array::from_fn(|i| (i as i32 * w + 3, w - 6))
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Page_ {
     Topic(usize),
     Index,
     About,
 }
 
-struct Viewer {
-    help: HlpFile,
+pub struct Viewer {
+    help: Rc<HlpFile>,
     /// directory of the help file (other help files a link names are looked up there)
-    dir: std::path::PathBuf,
+    dir: PathBuf,
     fonts: FontSet,
     pictures: HashMap<u16, Option<Picture>>,
-    history: Vec<usize>,
+    history: Vec<(Rc<HlpFile>, Page_, i32)>,
     current: Page_,
     page: Page,
     scroll: i32,
@@ -80,6 +81,38 @@ fn about_topic() -> Topic {
 }
 
 impl Viewer {
+    pub fn open(path: &Path, context: Option<u32>, about: bool) -> Result<Self, String> {
+        let help = Rc::new(HlpFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?);
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let fonts = FontSet::load(&font_dirs(dir)).map_err(|e| e.to_string())?;
+        let current = if about {
+            Page_::About
+        } else {
+            Page_::Topic(context.and_then(|n| help.topic_by_number(n)).unwrap_or_else(|| help.contents_topic()))
+        };
+        Ok(Self {
+            help, dir: dir.into(), fonts, current, pictures: HashMap::new(), history: Vec::new(),
+            page: Page::default(), scroll: 0, popup: None, width: 0, height: 0,
+        })
+    }
+
+    pub fn resize(&mut self, width: usize, height: usize) -> bool {
+        if (width, height) == (self.width, self.height) {
+            return false;
+        }
+        let scroll = self.scroll;
+        let reflow = width != self.width;
+        self.width = width;
+        self.height = height;
+        if reflow {
+            self.lay();
+        }
+        self.scroll = 0;
+        self.scroll_by(scroll);
+        self.popup = None;
+        true
+    }
+
     fn lay(&mut self) {
         let topic = match self.current {
             Page_::Topic(i) => self.help.topics.get(i).cloned().unwrap_or_default(),
@@ -92,14 +125,20 @@ impl Viewer {
         self.popup = None;
     }
 
-    fn goto(&mut self, t: usize) {
-        if let Page_::Topic(cur) = self.current {
-            if cur != t {
-                self.history.push(cur);
-            }
+    fn navigate(&mut self, page: Page_) {
+        if self.current != page {
+            self.remember();
         }
-        self.current = Page_::Topic(t);
+        self.current = page;
         self.lay();
+    }
+
+    fn remember(&mut self) {
+        self.history.push((self.help.clone(), self.current, self.scroll));
+    }
+
+    fn goto(&mut self, t: usize) {
+        self.navigate(Page_::Topic(t));
     }
 
     fn title(&self) -> String {
@@ -111,46 +150,43 @@ impl Viewer {
         format!("{} - {}", if self.help.title.is_empty() { "Help" } else { &self.help.title }, t)
     }
 
-    fn button_rects(&mut self) -> Vec<(i32, i32, i32)> {
-        let mut x = 6;
-        let mut v = Vec::new();
-        let st = Style { bold: true, ..Default::default() };
-        for b in BUTTONS {
-            let w = self.fonts.text_width(&st, b) as i32 + 16;
-            v.push((x, w, 0));
-            x += w + 6;
-        }
-        v
-    }
-
-    fn draw(&mut self) -> Canvas {
-        let mut c = Canvas::new(self.width, self.height, BG);
-        render(&self.page, &self.help, &mut self.fonts, &mut self.pictures, &mut c, 0, BAR, self.scroll);
-        // button bar
+    pub fn draw(&mut self, c: &mut Canvas) {
+        c.pixels.fill(BG);
+        render(&self.page, &self.help, &mut self.fonts, &mut self.pictures, c, 0, BAR, self.scroll);
         c.fill(0, 0, self.width as i32, BAR, BAR_BG);
         c.fill(0, BAR - 1, self.width as i32, 1, 0x808080);
         let st = Style { bold: true, ..Default::default() };
-        let rects = self.button_rects();
-        for (i, (x, w, _)) in rects.iter().enumerate() {
+        let title = self.title();
+        c.fill(0, 0, self.width as i32, CAPTION, 0x000080);
+        self.fonts.draw(c, &Style { color: BG, ..st.clone() }, 6.0, 16.0, &title);
+        let close = close_left(self.width);
+        c.fill(close, 0, CLOSE_WIDTH, CAPTION, 0xe0e0e0);
+        c.frame(close, 0, CLOSE_WIDTH, CAPTION, 0x404040);
+        self.fonts.draw(c, &st, (close + 8) as f32, 16.0, "Close");
+        for (i, (x, w)) in toolbar_buttons(self.width).into_iter().enumerate() {
             let enabled = match i {
                 2 => !self.history.is_empty(),
                 3 | 4 => matches!(self.current, Page_::Topic(_)),
                 _ => true,
             };
-            c.fill(*x, 4, *w, BAR - 9, 0xe0e0e0);
-            c.frame(*x, 4, *w, BAR - 9, 0x404040);
+            c.fill(x, CAPTION + 4, w, 21, 0xe0e0e0);
+            c.frame(x, CAPTION + 4, w, 21, 0x404040);
             let col = if enabled { 0 } else { 0x909090 };
             let s = Style { color: col, ..st.clone() };
-            self.fonts.draw(&mut c, &s, (*x + 8) as f32, (BAR - 10) as f32, BUTTONS[i]);
+            let text = BUTTONS[i];
+            if self.fonts.text_width(&s, text) <= (w - 4) as f32 {
+                self.fonts.draw(c, &s, (x + 2) as f32, (BAR - 10) as f32, text);
+            } else {
+                self.fonts.draw(c, &s, (x + 2) as f32, (BAR - 10) as f32, &text[..1]);
+            }
         }
         if let Some((pg, px, py)) = &self.popup {
             let (w, h) = (pg.width, pg.height);
             c.fill(px + 4, py + 4, w, h, 0x606060);
             c.fill(*px, *py, w, h, 0xffffe8);
             c.frame(*px, *py, w, h, 0);
-            render(pg, &self.help, &mut self.fonts, &mut self.pictures, &mut c, *px, *py, 0);
+            render(pg, &self.help, &mut self.fonts, &mut self.pictures, c, *px, *py, 0);
         }
-        c
     }
 
     fn follow(&mut self, link: &Link, at: (i32, i32)) {
@@ -182,8 +218,6 @@ impl Viewer {
         }
     }
 
-    /// A link into another help file: WinHelp opens that file at the topic; here a second
-    /// viewer window does (the file is looked up next to this one, any case).
     fn open_other(&mut self, file: &str, hash: u32) {
         let name = file.rsplit(['\\', '/', ':']).next().unwrap_or(file);
         let path = std::fs::read_dir(&self.dir)
@@ -194,8 +228,15 @@ impl Viewer {
             eprintln!("gvwin help: {file} not found next to this help file");
             return;
         };
-        if let Ok(mut cmd) = command() {
-            let _ = cmd.arg(&path).arg("--hash").arg(hash.to_string()).spawn();
+        match HlpFile::open(&path) {
+            Ok(help) => {
+                self.remember();
+                self.current = Page_::Topic(help.topic_by_hash(hash).unwrap_or_else(|| help.contents_topic()));
+                self.help = Rc::new(help);
+                self.pictures.clear();
+                self.lay();
+            }
+            Err(e) => eprintln!("gvwin help: {}: {e}", path.display()),
         }
     }
 
@@ -215,24 +256,26 @@ impl Viewer {
                     self.goto(t);
                 }
             }
-            "search" => {
-                self.current = Page_::Index;
-                self.lay();
-            }
+            "search" => self.navigate(Page_::Index),
             _ => eprintln!("gvwin help: macro not supported: {m}"),
         }
     }
 
     fn back(&mut self) {
-        if let Some(t) = self.history.pop() {
-            self.current = Page_::Topic(t);
+        if let Some((help, page, scroll)) = self.history.pop() {
+            if !Rc::ptr_eq(&self.help, &help) {
+                self.pictures.clear();
+            }
+            self.help = help;
+            self.current = page;
             self.lay();
+            self.scroll_by(scroll);
         }
     }
 
     fn browse(&mut self, forward: bool) {
         if let Page_::Topic(i) = self.current {
-            let t = &self.help.topics[i];
+            let Some(t) = self.help.topics.get(i) else { return };
             let target = if forward { t.browse_next } else { t.browse_prev };
             let next = target.and_then(|o| self.help.topic_at(o)).or_else(|| {
                 if forward {
@@ -247,26 +290,22 @@ impl Viewer {
         }
     }
 
-    fn click(&mut self, x: i32, y: i32) {
+    pub fn click(&mut self, x: i32, y: i32) -> bool {
+        if y < CAPTION && x >= close_left(self.width) {
+            return true;
+        }
         if self.popup.take().is_some() {
-            return;
+            return false;
         }
         if y < BAR {
-            let rects = self.button_rects();
-            for (i, (bx, w, _)) in rects.iter().enumerate() {
-                if x >= *bx && x < bx + w {
+            for (i, (bx, w)) in toolbar_buttons(self.width).into_iter().enumerate() {
+                if (CAPTION + 4..CAPTION + 25).contains(&y) && (bx..bx + w).contains(&x) {
                     match i {
                         0 => {
                             let t = self.help.contents_topic();
                             self.goto(t);
                         }
-                        1 => {
-                            if let Page_::Topic(cur) = self.current {
-                                self.history.push(cur);
-                            }
-                            self.current = Page_::Index;
-                            self.lay();
-                        }
+                        1 => self.navigate(Page_::Index),
                         2 => self.back(),
                         3 => self.browse(false),
                         4 => self.browse(true),
@@ -274,174 +313,56 @@ impl Viewer {
                     }
                 }
             }
-            return;
+            return false;
         }
         let (dx, dy) = (x, y - BAR + self.scroll);
-        let hit: Option<Hotspot> = self.page.hotspots.iter().find(|h| dx >= h.x && dx < h.x + h.w && dy >= h.y && dy < h.y + h.h).cloned();
+        let hit = self.page.hotspots.iter().find(|h| dx >= h.x && dx < h.x + h.w && dy >= h.y && dy < h.y + h.h).cloned();
         if let Some(h) = hit {
             self.follow(&h.link, (x, y));
         }
+        false
     }
 
-    fn over_link(&self, x: i32, y: i32) -> bool {
+    pub fn over_link(&self, x: i32, y: i32) -> bool {
         let (dx, dy) = (x, y - BAR + self.scroll);
-        y >= BAR && self.page.hotspots.iter().any(|h| dx >= h.x && dx < h.x + h.w && dy >= h.y && dy < h.y + h.h)
+        self.popup.is_none() && y >= BAR && self.page.hotspots.iter().any(|h| dx >= h.x && dx < h.x + h.w && dy >= h.y && dy < h.y + h.h)
     }
 
-    fn scroll_by(&mut self, d: i32) {
-        let max = (self.page.height - (self.height as i32 - BAR)).max(0);
-        self.scroll = (self.scroll + d).clamp(0, max);
+    pub fn scroll_by(&mut self, d: i32) {
+        let max = (self.page.height - (self.height as i32 - BAR).max(0)).max(0);
+        self.scroll = self.scroll.saturating_add(d).clamp(0, max);
+    }
+
+    pub fn key(&mut self, key: Key) -> bool {
+        let page = (self.height as i32 - BAR - 20).max(1);
+        match key {
+            Key::Escape => return self.popup.take().is_none(),
+            Key::Down => self.scroll_by(20),
+            Key::Up => self.scroll_by(-20),
+            Key::PageDown | Key::Space => self.scroll_by(page),
+            Key::PageUp => self.scroll_by(-page),
+            Key::Home => self.scroll = 0,
+            Key::End => self.scroll_by(i32::MAX),
+            Key::Backspace => self.back(),
+            Key::C => self.goto(self.help.contents_topic()),
+            Key::S => self.navigate(Page_::Index),
+            _ => {}
+        }
+        false
     }
 }
 
-pub fn run(args: &[String]) {
-    let mut file = None;
-    let mut context = None;
-    let mut topic = None;
-    let mut hash: Option<u32> = None;
-    let mut png_out = None;
-    let mut scroll = 0;
-    let mut start_index = false;
-    let mut about = false;
-    let (mut width, mut height) = (640usize, 520usize);
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let next = |i: &mut usize| -> String {
-            *i += 1;
-            args.get(*i).cloned().unwrap_or_default()
-        };
-        match a {
-            "--context" => context = next(&mut i).parse::<u32>().ok(),
-            "--topic" => topic = next(&mut i).parse::<usize>().ok(),
-            "--hash" => hash = next(&mut i).parse::<u32>().ok(),
-            "--png" => png_out = Some(next(&mut i)),
-            "--scroll" => scroll = next(&mut i).parse().unwrap_or(0),
-            "--index" => start_index = true,
-            "--about" => about = true,
-            "--size" => {
-                let s = next(&mut i);
-                if let Some((w, h)) = s.split_once('x') {
-                    width = w.parse().unwrap_or(width);
-                    height = h.parse().unwrap_or(height);
-                }
-            }
-            _ => file = Some(a.to_string()),
-        }
-        i += 1;
-    }
-    let help = match &file {
-        Some(f) => match HlpFile::open(f) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("gvwin help: {e}");
-                std::process::exit(1);
-            }
-        },
-        None => {
-            eprintln!("usage: gvwin {MODE} FILE.HLP [--context N] [--index] [--about] [--png OUT [--topic I]]");
-            std::process::exit(2);
-        }
-    };
-    let near = file.as_ref().and_then(|f| std::path::Path::new(f).parent().map(|p| p.to_path_buf())).unwrap_or_default();
-    let fonts = match FontSet::load(&font_dirs(if near.as_os_str().is_empty() { std::path::Path::new(".") } else { &near })) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("gvwin help: {e}");
-            std::process::exit(1);
-        }
-    };
-    let first = if about {
-        Page_::About
-    } else if start_index {
-        Page_::Index
-    } else if let Some(t) = topic {
-        Page_::Topic(t)
-    } else if let Some(t) = hash.and_then(|h| help.topic_by_hash(h)) {
-        Page_::Topic(t)
-    } else if let Some(n) = context {
-        Page_::Topic(help.topic_by_number(n).unwrap_or_else(|| help.contents_topic()))
-    } else {
-        Page_::Topic(help.contents_topic())
-    };
-    let mut v = Viewer { help, dir: if near.as_os_str().is_empty() { ".".into() } else { near.clone() }, fonts, pictures: HashMap::new(), history: Vec::new(), current: first, page: Page::default(), scroll: 0, popup: None, width, height };
-    v.lay();
-    if let Some(out) = png_out {
-        v.scroll_by(scroll);
-        let c = v.draw();
-        if let Err(e) = std::fs::write(&out, png::encode(&c.pixels, c.width, c.height)) {
-            eprintln!("gvwin help: {out}: {e}");
-            std::process::exit(1);
-        }
-        println!("{}", v.title());
-        return;
-    }
-    run_window(v);
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn run_window(mut v: Viewer) {
-    use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
-    let mut win = match Window::new(&v.title(), v.width, v.height, WindowOptions { resize: true, ..WindowOptions::default() }) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("gvwin help: cannot open a window: {e}");
-            std::process::exit(1);
+    #[test]
+    fn controls_stay_on_screen_at_small_and_fullscreen_widths() {
+        for width in [180, 1800] {
+            let rects = toolbar_buttons(width);
+            assert!(rects.iter().all(|&(x, w)| x >= 0 && w > 0 && x + w <= width as i32));
+            assert!(rects.windows(2).all(|r| r[0].0 + r[0].1 < r[1].0));
+            assert_eq!(close_left(width) + CLOSE_WIDTH, width as i32);
         }
-    };
-    win.set_target_fps(30);
-    let mut was_down = false;
-    let mut dirty = true;
-    let mut canvas = v.draw();
-    while win.is_open() && !win.is_key_down(Key::Escape) {
-        let (w, h) = win.get_size();
-        if (w, h) != (v.width, v.height) && w > 100 && h > 80 {
-            v.width = w;
-            v.height = h;
-            let keep = v.scroll;
-            v.lay();
-            v.scroll_by(keep);
-            dirty = true;
-        }
-        if let Some((_, dy)) = win.get_scroll_wheel() {
-            v.scroll_by((-dy * 3.0) as i32);
-            dirty = true;
-        }
-        for k in win.get_keys_pressed(KeyRepeat::Yes) {
-            match k {
-                Key::Down => v.scroll_by(20),
-                Key::Up => v.scroll_by(-20),
-                Key::PageDown | Key::Space => v.scroll_by(v.height as i32 - BAR - 20),
-                Key::PageUp => v.scroll_by(-(v.height as i32 - BAR - 20)),
-                Key::Home => v.scroll = 0,
-                Key::End => v.scroll_by(i32::MAX / 2),
-                Key::Backspace => v.back(),
-                Key::C => {
-                    let t = v.help.contents_topic();
-                    v.goto(t);
-                }
-                Key::S => {
-                    v.current = Page_::Index;
-                    v.lay();
-                }
-                _ => {}
-            }
-            dirty = true;
-        }
-        let down = win.get_mouse_down(MouseButton::Left);
-        if let Some((mx, my)) = win.get_mouse_pos(MouseMode::Discard) {
-            if down && !was_down {
-                v.click(mx as i32, my as i32);
-                dirty = true;
-            }
-            win.set_cursor_style(if v.over_link(mx as i32, my as i32) { minifb::CursorStyle::ClosedHand } else { minifb::CursorStyle::Arrow });
-        }
-        was_down = down;
-        if dirty {
-            canvas = v.draw();
-            win.set_title(&v.title());
-            dirty = false;
-        }
-        let _ = win.update_with_buffer(&canvas.pixels, canvas.width, canvas.height);
     }
-    let _ = LINK_COLOR;
 }

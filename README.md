@@ -33,8 +33,9 @@ GlobalView's LaserJet III Desktop Printing (using Xerox Interpress fonts) is emu
 
 ### Help
 
-The Help menu opens GlobalView's Windows Help documents in a separate window using the
-viewer built into `gvwin`, which draws with the Xerox fonts.
+The Help menu opens GlobalView's Windows Help documents inside the main window, using the
+Xerox fonts. Scroll with the mouse wheel or Page Up and Page Down, follow links or use
+the navigation buttons, and return to the workspace with Close or Escape.
 
 ### Integration features
 PC File Access (Use `[Drives] C=/home/me` to map DOS drives on non-Windows hosts), host clipboard integration, window control, launcher, DDE (on Windows), floppy drive emulation, networking (via Npcap or `devhawala/dodo` NetHub, see docs/network.md), WfW document conversion, Database Access (via host ODBC data sources), Quick Restart are supported.
