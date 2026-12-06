@@ -11,7 +11,7 @@ docs/stream-re.md. The port replaces each program by a native
 |---|---|---|---|
 | 0x01 | PCFILACC.EXE | PC File Access (PC directories as GlobalView file drawers, long names) | src/hostsvc/pcfile.rs |
 | 0x65 | CUTPASTE.EXE | Cut & Paste with the Windows clipboard | src/hostsvc/cutpaste.rs (host clipboard) |
-| 0x69 | GVWHELP.EXE | On-line help, Quick Tour, About box | src/hostsvc/help.rs (gvhelp viewer) |
+| 0x69 | GVWHELP.EXE | On-line help, Quick Tour, About box | src/hostsvc/help.rs (bundled WinHelp viewer) |
 | 0x6b | DRAGDROP.EXE | Drag & drop of Windows files onto the desktop | src/hostsvc/dragdrop.rs; host drops in src/frontend/hostdrop.rs |
 | 0x6c | WNDCTRL.EXE | Window control (Pilot connects at every boot: queries 0xa and 0xc, then closes); the close box and size changes are notified on the connection or on a stream to server 0x6a | src/hostsvc/window.rs |
 | 0x6e | BOOTSTR.EXE | Boot stream (GV Admin, docs/gvadmin-re.md) | src/hostsvc/admin.rs |

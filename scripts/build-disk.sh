@@ -35,7 +35,7 @@ if [ -z "$cd21" ] || [ -z "$cd22" ]; then
   cd21=${cd21:-$out/.work/300E57640_GVWin_2.1.iso.gz}
   cd22=${cd22:-$out/.work/301E57641_GVWin_2.2.iso}
 fi
-(cd "$here" && cargo build --release --bin gvbuild --bin gvwin --bin gvhelp)
+(cd "$here" && cargo build --release --bin gvbuild --bin gvwin)
 "$here/target/release/gvbuild" --cd "$cd21" --upgrade "$cd22" --lang US --printer-fonts off \
   --out "$out/GVWIN001.DSK" --work "$out/.work"
 if [ "$fonts" = 1 ]; then

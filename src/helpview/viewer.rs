@@ -1,20 +1,26 @@
-//! gvhelp: GlobalView's on-line help viewer. GVWin opened its help files (GVWIN.HLP,
-//! GVSYSMSG.HLP) with the Windows WinHelp engine through GVWHELP.EXE; the port's help service
-//! starts this program instead.
+//! GlobalView's on-line help window, opened in help mode by the GVWin executable.
 //!
 //! ```text
-//! gvhelp FILE.HLP [--context N | --hash H] [--index] [--about] [--size WxH]
-//!        [--png OUT.png [--topic I] [--scroll PX]]      render one page without a window
+//! gvwin --winhelp FILE.HLP [--context N | --hash H] [--index] [--about] [--size WxH]
+//!                  [--png OUT.png [--topic I] [--scroll PX]]
 //! ```
-use gvwin::frontend::png;
-use gvwin::helpview::{font_dirs, render, Canvas, FontSet, Hotspot, Layouter, Page, LINK_COLOR};
+use super::{font_dirs, render, Canvas, FontSet, Hotspot, Layouter, Page, Style, LINK_COLOR};
+use crate::frontend::png;
 use std::collections::HashMap;
+use std::process::Command;
 use winhelp::{HlpFile, Item, Link, Paragraph, Picture, Topic};
 
 const BAR: i32 = 30;
 const BG: u32 = 0xffffff;
 const BAR_BG: u32 = 0xc0c0c0;
 const BUTTONS: [&str; 5] = ["Contents", "Search", "Back", "<<", ">>"];
+pub const MODE: &str = "--winhelp";
+
+pub fn command() -> std::io::Result<Command> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg(MODE);
+    Ok(cmd)
+}
 
 enum Page_ {
     Topic(usize),
@@ -108,7 +114,7 @@ impl Viewer {
     fn button_rects(&mut self) -> Vec<(i32, i32, i32)> {
         let mut x = 6;
         let mut v = Vec::new();
-        let st = gvwin::helpview::Style { bold: true, ..Default::default() };
+        let st = Style { bold: true, ..Default::default() };
         for b in BUTTONS {
             let w = self.fonts.text_width(&st, b) as i32 + 16;
             v.push((x, w, 0));
@@ -123,7 +129,7 @@ impl Viewer {
         // button bar
         c.fill(0, 0, self.width as i32, BAR, BAR_BG);
         c.fill(0, BAR - 1, self.width as i32, 1, 0x808080);
-        let st = gvwin::helpview::Style { bold: true, ..Default::default() };
+        let st = Style { bold: true, ..Default::default() };
         let rects = self.button_rects();
         for (i, (x, w, _)) in rects.iter().enumerate() {
             let enabled = match i {
@@ -134,7 +140,7 @@ impl Viewer {
             c.fill(*x, 4, *w, BAR - 9, 0xe0e0e0);
             c.frame(*x, 4, *w, BAR - 9, 0x404040);
             let col = if enabled { 0 } else { 0x909090 };
-            let s = gvwin::helpview::Style { color: col, ..st.clone() };
+            let s = Style { color: col, ..st.clone() };
             self.fonts.draw(&mut c, &s, (*x + 8) as f32, (BAR - 10) as f32, BUTTONS[i]);
         }
         if let Some((pg, px, py)) = &self.popup {
@@ -185,11 +191,11 @@ impl Viewer {
             .and_then(|rd| rd.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name)))
             .map(|e| e.path());
         let Some(path) = path else {
-            eprintln!("gvhelp: {file} not found next to this help file");
+            eprintln!("gvwin help: {file} not found next to this help file");
             return;
         };
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).arg(&path).arg("--hash").arg(hash.to_string()).spawn();
+        if let Ok(mut cmd) = command() {
+            let _ = cmd.arg(&path).arg("--hash").arg(hash.to_string()).spawn();
         }
     }
 
@@ -213,7 +219,7 @@ impl Viewer {
                 self.current = Page_::Index;
                 self.lay();
             }
-            _ => eprintln!("gvhelp: macro not supported: {m}"),
+            _ => eprintln!("gvwin help: macro not supported: {m}"),
         }
     }
 
@@ -288,8 +294,7 @@ impl Viewer {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub fn run(args: &[String]) {
     let mut file = None;
     let mut context = None;
     let mut topic = None;
@@ -329,16 +334,12 @@ fn main() {
         Some(f) => match HlpFile::open(f) {
             Ok(h) => h,
             Err(e) => {
-                eprintln!("gvhelp: {e}");
+                eprintln!("gvwin help: {e}");
                 std::process::exit(1);
             }
         },
-        None if about => HlpFile::parse(Vec::new()).unwrap_or_else(|_| {
-            eprintln!("usage: gvhelp FILE.HLP [--context N] [--index] [--about] [--png OUT [--topic I]]");
-            std::process::exit(2)
-        }),
         None => {
-            eprintln!("usage: gvhelp FILE.HLP [--context N] [--index] [--about] [--png OUT [--topic I]]");
+            eprintln!("usage: gvwin {MODE} FILE.HLP [--context N] [--index] [--about] [--png OUT [--topic I]]");
             std::process::exit(2);
         }
     };
@@ -346,7 +347,7 @@ fn main() {
     let fonts = match FontSet::load(&font_dirs(if near.as_os_str().is_empty() { std::path::Path::new(".") } else { &near })) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("gvhelp: {e}");
+            eprintln!("gvwin help: {e}");
             std::process::exit(1);
         }
     };
@@ -369,7 +370,7 @@ fn main() {
         v.scroll_by(scroll);
         let c = v.draw();
         if let Err(e) = std::fs::write(&out, png::encode(&c.pixels, c.width, c.height)) {
-            eprintln!("gvhelp: {out}: {e}");
+            eprintln!("gvwin help: {out}: {e}");
             std::process::exit(1);
         }
         println!("{}", v.title());
@@ -383,7 +384,7 @@ fn run_window(mut v: Viewer) {
     let mut win = match Window::new(&v.title(), v.width, v.height, WindowOptions { resize: true, ..WindowOptions::default() }) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("gvhelp: cannot open a window: {e}");
+            eprintln!("gvwin help: cannot open a window: {e}");
             std::process::exit(1);
         }
     };

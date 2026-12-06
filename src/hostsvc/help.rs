@@ -25,7 +25,7 @@ pub enum HelpRequest {
     /// WinExec of the tutorial command line.
     Tutorial(String),
     /// The about box.
-    About,
+    About(PathBuf),
 }
 
 /// Topic table at GVWHELP ds:0x1a, indexed by the argument of command 4.
@@ -96,7 +96,7 @@ impl StreamService for HelpService {
                 reply(7, s)
             }
             8 => {
-                let s = if (self.run)(HelpRequest::About) { 0 } else { 1 };
+                let s = if (self.run)(HelpRequest::About(self.help_file.clone())) { 0 } else { 1 };
                 reply(9, s)
             }
             0xa => {
@@ -140,6 +140,8 @@ mod tests {
         assert_eq!(log.borrow()[0], HelpRequest::Context("gvwin.hlp".into(), 0xc014));
         assert_eq!(s.receive(&req(4, 2), None), vec![reply(5, 1)]);
         assert_eq!(s.receive(&req(6, 0), None), vec![reply(7, 3)]);
+        assert_eq!(s.receive(&req(8, 0), None), vec![reply(9, 0)]);
+        assert_eq!(log.borrow()[1], HelpRequest::About("gvwin.hlp".into()));
         assert!(!s.finished());
         assert_eq!(s.receive(&req(0xa, 0), None), vec![reply(0xb, 0)]);
         assert!(s.finished());
