@@ -11,7 +11,7 @@ use gvwin::frontend::display::{self, DisplayKind};
 use gvwin::frontend::hostprint::{self, PrintMode};
 use gvwin::frontend::keyboard::{pc_key, KeyTable, PcKey};
 use gvwin::frontend::png;
-use gvwin::helpview::{font_dirs, viewer::Viewer, Canvas, FontSet, Style};
+use gvwin::helpview::{font_dirs, viewer::{Panel, Viewer}, Canvas, FontSet, Style};
 use gvwin::hostsvc::{self, help::{HelpRequest, HelpService}, window::{self, WinAction, WinCtl, WindowService}};
 use mesa::agents::{idx, io_region_pages, AgentConfig, DisplayAgent, GuamAgents, Host, StreamService};
 use mesa::boot::BootDevice;
@@ -1124,8 +1124,7 @@ fn run_window(
     let mut dialog: Option<Dialog> = None;
     let mut close_sent: Option<Instant> = None;
     let mut dlg_down = false;
-    let mut help = None;
-    let mut help_frame: Option<Canvas> = None;
+    let mut help: Option<Panel> = None;
     let mut help_down = false;
     let mut ignore_help_buttons = [false; 3];
     loop {
@@ -1249,7 +1248,8 @@ fn run_window(
                 Some(0) if d.terminate => break,
                 Some(_) => {
                     dialog = None;
-                    if help.is_some() {
+                    if let Some(panel) = &mut help {
+                        panel.cancel_drag();
                         help_down = down;
                         if let Some(host) = host_win.as_mut() {
                             host.set_scroll_bars(None, None);
@@ -1267,52 +1267,33 @@ fn run_window(
             buttons = [false; 3];
             was_active = false;
             help_down = win.get_mouse_down(MouseButton::Left);
-            help = Some(viewer);
-            help_frame = None;
+            help = Some(Panel::new(viewer));
             if let Some(host) = host_win.as_mut() {
                 host.set_scroll_bars(None, None);
             }
         }
-        if let Some(viewer) = &mut help {
+        if let Some(panel) = &mut help {
             let (ww, wh) = client_size(&win, host_win.as_ref());
-            let mut dirty = viewer.resize(ww, wh);
+            let (cw, ch) = (screen.width * scale, screen.height * scale);
+            let (vw, vh, ..) = view.bars(ww, wh, cw, ch);
             let down = win.get_mouse_down(MouseButton::Left);
-            let pointer = client_mouse_pos(&win, host_win.as_ref(), MouseMode::Discard);
-            let mut close = false;
-            if let Some((x, y)) = pointer {
-                if down && !help_down {
-                    close = viewer.click(x as i32, y as i32);
-                    dirty = true;
-                }
-            }
+            let pointer = client_mouse_pos(&win, host_win.as_ref(), MouseMode::Pass);
+            let wheel = win.get_scroll_wheel().map_or(0.0, |(_, dy)| dy);
+            let (mut close, cursor) = panel.mouse((vw, vh), pointer, down, down && !help_down, wheel);
             help_down = down;
-            if let Some((_, dy)) = win.get_scroll_wheel() {
-                viewer.scroll_by((-dy * 24.0) as i32);
-                dirty = true;
-            }
             for key in win.get_keys_pressed(KeyRepeat::Yes) {
                 if key != Key::Escape || win.is_key_pressed(Key::Escape, KeyRepeat::No) {
-                    close |= viewer.key(key);
-                    dirty = true;
+                    close |= panel.key(key);
                 }
             }
             shared.borrow_mut().warp = None;
-            let style = if pointer.is_some_and(|(x, y)| viewer.over_link(x as i32, y as i32)) {
-                minifb::CursorStyle::ClosedHand
-            } else {
-                minifb::CursorStyle::Arrow
-            };
-            win.set_cursor_style(style);
+            win.set_cursor_style(cursor);
             show_host_cursor(&mut win, &mut host_cursor, true);
-            if help_frame.as_ref().is_none_or(|c| (c.width, c.height) != (ww, wh)) {
-                help_frame = Some(Canvas::new(ww, wh, 0));
-                dirty = true;
-            }
-            let canvas = help_frame.as_mut().unwrap();
-            if dirty {
-                viewer.draw(canvas);
-            }
-            win.update_with_buffer(&canvas.pixels, ww, wh).map_err(|e| e.to_string())?;
+            screen.render(m);
+            display::upscale(&screen.pixels, screen.width, screen.height, scale, &mut scaled);
+            view.compose(&scaled, cw, ch, &mut frame_buf, ww, wh);
+            panel.draw_over(&mut frame_buf, ww, (vw, vh));
+            win.update_with_buffer(&frame_buf, ww, wh).map_err(|e| e.to_string())?;
             last_pos = win.get_position();
             last_size = (ww, wh);
             if close {
@@ -1320,7 +1301,6 @@ fn run_window(
                     .map(|button| win.get_mouse_down(button));
                 win.set_cursor_style(minifb::CursorStyle::Arrow);
                 help = None;
-                help_frame = None;
             }
             continue;
         }

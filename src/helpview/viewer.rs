@@ -1,6 +1,6 @@
 //! GlobalView's in-window online help.
 use super::{font_dirs, render, Canvas, FontSet, Layouter, Page, Style};
-use minifb::Key;
+use minifb::{CursorStyle, Key};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -12,6 +12,164 @@ const BG: u32 = 0xffffff;
 const BAR_BG: u32 = 0xc0c0c0;
 const BUTTONS: [&str; 5] = ["Contents", "Search", "Back", "<<", ">>"];
 const CLOSE_WIDTH: i32 = 56;
+const GRIP: i32 = 16;
+const DEFAULT_SIZE: (i32, i32) = (640, 520);
+const MIN_SIZE: (i32, i32) = (240, 160);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+impl Rect {
+    fn local(self, (x, y): (i32, i32)) -> Option<(i32, i32)> {
+        let (x, y) = (x - self.x, y - self.y);
+        (x >= 0 && y >= 0 && x < self.w && y < self.h).then_some((x, y))
+    }
+
+    fn grip(self, x: i32, y: i32) -> bool {
+        x >= self.w - GRIP && y >= BAR.max(self.h - GRIP)
+    }
+}
+
+struct Geometry {
+    size: (i32, i32),
+    origin: Option<(i32, i32)>,
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Self { size: DEFAULT_SIZE, origin: None }
+    }
+}
+
+impl Geometry {
+    fn rect(&self, (vw, vh): (i32, i32)) -> Rect {
+        let mx = (vw / 10).min(12);
+        let my = (vh / 10).min(12);
+        let w = self.size.0.clamp(0, vw - 2 * mx);
+        let h = self.size.1.clamp(0, vh - 2 * my);
+        let (x, y) = self.origin.unwrap_or(((vw - w) / 2, (vh - h) / 2));
+        Rect { x: x.clamp(mx, vw - w - mx), y: y.clamp(my, vh - h - my), w, h }
+    }
+
+    fn drag(&mut self, start: Rect, (dx, dy): (i32, i32), resize: bool, (vw, vh): (i32, i32)) {
+        if resize {
+            let max_w = vw - start.x - (vw / 10).min(12);
+            let max_h = vh - start.y - (vh / 10).min(12);
+            self.size = (
+                (start.w + dx).clamp(MIN_SIZE.0.min(max_w), max_w),
+                (start.h + dy).clamp(MIN_SIZE.1.min(max_h), max_h),
+            );
+            self.origin = Some((start.x, start.y));
+        } else {
+            self.origin = Some((start.x + dx, start.y + dy));
+            let r = self.rect((vw, vh));
+            self.origin = Some((r.x, r.y));
+        }
+    }
+}
+
+struct Drag {
+    point: (i32, i32),
+    rect: Rect,
+    viewport: (i32, i32),
+    resize: bool,
+}
+
+pub struct Panel {
+    viewer: Viewer,
+    geometry: Geometry,
+    drag: Option<Drag>,
+    canvas: Canvas,
+    dirty: bool,
+}
+
+impl Panel {
+    pub fn new(viewer: Viewer) -> Self {
+        Self { viewer, geometry: Geometry::default(), drag: None, canvas: Canvas::new(0, 0, BG), dirty: true }
+    }
+
+    pub fn cancel_drag(&mut self) {
+        self.drag = None;
+    }
+
+    pub fn mouse(
+        &mut self, size: (usize, usize), point: Option<(f32, f32)>, down: bool, pressed: bool, wheel: f32,
+    ) -> (bool, CursorStyle) {
+        let viewport = (size.0 as i32, size.1 as i32);
+        let rect = self.geometry.rect(viewport);
+        if !down || self.drag.as_ref().is_some_and(|d| d.viewport != viewport) {
+            self.cancel_drag();
+        }
+        self.dirty |= self.viewer.resize(rect.w as usize, rect.h as usize);
+        let Some((x, y)) = point.map(|(x, y)| (x.floor() as i32, y.floor() as i32)) else {
+            return (false, CursorStyle::Arrow);
+        };
+        if let Some(drag) = &self.drag {
+            self.geometry.drag(drag.rect, (x - drag.point.0, y - drag.point.1), drag.resize, viewport);
+            return (false, if drag.resize { CursorStyle::ResizeAll } else { CursorStyle::ClosedHand });
+        }
+        let Some((lx, ly)) = rect.local((x, y)) else {
+            return (false, CursorStyle::Arrow);
+        };
+        let resize = rect.grip(lx, ly);
+        let title = ly < CAPTION && lx < close_left(rect.w as usize);
+        if pressed && (resize || title) {
+            self.drag = Some(Drag { point: (x, y), rect, viewport, resize });
+            return (false, if resize { CursorStyle::ResizeAll } else { CursorStyle::ClosedHand });
+        }
+        if wheel != 0.0 {
+            self.viewer.scroll_by((-wheel * 24.0) as i32);
+            self.dirty = true;
+        }
+        let close = if pressed {
+            self.dirty = true;
+            self.viewer.click(lx, ly)
+        } else {
+            false
+        };
+        let cursor = if resize {
+            CursorStyle::ResizeAll
+        } else if title {
+            CursorStyle::OpenHand
+        } else if self.viewer.over_link(lx, ly) {
+            CursorStyle::ClosedHand
+        } else {
+            CursorStyle::Arrow
+        };
+        (close, cursor)
+    }
+
+    pub fn key(&mut self, key: Key) -> bool {
+        self.dirty = true;
+        self.viewer.key(key)
+    }
+
+    pub fn draw_over(&mut self, frame: &mut [u32], stride: usize, viewport: (usize, usize)) {
+        let Rect { x, y, w, h } = self.geometry.rect((viewport.0 as i32, viewport.1 as i32));
+        let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.dirty |= self.viewer.resize(w, h);
+        if (self.canvas.width, self.canvas.height) != (w, h) {
+            self.canvas = Canvas::new(w, h, BG);
+            self.dirty = true;
+        }
+        if self.dirty {
+            self.viewer.draw(&mut self.canvas);
+            self.dirty = false;
+        }
+        for row in 0..h {
+            let at = (y + row) * stride + x;
+            frame[at..at + w].copy_from_slice(&self.canvas.pixels[row * w..(row + 1) * w]);
+        }
+    }
+}
 
 fn close_left(width: usize) -> i32 {
     (width as i32 - CLOSE_WIDTH).max(0)
@@ -96,7 +254,7 @@ impl Viewer {
         })
     }
 
-    pub fn resize(&mut self, width: usize, height: usize) -> bool {
+    fn resize(&mut self, width: usize, height: usize) -> bool {
         if (width, height) == (self.width, self.height) {
             return false;
         }
@@ -150,7 +308,7 @@ impl Viewer {
         format!("{} - {}", if self.help.title.is_empty() { "Help" } else { &self.help.title }, t)
     }
 
-    pub fn draw(&mut self, c: &mut Canvas) {
+    fn draw(&mut self, c: &mut Canvas) {
         c.pixels.fill(BG);
         render(&self.page, &self.help, &mut self.fonts, &mut self.pictures, c, 0, BAR, self.scroll);
         c.fill(0, 0, self.width as i32, BAR, BAR_BG);
@@ -187,6 +345,18 @@ impl Viewer {
             c.frame(*px, *py, w, h, 0);
             render(pg, &self.help, &mut self.fonts, &mut self.pictures, c, *px, *py, 0);
         }
+        let (w, h) = (self.width as i32, self.height as i32);
+        let footer = BAR.max(h - GRIP);
+        c.fill(0, footer, w, h - footer, BAR_BG);
+        for len in [5, 9, 13] {
+            for i in 0..len {
+                let y = h - 3 - (len - 1 - i);
+                if y >= footer {
+                    c.fill(w - 3 - i, y, 1, 1, 0x404040);
+                }
+            }
+        }
+        c.frame(0, 0, w, h, 0x404040);
     }
 
     fn follow(&mut self, link: &Link, at: (i32, i32)) {
@@ -199,11 +369,11 @@ impl Viewer {
             Link::Popup { hash, file: None } => {
                 if let Some(t) = self.help.topic_by_hash(*hash) {
                     let topic = self.help.topics[t].clone();
-                    let w = (self.width as i32 * 2 / 3).clamp(200, 480);
+                    let w = (self.width as i32 * 2 / 3).clamp(200, 480).min((self.width as i32 - 12).max(1));
                     let mut l = Layouter { help: &self.help, fonts: &mut self.fonts, pictures: &mut self.pictures };
                     let pg = l.layout(&topic, w);
                     let x = at.0.min(self.width as i32 - w - 8).max(4);
-                    let y = (at.1 + 16).min(self.height as i32 - pg.height - 8).max(BAR + 4);
+                    let y = (at.1 + 16).min(self.height as i32 - GRIP - pg.height - 8).max(BAR + 4);
                     self.popup = Some((pg, x, y));
                 }
             }
@@ -290,11 +460,14 @@ impl Viewer {
         }
     }
 
-    pub fn click(&mut self, x: i32, y: i32) -> bool {
+    fn click(&mut self, x: i32, y: i32) -> bool {
         if y < CAPTION && x >= close_left(self.width) {
             return true;
         }
         if self.popup.take().is_some() {
+            return false;
+        }
+        if y >= self.height as i32 - GRIP {
             return false;
         }
         if y < BAR {
@@ -323,18 +496,18 @@ impl Viewer {
         false
     }
 
-    pub fn over_link(&self, x: i32, y: i32) -> bool {
+    fn over_link(&self, x: i32, y: i32) -> bool {
         let (dx, dy) = (x, y - BAR + self.scroll);
-        self.popup.is_none() && y >= BAR && self.page.hotspots.iter().any(|h| dx >= h.x && dx < h.x + h.w && dy >= h.y && dy < h.y + h.h)
+        self.popup.is_none() && (BAR..self.height as i32 - GRIP).contains(&y) && self.page.hotspots.iter().any(|h| dx >= h.x && dx < h.x + h.w && dy >= h.y && dy < h.y + h.h)
     }
 
-    pub fn scroll_by(&mut self, d: i32) {
-        let max = (self.page.height - (self.height as i32 - BAR).max(0)).max(0);
+    fn scroll_by(&mut self, d: i32) {
+        let max = (self.page.height - (self.height as i32 - BAR - GRIP).max(0)).max(0);
         self.scroll = self.scroll.saturating_add(d).clamp(0, max);
     }
 
-    pub fn key(&mut self, key: Key) -> bool {
-        let page = (self.height as i32 - BAR - 20).max(1);
+    fn key(&mut self, key: Key) -> bool {
+        let page = (self.height as i32 - BAR - GRIP - 20).max(1);
         match key {
             Key::Escape => return self.popup.take().is_none(),
             Key::Down => self.scroll_by(20),
@@ -364,5 +537,25 @@ mod tests {
             assert!(rects.windows(2).all(|r| r[0].0 + r[0].1 < r[1].0));
             assert_eq!(close_left(width) + CLOSE_WIDTH, width as i32);
         }
+    }
+
+    #[test]
+    fn panel_geometry_stays_inside_host_viewport() {
+        let mut geometry = Geometry::default();
+        let viewport = (1000, 800);
+        let start = geometry.rect(viewport);
+        assert_eq!(start, Rect { x: 180, y: 140, w: 640, h: 520 });
+        assert_eq!(start.local((180, 140)), Some((0, 0)));
+        assert_eq!(start.local((179, 140)), None);
+        assert_eq!(geometry.rect((1800, 1130)), Rect { x: 580, y: 305, ..start });
+
+        geometry.drag(start, (1000, -1000), false, viewport);
+        let moved = geometry.rect(viewport);
+        assert_eq!(moved, Rect { x: 348, y: 12, ..start });
+        geometry.drag(moved, (-1000, 1000), true, viewport);
+        let resized = geometry.rect(viewport);
+        assert_eq!(resized, Rect { w: 240, h: 776, ..moved });
+        assert_eq!(geometry.rect((200, 120)), Rect { x: 12, y: 12, w: 176, h: 96 });
+        assert_eq!(geometry.rect(viewport), resized);
     }
 }
