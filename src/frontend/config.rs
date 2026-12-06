@@ -234,7 +234,7 @@ impl Config {
         Ok(Config {
             real_pages,
             virtual_pages,
-            width: (width + 15) & !15,
+            width,
             height,
             color: color.unwrap_or(ini_color),
             scale: scale.unwrap_or(ini.get_int("Display", "Scale", 1).max(1) as usize),
@@ -268,5 +268,20 @@ impl Config {
             germ_path,
             ini,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+    use crate::frontend::viewport::Viewport;
+
+    #[test]
+    fn exact_fit_workspace_does_not_need_native_scrollbars() {
+        let cfg = Config::from_args(&["--size".into(), "1800x1130".into()]).unwrap();
+        let mut view = Viewport::native(15);
+        assert_eq!(view.bars(1800, 1130, cfg.width, cfg.height), (1800, 1130, false, false));
+        assert_eq!(view.bars(1800, 1145, cfg.width, cfg.height + 16), (1785, 1130, true, true));
+        assert_eq!(view.bars(1800, 1130, cfg.width, cfg.height), (1800, 1130, false, false));
     }
 }
