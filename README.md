@@ -23,7 +23,8 @@ to run from that directory.
 
 ## Options and features
 
-Use `gvwin --help` to list all the command line options. See the GVWIN.INI file for configuration.
+Use `gvwin --help` to list all the command-line options. See the
+[`GVWIN.INI` configuration reference](docs/configuration.md) for file settings.
 
 Use `gvwin --dir gvwin-2.2 --admin` to open the GV Admin menu.
 
