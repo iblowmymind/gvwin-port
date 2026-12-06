@@ -48,7 +48,8 @@ and the Launcher are further companions started from the `[AutoRun]` section of 
                      the packaged-build data directory (docs/packaging.md);
   * `src/helpview` – the help viewer drawn with the Xerox TrueType fonts;
   * binaries: `gvwin` (GVWMAIN: window or headless), `gvbuild` (Setup's disk builder),
-    `gvhelp` (WinHelp viewer), `gvdisk` (raw <-> dynamic disks), `gvexpand` (SZDD files).
+    `gvdisk` (raw <-> dynamic disks), `gvexpand` (SZDD files). The WinHelp viewer runs in
+    a separate window using `gvwin --winhelp`.
 
 ## Reverse-engineering sources and tools
 The primary source is reverse engineering of the GVWin 2.2 binaries (GVWMAIN.EXE, NATIVINS.DLL,
@@ -188,4 +189,3 @@ image (360 KB to 2.88 MB, geometry from its size) as drive A:; a read-only file 
 write-protected diskette. Write-deleted and read-ID requests, which GVWMAIN never completes,
 get invalidOperation. Checked in GlobalView: Floppy Disk Properties → Format on a blank 1.44 MB
 image, a document copied onto it and back, the volume read again after a restart.
-

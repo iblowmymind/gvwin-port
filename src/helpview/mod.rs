@@ -1,10 +1,12 @@
 //! Help viewer engine: lays out WinHelp topics ([`winhelp`]) and draws them into a pixel
 //! buffer with the Xerox TrueType fonts GVWin installs (Xerox Modern for sans-serif faces,
-//! Xerox Classic for serif ones). Used by the `gvhelp` program, which plays the part the
+//! Xerox Classic for serif ones). Used by the bundled viewer, which plays the part the
 //! Windows WinHelp engine played for GVWin's on-line help.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use winhelp::{HlpFile, Item, Link, Paragraph, Picture, Topic};
+
+pub mod viewer;
 
 /// Pixels per help unit (half a point) at 96 dpi.
 const UNIT: f32 = 96.0 / 144.0;

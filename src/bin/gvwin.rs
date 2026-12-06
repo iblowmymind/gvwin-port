@@ -11,7 +11,7 @@ use gvwin::frontend::display::{self, DisplayKind};
 use gvwin::frontend::hostprint::{self, PrintMode};
 use gvwin::frontend::keyboard::{pc_key, KeyTable, PcKey};
 use gvwin::frontend::png;
-use gvwin::helpview::{font_dirs, Canvas, FontSet, Style};
+use gvwin::helpview::{font_dirs, viewer, Canvas, FontSet, Style};
 use gvwin::hostsvc::{self, help::{HelpRequest, HelpService}, window::{self, WinAction, WinCtl, WindowService}};
 use mesa::agents::{idx, io_region_pages, AgentConfig, DisplayAgent, GuamAgents, Host, StreamService};
 use mesa::boot::BootDevice;
@@ -163,25 +163,21 @@ struct HelpConfig {
     gvwin_dir: std::path::PathBuf,
 }
 
-/// Carry out a request of the on-line help service: the help viewer is our own `gvhelp`
-/// program next to this executable (GVWin used the Windows WinHelp engine).
+/// Run the bundled viewer in its own window without interrupting the emulator event loop.
 fn run_help(req: HelpRequest) -> bool {
     eprintln!("help: {req:?}");
-    let viewer = std::env::current_exe().ok().map(|p| p.with_file_name(if cfg!(windows) { "gvhelp.exe" } else { "gvhelp" }));
     let mut cmd = match &req {
         HelpRequest::Index(f) | HelpRequest::Context(f, _) => {
-            let Some(v) = viewer.filter(|v| v.exists()) else { return false };
-            let mut c = std::process::Command::new(v);
+            let Ok(mut c) = viewer::command() else { return false };
             c.arg(f);
             if let HelpRequest::Context(_, ctx) = req {
                 c.arg("--context").arg(ctx.to_string());
             }
             c
         }
-        HelpRequest::About => {
-            let Some(v) = viewer.filter(|v| v.exists()) else { return true };
-            let mut c = std::process::Command::new(v);
-            c.arg("--about");
+        HelpRequest::About(f) => {
+            let Ok(mut c) = viewer::command() else { return false };
+            c.arg(f).arg("--about");
             c
         }
         HelpRequest::Tutorial(line) => {
@@ -495,6 +491,9 @@ fn single_instance(cfg: &Config) -> Option<std::fs::File> {
 fn main() {
     attach_console();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == viewer::MODE) {
+        return viewer::run(&args[1..]);
+    }
     // packaged: run from the per-user data directory, unpacking the installation on first run
     let data_dir = match gvwin::frontend::userdata::prepare(&args) {
         Some(Ok(d)) => {

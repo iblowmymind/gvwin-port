@@ -1,6 +1,6 @@
 //! Reader for Windows 3.x Help files (.HLP), the format of GVWin's on-line help (GVWIN.HLP,
 //! GVSYSMSG.HLP). GVWin showed them with the Windows WinHelp engine; this crate decodes them so
-//! the port can show them itself (`gvhelp`).
+//! the port can show them in its bundled WinHelp viewer.
 //!
 //! Format (WinHelp 3.0/3.1): a small file system of internal files located through a B+tree
 //! directory. `|SYSTEM` has the version and title, `|TOPIC` the topics as a chain of TOPICLINK
