@@ -24,9 +24,24 @@ pub enum MenuCommand {
 /// Lock-key state: Caps Lock, Num Lock, Scroll Lock.
 pub type Locks = [bool; 3];
 
+/// A host scroll bar's range (window pixels): content length, visible length, position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bar {
+    pub total: usize,
+    pub page: usize,
+    pub pos: usize,
+}
+
+impl Bar {
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    fn max(&self) -> usize {
+        self.total.saturating_sub(self.page)
+    }
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 mod imp {
-    use super::{Locks, MenuCommand, WinState};
+    use super::{Bar, Locks, MenuCommand, WinState};
     use std::ffi::CString;
     use std::os::raw::{c_long, c_uint};
     use x11_dl::xlib;
@@ -101,6 +116,14 @@ mod imp {
         pub fn menu_command(&mut self) -> Option<MenuCommand> {
             None
         }
+        /// X11 has no scroll bar of its own (toolkits draw theirs): the viewport draws them.
+        pub fn bar_room(&self) -> Option<usize> {
+            None
+        }
+        pub fn scroll_requests(&mut self, _h: Option<Bar>, _v: Option<Bar>) -> (Option<usize>, Option<usize>) {
+            (None, None)
+        }
+        pub fn set_scroll_bars(&mut self, _h: Option<Bar>, _v: Option<Bar>) {}
     }
 
     impl Drop for HostWin {
@@ -114,11 +137,12 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use super::{Locks, MenuCommand, WinState};
+    use super::{Bar, Locks, MenuCommand, WinState};
     use crate::hostsvc::window::{TERMINATE_CAPTION, TERMINATE_TEXT};
     use std::sync::Mutex;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::Controls::{SetScrollInfo, ShowScrollBar};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -126,6 +150,8 @@ mod imp {
     const ID_HELP: usize = 0xe001;
     static OLD_PROC: Mutex<isize> = Mutex::new(0);
     static COMMANDS: Mutex<Vec<MenuCommand>> = Mutex::new(Vec::new());
+    /// WM_HSCROLL / WM_VSCROLL: (vertical, request code, thumb position)
+    static SCROLLS: Mutex<Vec<(bool, u32, i32)>> = Mutex::new(Vec::new());
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
@@ -139,6 +165,17 @@ mod imp {
             }
             WM_SYSCOMMAND if wp == ID_TERMINATE => {
                 COMMANDS.lock().unwrap().push(MenuCommand::Terminate);
+                return 0;
+            }
+            // GVWMAIN 0x13bf4: the window's own scroll bars
+            WM_HSCROLL | WM_VSCROLL => {
+                let vertical = msg == WM_VSCROLL;
+                let code = (wp & 0xffff) as u32;
+                let mut si: SCROLLINFO = std::mem::zeroed();
+                si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+                si.fMask = SIF_TRACKPOS;
+                GetScrollInfo(hwnd, if vertical { SB_VERT } else { SB_HORZ }, &mut si);
+                SCROLLS.lock().unwrap().push((vertical, code, si.nTrackPos));
                 return 0;
             }
             // GVWMAIN 0xe5a7: Windows is ending the session: the Terminate warning first
@@ -161,6 +198,8 @@ mod imp {
         hwnd: HWND,
         /// the window rectangle before Full Screen
         normal: Option<RECT>,
+        /// the scroll bars as last shown (horizontal, vertical)
+        bars: (Option<Bar>, Option<Bar>),
     }
 
     impl HostWin {
@@ -186,7 +225,7 @@ mod imp {
                     }
                 }
             }
-            Some(HostWin { hwnd, normal: None })
+            Some(HostWin { hwnd, normal: None, bars: (None, None) })
         }
         pub fn warp(&self, x: i32, y: i32) {
             let mut p = POINT { x, y };
@@ -234,16 +273,69 @@ mod imp {
             let mut c = COMMANDS.lock().unwrap();
             if c.is_empty() { None } else { Some(c.remove(0)) }
         }
+        /// Windows' scroll bars lie outside the client area: they take none of it.
+        pub fn bar_room(&self) -> Option<usize> {
+            Some(0)
+        }
+        /// The positions the user asked for with the scroll bars since the last call: arrows a
+        /// line (32 pixels), the track a page, the thumb where it is dragged.
+        pub fn scroll_requests(&mut self, h: Option<Bar>, v: Option<Bar>) -> (Option<usize>, Option<usize>) {
+            let (mut x, mut y) = (None, None);
+            for (vertical, code, track) in std::mem::take(&mut *SCROLLS.lock().unwrap()) {
+                let (Some(b), slot) = (if vertical { v } else { h }, if vertical { &mut y } else { &mut x }) else { continue };
+                let cur = slot.unwrap_or(b.pos) as i64;
+                let (line, page, max) = (32i64, b.page.max(1) as i64, b.max() as i64);
+                let to = match code as i32 {
+                    SB_LINEUP => cur - line,
+                    SB_LINEDOWN => cur + line,
+                    SB_PAGEUP => cur - page,
+                    SB_PAGEDOWN => cur + page,
+                    SB_THUMBTRACK | SB_THUMBPOSITION => track as i64,
+                    SB_TOP => 0,
+                    SB_BOTTOM => max,
+                    _ => continue,
+                };
+                *slot = Some(to.clamp(0, max) as usize);
+            }
+            (x, y)
+        }
+        /// Show, update or hide the window's scroll bars (SetScrollInfo / ShowScrollBar).
+        pub fn set_scroll_bars(&mut self, h: Option<Bar>, v: Option<Bar>) {
+            for (bar, new, old) in [(SB_HORZ, h, &mut self.bars.0), (SB_VERT, v, &mut self.bars.1)] {
+                if new == *old {
+                    continue;
+                }
+                *old = new;
+                unsafe {
+                    match new {
+                        Some(b) => {
+                            let mut si: SCROLLINFO = std::mem::zeroed();
+                            si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+                            si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+                            si.nMin = 0;
+                            si.nMax = b.total.saturating_sub(1) as i32;
+                            si.nPage = b.page as u32;
+                            si.nPos = b.pos as i32;
+                            SetScrollInfo(self.hwnd, bar, &si, 1);
+                            ShowScrollBar(self.hwnd, bar, 1);
+                        }
+                        None => {
+                            ShowScrollBar(self.hwnd, bar, 0);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
 /// macOS: the window library's handle is its NSWindow.
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{Locks, MenuCommand, WinState};
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    use objc2_foundation::{NSPoint, NSRect};
+    use super::{Bar, Locks, MenuCommand, WinState};
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -262,12 +354,90 @@ mod imp {
 
     pub struct HostWin {
         win: *mut AnyObject,
+        /// NSScrollers on the content view (horizontal, vertical), created when first needed
+        scrollers: [*mut AnyObject; 2],
+        /// the bars as last shown and the scroller values set for them
+        bars: [Option<Bar>; 2],
+        values: [f64; 2],
     }
 
     impl HostWin {
         pub fn new(window: u64) -> Option<HostWin> {
             let win = window as *mut AnyObject;
-            (!win.is_null()).then_some(HostWin { win })
+            (!win.is_null()).then_some(HostWin { win, scrollers: [std::ptr::null_mut(); 2], bars: [None; 2], values: [0.0; 2] })
+        }
+        /// An always-visible (legacy style) NSScroller's width.
+        pub fn bar_room(&self) -> Option<usize> {
+            let w: f64 = unsafe { msg_send![class!(NSScroller), scrollerWidthForControlSize: 0usize, scrollerStyle: 0isize] };
+            Some(w.round().max(1.0) as usize)
+        }
+        /// The positions the user dragged the scrollers' knobs to.
+        pub fn scroll_requests(&mut self, h: Option<Bar>, v: Option<Bar>) -> (Option<usize>, Option<usize>) {
+            let mut out = [None, None];
+            for (i, b) in [h, v].into_iter().enumerate() {
+                let s = self.scrollers[i];
+                let (Some(b), false) = (b, s.is_null()) else { continue };
+                let value: f64 = unsafe { msg_send![s, doubleValue] };
+                if (value - self.values[i]).abs() > 1e-9 {
+                    self.values[i] = value;
+                    out[i] = Some((value.clamp(0.0, 1.0) * b.max() as f64).round() as usize);
+                }
+            }
+            (out[0], out[1])
+        }
+        /// Place, update or hide the scrollers along the content view's right and bottom edges.
+        pub fn set_scroll_bars(&mut self, h: Option<Bar>, v: Option<Bar>) {
+            let Some(room) = self.bar_room() else { return };
+            let room = room as f64;
+            unsafe {
+                let view: *mut AnyObject = msg_send![self.win, contentView];
+                if view.is_null() {
+                    return;
+                }
+                let frame: NSRect = msg_send![view, frame];
+                let flipped: bool = msg_send![view, isFlipped];
+                let (w, hgt) = (frame.size.width, frame.size.height);
+                for (i, b) in [h, v].into_iter().enumerate() {
+                    let vertical = i == 1;
+                    let rect = if vertical {
+                        let below = if h.is_some() { room } else { 0.0 };
+                        let y = if flipped { 0.0 } else { below };
+                        NSRect::new(NSPoint::new(w - room, y), NSSize::new(room, (hgt - below).max(1.0)))
+                    } else {
+                        let right = if v.is_some() { room } else { 0.0 };
+                        let y = if flipped { hgt - room } else { 0.0 };
+                        NSRect::new(NSPoint::new(0.0, y), NSSize::new((w - right).max(1.0), room))
+                    };
+                    if self.scrollers[i].is_null() {
+                        if b.is_none() {
+                            continue;
+                        }
+                        let s: *mut AnyObject = msg_send![class!(NSScroller), alloc];
+                        let s: *mut AnyObject = msg_send![s, initWithFrame: rect];
+                        let _: () = msg_send![s, setScrollerStyle: 0isize];
+                        let _: () = msg_send![view, addSubview: s];
+                        self.scrollers[i] = s;
+                    }
+                    let s = self.scrollers[i];
+                    let _: () = msg_send![s, setFrame: rect];
+                    match b {
+                        Some(b) => {
+                            let value = if b.max() == 0 { 0.0 } else { b.pos as f64 / b.max() as f64 };
+                            if self.bars[i] != Some(b) {
+                                let _: () = msg_send![s, setKnobProportion: (b.page as f64 / b.total.max(1) as f64).min(1.0)];
+                                let _: () = msg_send![s, setDoubleValue: value];
+                                self.values[i] = value;
+                            }
+                            let _: () = msg_send![s, setEnabled: Bool::YES];
+                            let _: () = msg_send![s, setHidden: Bool::NO];
+                        }
+                        None => {
+                            let _: () = msg_send![s, setHidden: Bool::YES];
+                        }
+                    }
+                    self.bars[i] = b;
+                }
+            }
         }
         /// Client point -> screen (Cocoa: bottom-left origin) -> CoreGraphics global
         /// coordinates (top-left of the main display).
@@ -323,7 +493,7 @@ mod imp {
 
 #[cfg(not(any(unix, windows)))]
 mod imp {
-    use super::{Locks, MenuCommand, WinState};
+    use super::{Bar, Locks, MenuCommand, WinState};
     pub struct HostWin;
     impl HostWin {
         pub fn new(_window: u64) -> Option<HostWin> {
@@ -337,6 +507,13 @@ mod imp {
         pub fn menu_command(&mut self) -> Option<MenuCommand> {
             None
         }
+        pub fn bar_room(&self) -> Option<usize> {
+            None
+        }
+        pub fn scroll_requests(&mut self, _h: Option<Bar>, _v: Option<Bar>) -> (Option<usize>, Option<usize>) {
+            (None, None)
+        }
+        pub fn set_scroll_bars(&mut self, _h: Option<Bar>, _v: Option<Bar>) {}
     }
 }
 

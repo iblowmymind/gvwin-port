@@ -1,35 +1,51 @@
 //! The window onto the workspace. GVWMAIN's window could be made smaller than the workspace;
 //! it then showed scroll bars and scrolled the view (0x13bf4: WM_HSCROLL / WM_VSCROLL,
-//! SetScrollPos, InvalidateRect). The window library has no scroll bars, so they are drawn
-//! here: a 16-pixel bar on the right and at the bottom when the workspace does not fit, with
-//! a thumb to drag, the track to page, and the mouse wheel (with Shift: sideways).
+//! SetScrollPos, InvalidateRect). The host's own scroll bars are used where the front end can
+//! put them on the window (hostwin: Windows' window scroll bars, macOS NSScrollers); where it
+//! cannot (X11 has no scroll bar of its own) they are drawn here: a 16-pixel bar on the right
+//! and at the bottom when the workspace does not fit, with a thumb to drag and the track to
+//! page. The mouse wheel scrolls in both cases (with Shift: sideways).
 pub const BAR: usize = 16;
 const TRACK: u32 = 0xc0c0c0;
 const THUMB: u32 = 0x808080;
 const EDGE: u32 = 0x404040;
 const BACKGROUND: u32 = 0x808080;
 
-#[derive(Default)]
 pub struct Viewport {
     /// scroll position (content pixels)
     pub sx: usize,
     pub sy: usize,
     /// dragging a thumb: (vertical, pointer offset into the thumb)
     drag: Option<(bool, i32)>,
+    /// the room a bar takes inside the window (0: the host's bars are outside the client area)
+    bar: usize,
+    /// the bars are drawn (and clicked) here, not by the host
+    drawn: bool,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Viewport { sx: 0, sy: 0, drag: None, bar: BAR, drawn: true }
+    }
 }
 
 /// What fits: (view width, view height, horizontal bar, vertical bar).
-fn layout(ww: usize, wh: usize, cw: usize, ch: usize) -> (usize, usize, bool, bool) {
+fn layout_with(bar: usize, ww: usize, wh: usize, cw: usize, ch: usize) -> (usize, usize, bool, bool) {
     let mut h = ww < cw;
     let mut v = wh < ch;
     // a bar takes room from the other direction
-    if h && !v && wh.saturating_sub(BAR) < ch {
+    if h && !v && wh.saturating_sub(bar) < ch {
         v = true;
     }
-    if v && !h && ww.saturating_sub(BAR) < cw {
+    if v && !h && ww.saturating_sub(bar) < cw {
         h = true;
     }
-    (ww - if v { BAR.min(ww) } else { 0 }, wh - if h { BAR.min(wh) } else { 0 }, h, v)
+    (ww - if v { bar.min(ww) } else { 0 }, wh - if h { bar.min(wh) } else { 0 }, h, v)
+}
+
+#[cfg(test)]
+fn layout(ww: usize, wh: usize, cw: usize, ch: usize) -> (usize, usize, bool, bool) {
+    layout_with(BAR, ww, wh, cw, ch)
 }
 
 /// Thumb (start, length) on a track of `track` pixels for `view` of `total`.
@@ -44,8 +60,35 @@ fn thumb(track: usize, view: usize, total: usize, pos: usize) -> (usize, usize) 
 }
 
 impl Viewport {
+    /// The host shows the scroll bars; each takes `bar` pixels of the window (0 when they lie
+    /// outside the client area, as Windows' window scroll bars do).
+    pub fn native(bar: usize) -> Viewport {
+        Viewport { bar, drawn: false, ..Viewport::default() }
+    }
+
+    fn layout(&self, ww: usize, wh: usize, cw: usize, ch: usize) -> (usize, usize, bool, bool) {
+        layout_with(self.bar, ww, wh, cw, ch)
+    }
+
+    /// The view (width, height) and which bars are needed, for the host's bars.
+    pub fn bars(&mut self, ww: usize, wh: usize, cw: usize, ch: usize) -> (usize, usize, bool, bool) {
+        self.clamp(ww, wh, cw, ch);
+        self.layout(ww, wh, cw, ch)
+    }
+
+    /// Scroll to (x, y) as the host's bars ask (None: that bar was not moved).
+    pub fn scroll_to(&mut self, x: Option<usize>, y: Option<usize>, ww: usize, wh: usize, cw: usize, ch: usize) {
+        if let Some(x) = x {
+            self.sx = x;
+        }
+        if let Some(y) = y {
+            self.sy = y;
+        }
+        self.clamp(ww, wh, cw, ch);
+    }
+
     fn clamp(&mut self, ww: usize, wh: usize, cw: usize, ch: usize) {
-        let (vw, vh, ..) = layout(ww, wh, cw, ch);
+        let (vw, vh, ..) = self.layout(ww, wh, cw, ch);
         self.sx = self.sx.min(cw.saturating_sub(vw));
         self.sy = self.sy.min(ch.saturating_sub(vh));
     }
@@ -53,7 +96,8 @@ impl Viewport {
     /// The frame for a `ww` x `wh` window from `cw` x `ch` content.
     pub fn compose(&mut self, content: &[u32], cw: usize, ch: usize, out: &mut Vec<u32>, ww: usize, wh: usize) {
         self.clamp(ww, wh, cw, ch);
-        let (vw, vh, hb, vb) = layout(ww, wh, cw, ch);
+        let (vw, vh, hb, vb) = self.layout(ww, wh, cw, ch);
+        let (hb, vb) = (hb && self.drawn, vb && self.drawn);
         out.clear();
         out.resize(ww * wh, BACKGROUND);
         let w = vw.min(cw.saturating_sub(self.sx));
@@ -87,7 +131,7 @@ impl Viewport {
 
     /// Window point -> content point (None over the scroll bars).
     pub fn to_content(&self, x: f32, y: f32, ww: usize, wh: usize, cw: usize, ch: usize) -> Option<(usize, usize)> {
-        let (vw, vh, ..) = layout(ww, wh, cw, ch);
+        let (vw, vh, ..) = self.layout(ww, wh, cw, ch);
         let (x, y) = (x.max(0.0) as usize, y.max(0.0) as usize);
         (x < vw && y < vh).then(|| ((x + self.sx).min(cw.saturating_sub(1)), (y + self.sy).min(ch.saturating_sub(1))))
     }
@@ -100,7 +144,10 @@ impl Viewport {
     /// The pointer and left button over the window: returns true when the scroll bars take
     /// them (the workspace does not see the click).
     pub fn mouse(&mut self, x: f32, y: f32, down: bool, pressed: bool, ww: usize, wh: usize, cw: usize, ch: usize) -> bool {
-        let (vw, vh, hb, vb) = layout(ww, wh, cw, ch);
+        if !self.drawn {
+            return false;
+        }
+        let (vw, vh, hb, vb) = self.layout(ww, wh, cw, ch);
         let (xi, yi) = (x as i32, y as i32);
         if !down {
             let was = self.drag.take().is_some();
@@ -188,5 +235,27 @@ mod tests {
         // paging the horizontal track: one view to the right
         assert!(v.mouse(40.0, 45.0, true, true, ww, wh, cw, ch));
         assert_eq!(v.sx, vw);
+    }
+
+    #[test]
+    fn host_bars() {
+        let (cw, ch) = (100, 80);
+        let content: Vec<u32> = (0..cw * ch).map(|i| i as u32).collect();
+        // Windows: the bars lie outside the client area, so the whole window is the view
+        let mut v = Viewport::native(0);
+        let (ww, wh) = (60, 50);
+        assert_eq!(v.bars(ww, wh, cw, ch), (60, 50, true, true));
+        v.scroll_to(Some(1000), Some(7), ww, wh, cw, ch);
+        assert_eq!((v.sx, v.sy), (cw - ww, 7));
+        let mut out = Vec::new();
+        v.compose(&content, cw, ch, &mut out, ww, wh);
+        // nothing drawn over the content, and the drawn bars take no clicks
+        assert_eq!(out[(wh - 1) * ww + ww - 1], ((7 + wh - 1) * cw + cw - 1) as u32);
+        assert!(!v.mouse(59.0, 49.0, true, true, ww, wh, cw, ch));
+        assert_eq!(v.to_content(59.0, 49.0, ww, wh, cw, ch), Some((cw - 1, 7 + wh - 1)));
+        // macOS: the scrollers cover a strip of the window that the view leaves free
+        let mut v = Viewport::native(15);
+        assert_eq!(v.bars(ww, wh, cw, ch), (45, 35, true, true));
+        assert_eq!(v.to_content(50.0, 10.0, ww, wh, cw, ch), None);
     }
 }

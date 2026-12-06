@@ -325,6 +325,32 @@ fn with_floppy(m: &mut Machine, f: impl FnOnce(&mut mesa::agents::FloppyAgent, &
     agents(m).floppy = fl;
 }
 
+/// The host's scroll bars follow the view, and the view follows what the user did with them.
+fn native_bars(host: Option<&mut gvwin::frontend::hostwin::HostWin>, view: &mut gvwin::frontend::viewport::Viewport, ww: usize, wh: usize, cw: usize, ch: usize) {
+    use gvwin::frontend::hostwin::Bar;
+    let Some(h) = host else { return };
+    if h.bar_room().is_none() {
+        return;
+    }
+    let bars = |view: &mut gvwin::frontend::viewport::Viewport| {
+        let (vw, vh, hb, vb) = view.bars(ww, wh, cw, ch);
+        (hb.then_some(Bar { total: cw, page: vw, pos: view.sx }), vb.then_some(Bar { total: ch, page: vh, pos: view.sy }))
+    };
+    let (hb, vb) = bars(view);
+    let (x, y) = h.scroll_requests(hb, vb);
+    view.scroll_to(x, y, ww, wh, cw, ch);
+    let (hb, vb) = bars(view);
+    h.set_scroll_bars(hb, vb);
+}
+
+/// Show or hide the host cursor when that changes.
+fn show_host_cursor(win: &mut minifb::Window, state: &mut Option<bool>, show: bool) {
+    if *state != Some(show) {
+        win.set_cursor_visibility(show);
+        *state = Some(show);
+    }
+}
+
 fn agents(m: &mut Machine) -> &mut GuamAgents {
     m.agents
         .as_mut()
@@ -340,6 +366,8 @@ struct Screen {
     height: usize,
     words: Vec<u16>,
     pixels: Vec<u32>,
+    /// draw Pilot's cursor (not while the host pointer is outside the workspace)
+    show_cursor: bool,
 }
 
 impl Screen {
@@ -359,6 +387,9 @@ impl Screen {
             invert,
             &mut self.pixels,
         );
+        if !self.show_cursor {
+            return;
+        }
         if let Some(mp) = mp_cursor {
             display::draw_mp_cursor(&mut self.pixels, self.width, self.height, mp, cx, cy);
             return;
@@ -602,6 +633,7 @@ fn run(cfg: Config) -> Result<(), String> {
         height: cfg.height,
         words: Vec::new(),
         pixels: vec![0; cfg.width * cfg.height],
+        show_cursor: true,
     };
 
     let result = if cfg.headless {
@@ -981,7 +1013,6 @@ fn run_window(
         _ => (cw, ch),
     };
     let mut win = Window::new("GlobalView", w0, h0, opts).map_err(|e| e.to_string())?;
-    win.set_cursor_visibility(false);
     if saved.len() >= 2 && !cfg.fullscreen {
         win.set_position(saved[0].max(-8), saved[1].max(-8));
     }
@@ -998,7 +1029,13 @@ fn run_window(
     let mut dde_running: Option<Rc<RefCell<hostsvc::dde::Outcome>>> = None;
     let mut machine_stopped = false;
     let mut scaled = Vec::new();
-    let mut view = gvwin::frontend::viewport::Viewport::default();
+    // the host's own scroll bars where it has them (Windows, macOS), else drawn ones
+    let mut view = match host_win.as_ref().and_then(|h| h.bar_room()) {
+        Some(room) => gvwin::frontend::viewport::Viewport::native(room),
+        None => gvwin::frontend::viewport::Viewport::default(),
+    };
+    // the host cursor is shown only outside the workspace (like a VM with pointer integration)
+    let mut host_cursor: Option<bool> = None;
     let mut frame_buf: Vec<u32> = Vec::new();
     let mut toggled = std::collections::HashSet::new();
     let mut buttons = [false; 3];
@@ -1095,6 +1132,7 @@ fn run_window(
             let (w, h) = (screen.width * scale, screen.height * scale);
             d.draw(&mut fonts, &mut scaled, w, h);
             let (ww, wh) = win.get_size();
+            native_bars(host_win.as_mut(), &mut view, ww, wh, w, h);
             view.compose(&scaled, w, h, &mut frame_buf, ww, wh);
             win.update_with_buffer(&frame_buf, ww, wh).map_err(|e| e.to_string())?;
             let down = win.get_mouse_down(MouseButton::Left);
@@ -1108,10 +1146,9 @@ fn run_window(
                 }
             }
             dlg_down = down;
-            win.set_cursor_visibility(true);
+            show_host_cursor(&mut win, &mut host_cursor, true);
             continue;
         }
-        win.set_cursor_visibility(false);
         // input
         if debug && frame % 60 == 0 {
             let kf = agents(m).fcb[idx::KEYBOARD];
@@ -1153,9 +1190,15 @@ fn run_window(
             let sideways = win.is_key_down(Key::LeftShift) || win.is_key_down(Key::RightShift);
             view.wheel(dy, sideways, ww, wh, cw, ch);
         }
-        if let Some((x, y)) = win.get_mouse_pos(MouseMode::Clamp).and_then(|(x, y)| view.to_content(x, y, ww, wh, cw, ch)) {
+        native_bars(host_win.as_mut(), &mut view, ww, wh, cw, ch);
+        // the pointer belongs to GlobalView only over the workspace: outside it (title bar,
+        // scroll bars, other windows) the host cursor shows and Pilot's stays where it was
+        let over = win.get_mouse_pos(MouseMode::Discard).and_then(|(x, y)| view.to_content(x, y, ww, wh, cw, ch));
+        if let Some((x, y)) = over {
             agents(m).mouse.pointer((x / scale) as i16, (y / scale) as i16);
         }
+        show_host_cursor(&mut win, &mut host_cursor, over.is_none());
+        screen.show_cursor = over.is_some();
         for (i, (b, vk)) in [
             (MouseButton::Left, 1u8),
             (MouseButton::Right, 2),
