@@ -16,6 +16,9 @@ branch pushes that change the packaging. Its jobs:
      TrueType fonts and GV Admin's files. It is compressed with xz at its strongest settings:
      LZMA2 preset 9e, a 128 MiB dictionary, and pb=1 lp=1 for the disk's 16-bit words. A
      freshly built installation of about 60 MB comes to about 16 MB; the AppImage is about 18 MB.
+     It runs with GNU tar (`gtar` or a GNU `tar`) or with bsdtar, macOS's tar, which has no
+     `--mode` and is given an mtree manifest with the same fixed owner and mode instead. It
+     fails, leaving no archive, if tar fails or the archive does not hold every file.
 2. **Package**, one job per platform, puts the archive into the program:
    - **Linux:** `scripts/package-linux.sh` builds an x86_64 AppImage with linuxdeploy. The
      archive is `usr/share/gvwin-port/gvwin-data.tar.xz`. Make the AppImage executable and run
