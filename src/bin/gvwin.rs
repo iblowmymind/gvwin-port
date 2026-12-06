@@ -276,14 +276,17 @@ impl Dialog {
     /// Box and button rectangles for a frame of width x height.
     fn layout(&self, w: i32, h: i32) -> ((i32, i32, i32, i32), Vec<(i32, i32, i32, i32)>) {
         let lines = self.text.lines().count() as i32;
-        let (bw, bh) = (520.min(w - 20), 90 + 18 * lines);
+        let (bw, bh) = (520.min(w.saturating_sub(20).max(1)), (90 + 18 * lines).min(h));
         let (bx, by) = ((w - bw) / 2, (h - bh) / 2);
         let n = self.buttons.len() as i32;
-        let btns = (0..n).map(|i| (bx + bw / 2 - n * 50 + i * 100 + 10, by + bh - 36, 80, 26)).collect();
+        let step = (bw / n).min(100);
+        let button_width = (step - 20).max(1);
+        let btns = (0..n)
+            .map(|i| ((w - n * step) / 2 + i * step + (step - button_width) / 2, (by + bh - 36).max(0), button_width, 26))
+            .collect();
         ((bx, by, bw, bh), btns)
     }
-    fn draw(&self, fonts: &mut Option<FontSet>, buf: &mut [u32], w: usize, h: usize) {
-        let mut c = Canvas { width: w, height: h, pixels: std::mem::take(&mut buf.to_vec()) };
+    fn draw(&self, fonts: &mut Option<FontSet>, c: &mut Canvas, w: usize, h: usize) {
         let ((bx, by, bw, bh), btns) = self.layout(w as i32, h as i32);
         c.fill(bx + 4, by + 4, bw, bh, 0x404040);
         c.fill(bx, by, bw, bh, 0xffffff);
@@ -295,20 +298,47 @@ impl Dialog {
         }
         if let Some(f) = fonts.as_mut() {
             let st = Style { bold: true, color: 0xffffff, ..Style::default() };
-            f.draw(&mut c, &st, (bx + 8) as f32, (by + 17) as f32, &self.caption);
+            f.draw(c, &st, (bx + 8) as f32, (by + 17) as f32, &self.caption);
             let st = Style::default();
             for (i, l) in self.text.lines().enumerate() {
-                f.draw(&mut c, &st, (bx + 14) as f32, (by + 48 + 18 * i as i32) as f32, l);
+                let y = by + 48 + 18 * i as i32;
+                if y + 4 >= by + bh - 36 {
+                    break;
+                }
+                f.draw(c, &st, (bx + 14) as f32, y as f32, l);
             }
             for (i, &(x, y, _, _)) in btns.iter().enumerate() {
-                f.draw(&mut c, &Style { bold: true, ..Style::default() }, (x + 22) as f32, (y + 18) as f32, self.buttons[i]);
+                f.draw(c, &Style { bold: true, ..Style::default() }, (x + 22) as f32, (y + 18) as f32, self.buttons[i]);
             }
         }
-        buf.copy_from_slice(&c.pixels);
     }
-    fn hit(&self, w: usize, h: usize, x: i32, y: i32) -> Option<usize> {
+    fn choice(&self, w: usize, h: usize, click: Option<(f32, f32)>, enter: bool, escape: bool) -> Option<usize> {
+        if escape {
+            return Some(self.buttons.len() - 1);
+        }
+        if enter {
+            return Some(0);
+        }
+        let (x, y) = click?;
+        let (x, y) = (x as i32, y as i32);
         let (_, btns) = self.layout(w as i32, h as i32);
         btns.iter().position(|&(bx, by, bw, bh)| x >= bx && x < bx + bw && y >= by && y < by + bh)
+    }
+}
+
+#[cfg(test)]
+mod dialog_tests {
+    use super::*;
+
+    #[test]
+    fn dialog_buttons_remain_reachable_in_a_smaller_viewport() {
+        let d = Dialog::from_action(&WinAction::Terminate).unwrap();
+        let (w, h) = (180, 160);
+        assert_eq!(d.choice(w, h, Some((w as f32 / 4.0, (h - 20) as f32)), false, false), Some(0));
+        assert_eq!(d.choice(w, h, Some((w as f32 * 3.0 / 4.0, (h - 20) as f32)), false, false), Some(1));
+        assert_eq!(d.choice(w, h, None, true, false), Some(0));
+        assert_eq!(d.choice(w, h, None, false, true), Some(1));
+        assert_eq!(d.choice(w, h, Some((0.0, 0.0)), false, false), None);
     }
 }
 
@@ -1156,20 +1186,26 @@ fn run_window(
             screen.render(m);
             display::upscale(&screen.pixels, screen.width, screen.height, scale, &mut scaled);
             let (w, h) = (screen.width * scale, screen.height * scale);
-            d.draw(&mut fonts, &mut scaled, w, h);
             let (ww, wh) = client_size(&win, host_win.as_ref());
             native_bars(host_win.as_mut(), &mut view, ww, wh, w, h);
             view.compose(&scaled, w, h, &mut frame_buf, ww, wh);
+            let (vw, vh, ..) = view.bars(ww, wh, w, h);
+            let mut canvas = Canvas { width: ww, height: wh, pixels: std::mem::take(&mut frame_buf) };
+            d.draw(&mut fonts, &mut canvas, vw, vh);
+            frame_buf = canvas.pixels;
             win.update_with_buffer(&frame_buf, ww, wh).map_err(|e| e.to_string())?;
             let down = win.get_mouse_down(MouseButton::Left);
-            if down && !dlg_down {
-                if let Some((x, y)) = client_mouse_pos(&win, host_win.as_ref(), MouseMode::Clamp).and_then(|(x, y)| view.to_content(x, y, ww, wh, w, h)) {
-                    match d.hit(w, h, x as i32, y as i32) {
-                        Some(0) if d.terminate => break,
-                        Some(_) => dialog = None,
-                        None => {}
-                    }
-                }
+            let click = if down && !dlg_down {
+                client_mouse_pos(&win, host_win.as_ref(), MouseMode::Discard)
+            } else {
+                None
+            };
+            let enter = win.is_key_pressed(Key::Enter, KeyRepeat::No) || win.is_key_pressed(Key::NumPadEnter, KeyRepeat::No);
+            let escape = win.is_key_pressed(Key::Escape, KeyRepeat::No);
+            match d.choice(vw, vh, click, enter, escape) {
+                Some(0) if d.terminate => break,
+                Some(_) => dialog = None,
+                None => {}
             }
             dlg_down = down;
             show_host_cursor(&mut win, &mut host_cursor, true);
