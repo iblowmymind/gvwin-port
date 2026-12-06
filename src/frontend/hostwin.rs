@@ -336,7 +336,7 @@ mod imp {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool, NSObject};
     use objc2::{class, define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
-    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize};
     use std::cell::Cell;
 
     define_class!(
@@ -361,6 +361,12 @@ mod imp {
         )
     }
 
+    unsafe fn client_bounds(win: &AnyObject, view: *mut AnyObject) -> NSRect {
+        let layout: NSRect = msg_send![win, contentLayoutRect];
+        let nil: *mut AnyObject = std::ptr::null_mut();
+        msg_send![view, convertRect: layout, fromView: nil]
+    }
+
     pub(crate) unsafe fn window_to_client(win: &AnyObject, point: NSPoint) -> Option<NSPoint> {
         let view: *mut AnyObject = msg_send![win, contentView];
         if view.is_null() {
@@ -368,7 +374,7 @@ mod imp {
         }
         let nil: *mut AnyObject = std::ptr::null_mut();
         let point: NSPoint = msg_send![view, convertPoint: point, fromView: nil];
-        let bounds: NSRect = msg_send![view, bounds];
+        let bounds = client_bounds(win, view);
         let flipped: Bool = msg_send![view, isFlipped];
         Some(client_point(point, bounds, flipped.as_bool()))
     }
@@ -421,8 +427,22 @@ mod imp {
                 if view.is_null() {
                     return None;
                 }
-                let bounds: NSRect = msg_send![view, bounds];
+                let bounds = client_bounds(&*self.win, view);
                 let (w, h) = (bounds.size.width as usize, bounds.size.height as usize);
+                // MiniFB's Metal view autoresizes with a wrapper that includes the title bar.
+                let subviews: *const NSArray<AnyObject> = msg_send![view, subviews];
+                if let Some(subviews) = subviews.as_ref() {
+                    for child in subviews {
+                        let is_renderer: Bool = msg_send![&*child, isKindOfClass: class!(MTKView)];
+                        if is_renderer.as_bool() {
+                            let frame: NSRect = msg_send![&*child, frame];
+                            if frame != bounds {
+                                let _: () = msg_send![&*child, setFrame: bounds];
+                            }
+                            break;
+                        }
+                    }
+                }
                 (w > 0 && h > 0).then_some((w, h))
             }
         }
@@ -460,7 +480,7 @@ mod imp {
                 if view.is_null() {
                     return;
                 }
-                let bounds: NSRect = msg_send![view, bounds];
+                let bounds = client_bounds(&*self.win, view);
                 let flipped: Bool = msg_send![view, isFlipped];
                 let (w, hgt) = (bounds.size.width, bounds.size.height);
                 for (i, b) in [h, v].into_iter().enumerate() {
@@ -514,7 +534,7 @@ mod imp {
                 if view.is_null() {
                     return;
                 }
-                let bounds: NSRect = msg_send![view, bounds];
+                let bounds = client_bounds(&*self.win, view);
                 let flipped: Bool = msg_send![view, isFlipped];
                 let y = if flipped.as_bool() { y as f64 } else { bounds.size.height - y as f64 };
                 let local = NSRect::new(NSPoint::new(bounds.origin.x + x as f64, bounds.origin.y + y), Default::default());
