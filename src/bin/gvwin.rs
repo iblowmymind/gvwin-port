@@ -987,6 +987,28 @@ fn run_headless(cfg: &Config, m: &mut Machine, screen: &mut Screen, keys: &KeyTa
     Ok(())
 }
 
+fn client_size(win: &minifb::Window, _host: Option<&gvwin::frontend::hostwin::HostWin>) -> (usize, usize) {
+    #[cfg(target_os = "macos")]
+    if let Some(size) = _host.and_then(|h| h.client_size()) {
+        return size;
+    }
+    win.get_size()
+}
+
+fn client_mouse_pos(win: &minifb::Window, _host: Option<&gvwin::frontend::hostwin::HostWin>, mode: minifb::MouseMode) -> Option<(f32, f32)> {
+    #[cfg(target_os = "macos")]
+    if let Some((x, y)) = _host.and_then(|h| h.client_mouse_pos()) {
+        let (w, h) = client_size(win, _host);
+        let (w, h) = (w as f32, h as f32);
+        return match mode {
+            minifb::MouseMode::Pass => Some((x, y)),
+            minifb::MouseMode::Clamp => Some((x.clamp(0.0, (w - 1.0).max(0.0)), y.clamp(0.0, (h - 1.0).max(0.0)))),
+            minifb::MouseMode::Discard => (x >= 0.0 && y >= 0.0 && x < w && y < h).then_some((x, y)),
+        };
+    }
+    win.get_mouse_pos(mode)
+}
+
 fn run_window(
     cfg: &Config,
     m: &mut Machine,
@@ -1001,6 +1023,10 @@ fn run_window(
         borderless,
         // the window may be smaller than the workspace: it then scrolls (GVWMAIN 0x13bf4)
         resize: !borderless,
+        // The frame already covers the client area; don't apply MiniFB's cached Metal offsets.
+        #[cfg(target_os = "macos")]
+        scale_mode: minifb::ScaleMode::Stretch,
+        #[cfg(not(target_os = "macos"))]
         scale_mode: minifb::ScaleMode::UpperLeft,
         ..WindowOptions::default()
     };
@@ -1017,12 +1043,12 @@ fn run_window(
         win.set_position(saved[0].max(-8), saved[1].max(-8));
     }
     let mut last_pos = win.get_position();
-    let mut last_size = win.get_size();
     // files dropped from the host desktop (DRAGDROP's WM_DROPFILES)
     let mut host_drop = gvwin::frontend::hostdrop::HostDrop::new(win.get_window_handle() as u64);
     let drop_drives = drives(cfg);
     // pointer warps, window states, lock keys, the Control menu (GVWMAIN's own window code)
     let mut host_win = gvwin::frontend::hostwin::HostWin::new(win.get_window_handle() as u64);
+    let mut last_size = client_size(&win, host_win.as_ref());
     let mut beeper = gvwin::frontend::beep::Beeper::default();
     // other Windows programs' DDE transactions (GVDDE's "CUSPDDE" service)
     let mut host_dde = gvwin::frontend::hostdde::HostDde::new();
@@ -1131,13 +1157,13 @@ fn run_window(
             display::upscale(&screen.pixels, screen.width, screen.height, scale, &mut scaled);
             let (w, h) = (screen.width * scale, screen.height * scale);
             d.draw(&mut fonts, &mut scaled, w, h);
-            let (ww, wh) = win.get_size();
+            let (ww, wh) = client_size(&win, host_win.as_ref());
             native_bars(host_win.as_mut(), &mut view, ww, wh, w, h);
             view.compose(&scaled, w, h, &mut frame_buf, ww, wh);
             win.update_with_buffer(&frame_buf, ww, wh).map_err(|e| e.to_string())?;
             let down = win.get_mouse_down(MouseButton::Left);
             if down && !dlg_down {
-                if let Some((x, y)) = win.get_mouse_pos(MouseMode::Clamp).and_then(|(x, y)| view.to_content(x, y, ww, wh, w, h)) {
+                if let Some((x, y)) = client_mouse_pos(&win, host_win.as_ref(), MouseMode::Clamp).and_then(|(x, y)| view.to_content(x, y, ww, wh, w, h)) {
                     match d.hit(w, h, x as i32, y as i32) {
                         Some(0) if d.terminate => break,
                         Some(_) => dialog = None,
@@ -1155,7 +1181,7 @@ fn run_window(
             let kw: Vec<u16> = (0..7).map(|i| m.mem.peek(kf + i).unwrap_or(0)).collect();
             eprintln!(
                 "frame {frame} mouse {:?} keys {:?} kbd {:04x?} mp {} insns {}",
-                win.get_mouse_pos(MouseMode::Clamp),
+                client_mouse_pos(&win, host_win.as_ref(), MouseMode::Clamp),
                 win.get_keys(),
                 kw,
                 m.mp,
@@ -1163,7 +1189,7 @@ fn run_window(
             );
         }
         frame += 1;
-        let (ww, wh) = win.get_size();
+        let (ww, wh) = client_size(&win, host_win.as_ref());
         let (cw, ch) = (screen.width * scale, screen.height * scale);
         if let Some((x, y, files)) = host_drop.as_mut().and_then(|h| h.poll()) {
             eprintln!("drop: {} file(s) at {x},{y}", files.len());
@@ -1182,7 +1208,7 @@ fn run_window(
         }
         // the scroll bars take the left button over them (and while a thumb is dragged)
         let left = win.get_mouse_down(MouseButton::Left);
-        let on_bar = match win.get_mouse_pos(MouseMode::Pass) {
+        let on_bar = match client_mouse_pos(&win, host_win.as_ref(), MouseMode::Pass) {
             Some((x, y)) => view.mouse(x, y, left, left && !buttons[0], ww, wh, cw, ch),
             None => false,
         };
@@ -1193,7 +1219,8 @@ fn run_window(
         native_bars(host_win.as_mut(), &mut view, ww, wh, cw, ch);
         // the pointer belongs to GlobalView only over the workspace: outside it (title bar,
         // scroll bars, other windows) the host cursor shows and Pilot's stays where it was
-        let over = win.get_mouse_pos(MouseMode::Discard).and_then(|(x, y)| view.to_content(x, y, ww, wh, cw, ch));
+        let pointer = client_mouse_pos(&win, host_win.as_ref(), MouseMode::Discard);
+        let over = pointer.and_then(|(x, y)| view.to_content(x, y, ww, wh, cw, ch));
         if let Some((x, y)) = over {
             agents(m).mouse.pointer((x / scale) as i16, (y / scale) as i16);
         }
@@ -1213,7 +1240,7 @@ fn run_window(
             }
             if down != buttons[i] {
                 buttons[i] = down;
-                let inside = win.get_mouse_pos(MouseMode::Discard).is_some();
+                let inside = pointer.is_some();
                 end_drag(m, keys, shared, inside);
                 let k = PcKey {
                     vk: vk as i32,
@@ -1276,7 +1303,7 @@ fn run_window(
         }
         // Pilot moved the mouse: the host pointer follows while it is over the window
         if let Some((x, y)) = shared.borrow_mut().warp.take() {
-            if let (Some(h), true, Some(_)) = (host_win.as_ref(), active, win.get_mouse_pos(MouseMode::Discard)) {
+            if let (Some(h), true, Some(_)) = (host_win.as_ref(), active, pointer) {
                 let (wx, wy) = view.to_window(x.max(0) as usize * scale, y.max(0) as usize * scale);
                 h.warp(wx, wy);
             }
@@ -1327,12 +1354,12 @@ fn run_window(
             scale,
             &mut scaled,
         );
-        let (ww, wh) = win.get_size();
+        let (ww, wh) = client_size(&win, host_win.as_ref());
         view.compose(&scaled, screen.width * scale, screen.height * scale, &mut frame_buf, ww, wh);
         win.update_with_buffer(&frame_buf, ww, wh).map_err(|e| e.to_string())?;
         if win.is_open() {
             last_pos = win.get_position();
-            last_size = win.get_size();
+            last_size = client_size(&win, host_win.as_ref());
         }
         let mp = shared.borrow().mp;
         if mp != last_mp {

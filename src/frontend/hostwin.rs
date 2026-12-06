@@ -337,6 +337,25 @@ mod imp {
     use objc2::{class, msg_send};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
+    fn client_point(point: NSPoint, bounds: NSRect, flipped: bool) -> NSPoint {
+        NSPoint::new(
+            point.x - bounds.origin.x,
+            if flipped { point.y - bounds.origin.y } else { bounds.origin.y + bounds.size.height - point.y },
+        )
+    }
+
+    pub(crate) unsafe fn window_to_client(win: &AnyObject, point: NSPoint) -> Option<NSPoint> {
+        let view: *mut AnyObject = msg_send![win, contentView];
+        if view.is_null() {
+            return None;
+        }
+        let nil: *mut AnyObject = std::ptr::null_mut();
+        let point: NSPoint = msg_send![view, convertPoint: point, fromView: nil];
+        let bounds: NSRect = msg_send![view, bounds];
+        let flipped: Bool = msg_send![view, isFlipped];
+        Some(client_point(point, bounds, flipped.as_bool()))
+    }
+
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct CGPoint {
@@ -349,7 +368,7 @@ mod imp {
         fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
         fn CGEventSourceFlagsState(state: i32) -> u64;
         fn CGMainDisplayID() -> u32;
-        fn CGDisplayPixelsHigh(display: u32) -> usize;
+        fn CGDisplayBounds(display: u32) -> NSRect;
     }
 
     pub struct HostWin {
@@ -365,6 +384,24 @@ mod imp {
         pub fn new(window: u64) -> Option<HostWin> {
             let win = window as *mut AnyObject;
             (!win.is_null()).then_some(HostWin { win, scrollers: [std::ptr::null_mut(); 2], bars: [None; 2], values: [0.0; 2] })
+        }
+        /// MiniFB caches its size on live-resize end, which fullscreen transitions do not report.
+        pub fn client_size(&self) -> Option<(usize, usize)> {
+            unsafe {
+                let view: *mut AnyObject = msg_send![self.win, contentView];
+                if view.is_null() {
+                    return None;
+                }
+                let bounds: NSRect = msg_send![view, bounds];
+                let (w, h) = (bounds.size.width as usize, bounds.size.height as usize);
+                (w > 0 && h > 0).then_some((w, h))
+            }
+        }
+        pub fn client_mouse_pos(&self) -> Option<(f32, f32)> {
+            unsafe {
+                let point: NSPoint = msg_send![self.win, mouseLocationOutsideOfEventStream];
+                window_to_client(&*self.win, point).map(|p| (p.x as f32, p.y as f32))
+            }
         }
         /// An always-visible (legacy style) NSScroller's width.
         pub fn bar_room(&self) -> Option<usize> {
@@ -394,20 +431,21 @@ mod imp {
                 if view.is_null() {
                     return;
                 }
-                let frame: NSRect = msg_send![view, frame];
-                let flipped: bool = msg_send![view, isFlipped];
-                let (w, hgt) = (frame.size.width, frame.size.height);
+                let bounds: NSRect = msg_send![view, bounds];
+                let flipped: Bool = msg_send![view, isFlipped];
+                let (w, hgt) = (bounds.size.width, bounds.size.height);
                 for (i, b) in [h, v].into_iter().enumerate() {
                     let vertical = i == 1;
                     let rect = if vertical {
                         let below = if h.is_some() { room } else { 0.0 };
-                        let y = if flipped { 0.0 } else { below };
+                        let y = if flipped.as_bool() { 0.0 } else { below };
                         NSRect::new(NSPoint::new(w - room, y), NSSize::new(room, (hgt - below).max(1.0)))
                     } else {
                         let right = if v.is_some() { room } else { 0.0 };
-                        let y = if flipped { hgt - room } else { 0.0 };
+                        let y = if flipped.as_bool() { hgt - room } else { 0.0 };
                         NSRect::new(NSPoint::new(0.0, y), NSSize::new((w - right).max(1.0), room))
                     };
+                    let rect = NSRect::new(NSPoint::new(rect.origin.x + bounds.origin.x, rect.origin.y + bounds.origin.y), rect.size);
                     if self.scrollers[i].is_null() {
                         if b.is_none() {
                             continue;
@@ -447,10 +485,14 @@ mod imp {
                 if view.is_null() {
                     return;
                 }
-                let frame: NSRect = msg_send![view, frame];
-                let local = NSRect::new(NSPoint::new(x as f64, frame.size.height - y as f64), Default::default());
-                let screen: NSRect = msg_send![self.win, convertRectToScreen: local];
-                let h = CGDisplayPixelsHigh(CGMainDisplayID()) as f64;
+                let bounds: NSRect = msg_send![view, bounds];
+                let flipped: Bool = msg_send![view, isFlipped];
+                let y = if flipped.as_bool() { y as f64 } else { bounds.size.height - y as f64 };
+                let local = NSRect::new(NSPoint::new(bounds.origin.x + x as f64, bounds.origin.y + y), Default::default());
+                let nil: *mut AnyObject = std::ptr::null_mut();
+                let window: NSRect = msg_send![view, convertRect: local, toView: nil];
+                let screen: NSRect = msg_send![self.win, convertRectToScreen: window];
+                let h = CGDisplayBounds(CGMainDisplayID()).size.height;
                 CGWarpMouseCursorPosition(CGPoint { x: screen.origin.x, y: h - screen.origin.y });
                 CGAssociateMouseAndMouseCursorPosition(1);
             }
@@ -489,6 +531,21 @@ mod imp {
             None
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn window_mouse_uses_current_content_bounds() {
+            let bounds = |h| NSRect::new(NSPoint::new(10.0, 20.0), NSSize::new(400.0, h));
+            let p = NSPoint::new(110.0, 320.0);
+            assert_eq!(client_point(p, bounds(400.0), false), NSPoint::new(100.0, 100.0));
+            assert_eq!(client_point(p, bounds(600.0), false), NSPoint::new(100.0, 300.0));
+            assert_eq!(client_point(p, bounds(400.0), false), NSPoint::new(100.0, 100.0));
+            assert_eq!(client_point(p, bounds(400.0), true), NSPoint::new(100.0, 300.0));
+        }
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -518,3 +575,5 @@ mod imp {
 }
 
 pub use imp::HostWin;
+#[cfg(target_os = "macos")]
+pub(crate) use imp::window_to_client;
