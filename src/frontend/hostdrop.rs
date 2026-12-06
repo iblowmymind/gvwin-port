@@ -267,10 +267,11 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::Dropped;
+    use crate::frontend::hostwin::window_to_client;
     use objc2::ffi::class_addMethod;
     use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
     use objc2::{msg_send, sel};
-    use objc2_foundation::{NSArray, NSPoint, NSRect, NSString};
+    use objc2_foundation::{NSArray, NSPoint, NSString};
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -297,18 +298,14 @@ mod imp {
                     files.push(PathBuf::from(s.to_string()));
                 }
             }
-            let p: NSPoint = msg_send![info, draggingLocation];
-            let view: *mut AnyObject = msg_send![this, contentView];
-            let h = if view.is_null() {
-                0.0
-            } else {
-                let r: NSRect = msg_send![view, frame];
-                r.size.height
-            };
             if files.is_empty() {
                 return Bool::NO;
             }
-            DROPS.lock().unwrap().push((p.x as i32, (h - p.y) as i32, files));
+            let point: NSPoint = msg_send![info, draggingLocation];
+            let Some(p) = window_to_client(this, point) else {
+                return Bool::NO;
+            };
+            DROPS.lock().unwrap().push((p.x as i32, p.y as i32, files));
             Bool::YES
         }
     }
