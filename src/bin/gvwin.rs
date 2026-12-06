@@ -1164,6 +1164,11 @@ fn run_window(
             }
         }
         if dialog.is_none() {
+            #[cfg(target_os = "macos")]
+            if host_win.as_ref().is_some_and(|h| h.take_close_request()) {
+                dialog = Dialog::from_action(&WinAction::Terminate);
+                dlg_down = win.get_mouse_down(MouseButton::Left);
+            }
             let acts: Vec<WinAction> = std::mem::take(&mut shared.borrow().win.borrow_mut().actions);
             for a in acts {
                 if let WinAction::SetState(st) = a {

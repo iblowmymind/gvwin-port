@@ -333,9 +333,26 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{Bar, Locks, MenuCommand, WinState};
-    use objc2::runtime::{AnyObject, Bool};
-    use objc2::{class, msg_send};
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, Bool, NSObject};
+    use objc2::{class, define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
+    use std::cell::Cell;
+
+    define_class!(
+        #[unsafe(super = NSObject)]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = Cell<bool>]
+        struct CloseDelegate;
+
+        impl CloseDelegate {
+            #[unsafe(method(windowShouldClose:))]
+            fn window_should_close(&self, _window: &AnyObject) -> Bool {
+                self.ivars().set(true);
+                Bool::NO
+            }
+        }
+    );
 
     fn client_point(point: NSPoint, bounds: NSRect, flipped: bool) -> NSPoint {
         NSPoint::new(
@@ -373,6 +390,7 @@ mod imp {
 
     pub struct HostWin {
         win: *mut AnyObject,
+        close_delegate: Retained<CloseDelegate>,
         /// NSScrollers on the content view (horizontal, vertical), created when first needed
         scrollers: [*mut AnyObject; 2],
         /// the bars as last shown and the scroller values set for them
@@ -383,7 +401,18 @@ mod imp {
     impl HostWin {
         pub fn new(window: u64) -> Option<HostWin> {
             let win = window as *mut AnyObject;
-            (!win.is_null()).then_some(HostWin { win, scrollers: [std::ptr::null_mut(); 2], bars: [None; 2], values: [0.0; 2] })
+            if win.is_null() {
+                return None;
+            }
+            let delegate = CloseDelegate::alloc(MainThreadMarker::new()?).set_ivars(Cell::new(false));
+            let close_delegate: Retained<CloseDelegate> = unsafe { msg_send![super(delegate), init] };
+            unsafe {
+                let _: () = msg_send![win, setDelegate: &*close_delegate];
+            }
+            Some(HostWin { win, close_delegate, scrollers: [std::ptr::null_mut(); 2], bars: [None; 2], values: [0.0; 2] })
+        }
+        pub fn take_close_request(&self) -> bool {
+            self.close_delegate.ivars().replace(false)
         }
         /// MiniFB caches its size on live-resize end, which fullscreen transitions do not report.
         pub fn client_size(&self) -> Option<(usize, usize)> {
