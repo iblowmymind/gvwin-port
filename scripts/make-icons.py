@@ -15,6 +15,8 @@ ICNS_SIZES = {
 
 
 def pixel_icon(source, size):
+    if size == 48:
+        return source.resize((size, size), Image.Resampling.LANCZOS)
     native = source.width
     # Keep whole source pixels, with transparent margins when the size isn't a multiple.
     artwork_size = size if size < native else size // native * native

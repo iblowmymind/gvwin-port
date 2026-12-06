@@ -83,7 +83,7 @@ You can therefore package a gvwin built from source by placing the archive besid
 
 Run `python3 scripts/make-icons.py` with Pillow installed to regenerate the application
 icons from `packaging/icon-source.png`, the original 32×32 bitmap. Larger icons use
-integer nearest-neighbor scaling. The 48×48 Windows icon centers the 32×32 bitmap with
-transparent padding because 48 is not a multiple of 32. The script writes
+integer nearest-neighbor scaling, except the 48×48 Windows icon, which uses Lanczos
+scaling to fill the frame. The script writes
 `packaging/icon.png` (1024 px), `packaging/icon-512.png` (Linux), `packaging/icon.ico` (Windows)
 and `packaging/icon.icns` (macOS).
