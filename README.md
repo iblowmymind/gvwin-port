@@ -27,6 +27,43 @@ Use `gvwin --help` to list all the command line options. See the GVWIN.INI file 
 
 Use `gvwin --dir gvwin-2.2 --admin` to open the GV Admin menu.
 
+### Keyboard shortcuts
+
+The default keyboard mapping is for a US English keyboard.
+
+| PC key        | GlobalView key |
+|---------------|----------------|
+| F1            | CENTER         |
+| F2            | BOLD           |
+| F3            | ITALIC         |
+| F4            | CASE           |
+| F5            | STRIKEOUT      |
+| F6            | UNDERLINE      |
+| F7            | SUPER/SUB      |
+| F8            | SMALLER        |
+| F9            | MARGINS        |
+| F10           | FONT           |
+| F11           | KEYBOARD       |
+| F12           | PROPS          |
+| Page Up       | COPY           |
+| Page Down     | MOVE           |
+| End           | FIND           |
+| Home          | SAME           |
+| Left          | DEF/EXP        |
+| Up            | OPEN           |
+| Right         | NEXT           |
+| Down          | UNDO           |
+| Insert        | AGAIN          |
+| Delete        | DELETE         |
+| Esc           | STOP           |
+| Scroll Lock   | HELP           |
+| Caps Lock     | LOCK           |
+| Enter         | NEW PARAGRAPH  |
+| Tab           | PARA TAB       |
+| Mouse left    | POINT          |
+| Mouse right   | ADJUST         |
+| Mouse middle  | MENU           |
+
 ### Printing
 
 GlobalView's LaserJet IV Desktop Printing (using Xerox Interpress fonts) is emulated and connected to the host printer dialog. You will have to run the "LP LJ4 Printing" application from the Loader and copy in the Printing Fonts into the loader from a GVWIN 2.1 CD (PRNTFONT). To change paper size, change setting in printer inside GlobalView and set on GVWIN.INI, i.e.: `[Print] Paper=A4` (default: Letter).
