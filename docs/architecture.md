@@ -48,8 +48,8 @@ and the Launcher are further companions started from the `[AutoRun]` section of 
                      the packaged-build data directory (docs/packaging.md);
   * `src/helpview` – the help viewer drawn with the Xerox TrueType fonts;
   * binaries: `gvwin` (GVWMAIN: window or headless), `gvbuild` (Setup's disk builder),
-    `gvdisk` (raw <-> dynamic disks), `gvexpand` (SZDD files). The WinHelp viewer runs in
-    a separate window using `gvwin --winhelp`.
+    `gvdisk` (raw <-> dynamic disks), `gvexpand` (SZDD files). The WinHelp viewer is drawn
+    in GVWin's main window and receives input while open.
 
 ## Reverse-engineering sources and tools
 The primary source is reverse engineering of the GVWin 2.2 binaries (GVWMAIN.EXE, NATIVINS.DLL,
