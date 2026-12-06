@@ -1,44 +1,69 @@
-"""Draw the application icon (an original design: a workstation screen showing a desktop with a
-document, a folder and a pointer) and write packaging/icon.png (1024 px), icon.ico (Windows) and
-icon.icns (macOS). Needs Pillow:  python3 scripts/make-icons.py"""
+"""Build the packaging icons from the native bitmap. Requires Pillow."""
+
+from io import BytesIO
 from pathlib import Path
-from PIL import Image, ImageDraw
+from struct import pack
 
-S = 1024
+from PIL import Image
+
 OUT = Path(__file__).resolve().parent.parent / "packaging"
+ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
+ICNS_SIZES = {
+    b"ic07": 128, b"ic08": 256, b"ic09": 512,
+    b"ic11": 32, b"ic12": 64, b"ic13": 256, b"ic14": 512, b"ic10": 1024,
+}
 
 
-def draw(size=S):
-    k = size / S
-    im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
-    r = lambda *v: [round(x * k) for x in v]
-    # monitor body and stand
-    d.rounded_rectangle(r(360, 820, 664, 900), radius=round(20 * k), fill=(150, 146, 136))
-    d.rounded_rectangle(r(250, 880, 774, 940), radius=round(24 * k), fill=(176, 172, 160))
-    d.rounded_rectangle(r(70, 90, 954, 840), radius=round(80 * k), fill=(214, 209, 196), outline=(120, 116, 106), width=max(1, round(10 * k)))
-    # screen: the grey desktop
-    d.rounded_rectangle(r(140, 160, 884, 760), radius=round(24 * k), fill=(190, 192, 196), outline=(60, 60, 64), width=max(1, round(8 * k)))
-    # a document: page with a folded corner and text lines
-    d.polygon(r(220, 240, 400, 240, 460, 300, 460, 560, 220, 560), fill=(255, 255, 255), outline=(20, 20, 20), width=max(1, round(6 * k)))
-    d.polygon(r(400, 240, 400, 300, 460, 300), fill=(220, 220, 220), outline=(20, 20, 20), width=max(1, round(6 * k)))
-    for i, w in enumerate((180, 200, 160, 200, 120)):
-        y = 330 + i * 42
-        d.rectangle(r(250, y, 250 + w, y + 14), fill=(40, 40, 40))
-    # a folder
-    d.polygon(r(540, 330, 640, 330, 670, 360, 800, 360, 800, 560, 540, 560), fill=(232, 196, 104), outline=(20, 20, 20), width=max(1, round(6 * k)))
-    d.rectangle(r(540, 390, 800, 400), fill=(196, 160, 72))
-    # the pointer
-    d.polygon(r(600, 600, 600, 730, 632, 700, 660, 750, 684, 738, 656, 690, 700, 686), fill=(255, 255, 255), outline=(0, 0, 0), width=max(1, round(6 * k)))
-    return im
+def pixel_icon(source, size):
+    native = source.width
+    # Keep whole source pixels, with transparent margins when the size isn't a multiple.
+    artwork_size = size if size < native else size // native * native
+    artwork = source.resize((artwork_size, artwork_size), Image.Resampling.NEAREST)
+    if artwork_size == size:
+        return artwork
+    icon = Image.new("RGBA", (size, size))
+    margin = (size - artwork_size) // 2
+    icon.paste(artwork, (margin, margin))
+    return icon
+
+
+def icns_chunk(kind, data):
+    return pack(">4sI", kind, len(data) + 8) + data
+
+
+def write_icns(icons):
+    elements = []
+    # The 1x 16 and 32 px slots use planar RGB with a separate alpha mask.
+    for size, rgb_kind, alpha_kind in ((16, b"is32", b"s8mk"), (32, b"il32", b"l8mk")):
+        r, g, b, alpha = icons[size].split()
+        channels = (r.tobytes(), g.tobytes(), b.tobytes())
+        rgb = b"".join(
+            bytes([len(block) - 1]) + block
+            for channel in channels
+            for offset in range(0, len(channel), 128)
+            for block in [channel[offset:offset + 128]]
+        )
+        elements.extend((icns_chunk(rgb_kind, rgb), icns_chunk(alpha_kind, alpha.tobytes())))
+    for kind, size in ICNS_SIZES.items():
+        png = BytesIO()
+        icons[size].save(png, format="PNG")
+        elements.append(icns_chunk(kind, png.getvalue()))
+    (OUT / "icon.icns").write_bytes(icns_chunk(b"icns", b"".join(elements)))
 
 
 def main():
-    big = draw(S)
-    big.save(OUT / "icon.png")
-    big.save(OUT / "icon.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-    big.save(OUT / "icon.icns")
-    draw(512).save(OUT / "icon-512.png")
+    with Image.open(OUT / "icon-source.png") as source:
+        source = source.convert("RGBA")
+    sizes = set(ICO_SIZES) | set(ICNS_SIZES.values())
+    icons = {size: pixel_icon(source, size) for size in sizes}
+    icons[1024].save(OUT / "icon.png")
+    icons[512].save(OUT / "icon-512.png")
+    icons[256].save(
+        OUT / "icon.ico",
+        sizes=[(size, size) for size in ICO_SIZES],
+        append_images=[icons[size] for size in ICO_SIZES if size != 256],
+    )
+    write_icns(icons)
 
 
 if __name__ == "__main__":
