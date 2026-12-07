@@ -106,6 +106,12 @@ pub fn default_ini_entries(disk_path: &str, real_pages: u32) -> Vec<(&'static st
         ("Network", "NetHubPort", "3333".into()),
         ("Network", "Device", String::new()),
         ("Processor", "ID", DEFAULT_PROCESSOR_ID.into()),
+    ]
+    .into();
+    for letter in ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"] {
+        entries.push(("Drives", letter, String::new()));
+    }
+    entries.extend([
         ("DragDrop", "DefaultPath", String::new()),
         ("AddPackage", "Path", "A:\\".into()),
         ("Print", "Mode", "dialog".into()),
@@ -114,11 +120,7 @@ pub fn default_ini_entries(disk_path: &str, real_pages: u32) -> Vec<(&'static st
         ("Help", "HelpFile", "gvwin.hlp".into()),
         ("Help", "HelpSystemMessageFile", "gvsysmsg.hlp".into()),
         ("Tutorial", "TutorialCmdLine", String::new()),
-    ]
-    .into();
-    for letter in ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"] {
-        entries.push(("Drives", letter, String::new()));
-    }
+    ]);
     entries
 }
 
