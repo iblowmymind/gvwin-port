@@ -139,7 +139,7 @@ pub fn write_profile_string(path: &std::path::Path, section: &str, key: &str, va
     std::fs::write(path, set_in_text(&text, section, key, value))
 }
 
-fn set_in_text(text: &str, section: &str, key: &str, value: &str) -> String {
+pub(crate) fn set_in_text(text: &str, section: &str, key: &str, value: &str) -> String {
     let nl = if text.contains("\r\n") || text.is_empty() { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
     let line = format!("{key}={value}");
