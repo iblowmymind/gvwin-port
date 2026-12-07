@@ -587,6 +587,16 @@ fn main() {
 fn run(cfg: Config) -> Result<(), String> {
     let germ =
         std::fs::read(&cfg.germ_path).map_err(|e| format!("{}: {e}", cfg.germ_path.display()))?;
+    if !cfg.ini_path.exists() {
+        let disk = if cfg.disk_path.parent() == Some(cfg.gvwin_dir.as_path()) {
+            cfg.disk_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "GVWIN001.DSK".into())
+        } else {
+            cfg.disk_path.to_string_lossy().into_owned()
+        };
+        if let Err(e) = gvwin::frontend::config::write_default_ini_if_missing(&cfg.ini_path, &disk, cfg.real_pages) {
+            eprintln!("{}: {e}", cfg.ini_path.display());
+        }
+    }
     // [Display] Mode 1 (four bit planes) is shown in byte colour, a superset (the planar
     // COLORBLT is not implemented)
     let display_type: u16 = if cfg.color { 2 } else { 0 };
@@ -734,7 +744,7 @@ fn flush_print_jobs(cfg: &Config, shared: &Rc<RefCell<Shared>>) {
 fn drives(cfg: &Config) -> hostsvc::dospath::Drives {
     let mut v = Vec::new();
     for c in 'A'..='Z' {
-        if let Some(p) = cfg.ini.get("Drives", &c.to_string()) {
+        if let Some(p) = cfg.ini.get("Drives", &c.to_string()).filter(|p| !p.trim().is_empty()) {
             v.push((c, std::path::PathBuf::from(p.trim())));
         }
     }
@@ -1495,4 +1505,22 @@ fn run_window(
     let _ = gvwin::frontend::ini::write_profile_string(ini, "Window", "Window", &format!("{},{},{},{},0", last_pos.0, last_pos.1, last_size.0, last_size.1));
     let _ = gvwin::frontend::ini::write_profile_string(ini, "Window", "FullScreen", if full || cfg.fullscreen { "TRUE" } else { "FALSE" });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_drive_mappings_are_unset() {
+        let dir = std::env::temp_dir().join(format!("gvwin-drives-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("GVWIN.INI"), "[Drives]\nA=\nB=/tmp\n").unwrap();
+        let cfg = Config::from_args(&["--dir".into(), dir.to_string_lossy().into_owned()]).unwrap();
+        let d = drives(&cfg);
+        assert!(!d.drives().contains(&'A'));
+        assert!(d.drives().contains(&'B'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

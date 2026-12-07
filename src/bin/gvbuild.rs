@@ -497,35 +497,12 @@ fn run(o: Opts) -> Result<(), String> {
     let ini = run_dir.join("GVWIN.INI");
     if !ini.exists() {
         let template = sources.iter().rev().find_map(|d| packdesc::resolve(d, "GVWININI.TEM"));
-        let mut text = match template {
+        let text = match template {
             Some(t) => String::from_utf8_lossy(&std::fs::read(t).map_err(|e| e.to_string())?).replace('\r', ""),
             None => String::from("[GVWin]\nnRealPages=32768\nnVirtualPages=131072\n\n[Window]\nWorkspaceWidth=1024\nWorkspaceHeight=768\n\n[Display]\nMode=2\n\n[Disk]\nDiskPath=C:\\gvwin001.dsk\n"),
         };
         let disk_name = o.out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or("GVWIN001.DSK".into());
-        text = text
-            .lines()
-            .map(|l| {
-                let t = l.trim_start();
-                if t.to_ascii_lowercase().starts_with("nrealpages=") {
-                    format!("nRealPages={}", o.real_pages)
-                } else if t.to_ascii_lowercase().starts_with("network_type=") {
-                    // no network until one is configured (NetHub or PCap, docs/network.md)
-                    "Network_Type=None".to_string()
-                } else if t.to_ascii_lowercase().starts_with("nvirtualpages=") {
-                    // 64 MB, as GVWin 2.3 installs
-                    "nVirtualPages=131072".to_string()
-                } else if t.to_ascii_lowercase().starts_with("diskpath=") {
-                    format!("DiskPath={disk_name}")
-                } else if t.to_ascii_lowercase().starts_with("mode=") {
-                    "Mode=2".to_string()
-                } else if t.to_ascii_lowercase().starts_with("fullscreen=") {
-                    "FullScreen=FALSE".to_string()
-                } else {
-                    l.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = gvwin::frontend::config::ini_text_with_defaults(&text, &disk_name, o.real_pages);
         std::fs::write(&ini, text + "\n").map_err(|e| e.to_string())?;
     }
     eprintln!("run directory: {}", run_dir.display());

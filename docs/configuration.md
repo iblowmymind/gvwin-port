@@ -15,9 +15,12 @@ without `--dir`, the app copies the INI and other installation files from its
 data archive. It tries to restore missing files if the INI or its disk is
 missing, but does not overwrite an existing INI. See [Packaging](packaging.md).
 For a source installation, `scripts/build-disk.sh` runs `gvbuild`, which
-creates a missing INI from the original installation template if available,
-or from built-in starting settings. Without an INI, the runtime uses the
-defaults below; a normal windowed exit writes its window settings.
+creates a missing INI from the original installation template if available
+and sets every supported setting below to its default. If a GVWin directory
+has its germ file but no INI, the runtime creates one with the same complete
+defaults. Legacy settings already present in the installation template are
+kept, but existing INI files are never rewritten except for the window state
+saved on a normal windowed exit.
 
 ## Syntax
 
@@ -41,15 +44,15 @@ options take precedence.
 | `[GVWin]` | `nRealPages` | Decimal digits (use 256–65536), or `-1` for the default | `32768` (16 MiB). Guest RAM in 512-byte pages. The effective range is 256–65536 pages, not exceeding virtual memory. |
 | `[GVWin]` | `nVirtualPages` | Decimal digits; at least `32768` | `131072` (64 MiB). Guest virtual memory in 512-byte pages. Values above `4194304` are capped. Invalid memory settings can prevent startup. |
 | `[Disk]` | `DiskPath` | Virtual disk filename or host path | `GVWIN001.DSK`. The disk attached to the guest; overridden by `--disk`. For packaged apps use a filename in the data directory or an existing absolute path written with forward slashes. Old DOS paths fall back to their filename in the data directory. |
-| `[Floppy]` | `Image` | Raw floppy image path; relative to the data directory or absolute | Unset. Mounts the image in guest drive A:; overridden by `--floppy`. Supported sizes in KiB: 160, 180, 320, 360, 720, 1200, 1440, 1680, and 2880. A read-only image is write-protected. |
+| `[Floppy]` | `Image` | Raw floppy image path; relative to the data directory or absolute | Unset or empty. Mounts the image in guest drive A:; overridden by `--floppy`. Supported sizes in KiB: 160, 180, 320, 360, 720, 1200, 1440, 1680, and 2880. A read-only image is write-protected. |
 | `[Display]` | `Mode` | Integer: `0` monochrome; `-1`, `1`, `2` (or any other nonzero value) 256 colors | `-1`; the installation builder writes `2`. The port does not have a separate 16-color mode. |
-| `[Display]` | `ColorDepth` | Literal `1` for monochrome; any other value for 256 colors | Unset; uses `Mode`. When present it overrides `Mode`. `--mono` or `--color` overrides both. |
+| `[Display]` | `ColorDepth` | Literal `1` for monochrome; any other nonempty value for 256 colors | Unset or empty; uses `Mode`. When nonempty it overrides `Mode`. `--mono` or `--color` overrides both. |
 | `[Display]` | `Scale` | Integer, at least 1 | `1`. Host pixels per guest pixel along each axis; smaller values become 1. Overridden by `--scale`. |
 | `[Window]` | `WorkspaceWidth`, `WorkspaceHeight` | Integers in guest pixels, minimum 64 per axis | `1024` × `768` unless the fallback keys below are set. Sets the emulated workspace, not the host window size. Overridden by `--size WxH`. |
 | `[Window]` | `Width`, `Height` | Same as `WorkspaceWidth` and `WorkspaceHeight` | `1024` and `768`. Fallbacks when the corresponding workspace setting is missing or not an integer. |
 | `[Window]` | `FullScreen` | Boolean | `FALSE`. Starts a borderless, non-resizable window and ignores saved window geometry. `--fullscreen` enables it too. |
 | `[Window]` | `TitleBar` | Boolean | `TRUE`. Set to false for a borderless, non-resizable window even when `FullScreen` is false. |
-| `[Window]` | `Window` | Comma-separated integers: `left,top,width,height,state` | Unset. By default the host places a window sized to the scaled workspace. Saved position is used when not fullscreen (each coordinate is clamped to at least −8). Saved size is used only for a titled, non-fullscreen window if both dimensions are at least 64, and is capped at the scaled workspace size. The `state` field is ignored. |
+| `[Window]` | `Window` | Comma-separated integers: `left,top,width,height,state` | Unset or empty. By default the host places a window sized to the scaled workspace. Saved position is used when not fullscreen (each coordinate is clamped to at least −8). Saved size is used only for a titled, non-fullscreen window if both dimensions are at least 64, and is capped at the scaled workspace size. The `state` field is ignored. |
 
 Keep workspace dimensions within 16-bit range (at most 65535 per axis);
 large workspaces also need more display memory.
@@ -67,7 +70,7 @@ startup or if the guest window-control state is maximized.
 | `[Network]` | `NetHubPort` | TCP port number, 1–65535 | `3333`. Port of the NetHub server. |
 | `[Network]` | `Device` | PCap/Npcap interface name | Unset or empty: selects the first interface that is up and not loopback. Used only with `PCap` or its aliases. |
 | `[Processor]` | `ID` | 48-bit hexadecimal ID, normally 12 digits; non-hex separators are ignored | `0200AA001234` if missing or unparseable. The guest's processor ID and Ethernet address; give each workstation on a shared network a unique ID. |
-| `[Drives]` | `A`–`Z` | One drive letter per key, without the colon; value is a host directory (prefer an absolute path) | On macOS/Linux, `C` defaults to your home directory and `Z` to `/`; other drives start unmapped. Used to translate DOS paths in host file services. Windows uses native paths instead. Mapping `A` is separate from mounting a floppy image. |
+| `[Drives]` | `A`–`Z` | One drive letter per key, without the colon; value is a host directory (prefer an absolute path) | On macOS/Linux, an unset or empty `C` defaults to your home directory and an unset or empty `Z` to `/`; other drives start unmapped. Used to translate DOS paths in host file services. Windows uses native paths instead. Mapping `A` is separate from mounting a floppy image. |
 | `[DragDrop]` | `DefaultPath` | DOS directory path on a mapped or native drive | Unset or empty: uses the host's Desktop as a DOS path, if available. Destination for files dragged out of GlobalView; if no destination is available, dragging out is refused. |
 | `[AddPackage]` | `Path` | DOS directory path on a mapped or native drive | `A:\`. Where the installer service looks for relative package filenames during normal operation. GV Admin and stream boot use the GVWin data directory instead (falling back to `C:\` if it has no DOS mapping). |
 
@@ -78,7 +81,7 @@ Network type names are case-insensitive.
 | Section | Key | Type and allowed values | Default and effect |
 | --- | --- | --- | --- |
 | `[Print]` | `Mode` | `dialog` or empty; `file`, `fileonly`, or `none`; `direct` or `default`; printer name or `printer:NAME` | `dialog`. All LaserJet jobs are saved as PDFs. `dialog` hands the PDF to the host print UI; `file` and its aliases only save it; `direct` and `default` submit it to the host default printer. A name selects a particular printer. Mode words are case-insensitive; use lowercase for the `printer:` prefix. |
-| `[Print]` | `SpoolDir` | Host directory path | `SPOOL` inside the GVWin data directory. Custom relative paths are relative to the process's working directory; use an absolute path to avoid ambiguity. |
+| `[Print]` | `SpoolDir` | Host directory path | Unset or empty: `SPOOL` inside the GVWin data directory. Custom relative paths are relative to the process's working directory; use an absolute path to avoid ambiguity. |
 | `[Print]` | `Paper` | `Letter`, `Legal`, `A4`, `A5`, `A3`, or `Executive` (case-insensitive) | `Letter` if unset or unknown. Default paper for LaserJet jobs that do not specify a size. |
 | `[Help]` | `HelpFile` | WinHelp `.hlp` filename or host path | `gvwin.hlp`. Main help and context topics. A local filename is looked up case-insensitively in the data directory if needed. |
 | `[Help]` | `HelpSystemMessageFile` | WinHelp `.hlp` filename or host path | `gvsysmsg.hlp`. System-message reference, found the same way as the main help file. |
