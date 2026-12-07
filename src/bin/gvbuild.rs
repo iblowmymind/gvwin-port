@@ -526,6 +526,7 @@ fn run(o: Opts) -> Result<(), String> {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        let text = gvwin::frontend::config::ini_text_with_defaults(&text, &disk_name, o.real_pages);
         std::fs::write(&ini, text + "\n").map_err(|e| e.to_string())?;
     }
     eprintln!("run directory: {}", run_dir.display());

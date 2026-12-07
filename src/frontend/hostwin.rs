@@ -116,6 +116,20 @@ mod imp {
         pub fn menu_command(&mut self) -> Option<MenuCommand> {
             None
         }
+        /// The X screen's current refresh rate (XFree86 VidMode-style RandR 1.0 rate).
+        pub fn refresh_rate(&self) -> Option<usize> {
+            let xrr = x11_dl::xrandr::Xrandr::open().ok()?;
+            unsafe {
+                let root = (self.x.XDefaultRootWindow)(self.dpy);
+                let cfg = (xrr.XRRGetScreenInfo)(self.dpy, root);
+                if cfg.is_null() {
+                    return None;
+                }
+                let rate = (xrr.XRRConfigCurrentRate)(cfg);
+                (xrr.XRRFreeScreenConfigInfo)(cfg);
+                (rate > 0).then_some(rate as usize)
+            }
+        }
         /// X11 has no scroll bar of its own (toolkits draw theirs): the viewport draws them.
         pub fn bar_room(&self) -> Option<usize> {
             None
@@ -141,7 +155,7 @@ mod imp {
     use crate::hostsvc::window::{TERMINATE_CAPTION, TERMINATE_TEXT};
     use std::sync::Mutex;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST};
     use windows_sys::Win32::UI::Controls::{SetScrollInfo, ShowScrollBar};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -273,6 +287,22 @@ mod imp {
             let mut c = COMMANDS.lock().unwrap();
             if c.is_empty() { None } else { Some(c.remove(0)) }
         }
+        /// The current refresh rate of the display the window is on.
+        pub fn refresh_rate(&self) -> Option<usize> {
+            unsafe {
+                let mut device = std::ptr::null();
+                let mut info = MONITORINFOEXW::default();
+                info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut _) != 0 {
+                    device = info.szDevice.as_ptr();
+                }
+                let mut dm: DEVMODEW = std::mem::zeroed();
+                dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                (EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut dm) != 0 && dm.dmDisplayFrequency > 0)
+                    .then_some(dm.dmDisplayFrequency as usize)
+            }
+        }
         /// Windows' scroll bars lie outside the client area: they take none of it.
         pub fn bar_room(&self) -> Option<usize> {
             Some(0)
@@ -335,7 +365,7 @@ mod imp {
     use super::{Bar, Locks, MenuCommand, WinState};
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool, NSObject};
-    use objc2::{class, define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+    use objc2::{class, define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
     use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize};
     use std::cell::Cell;
 
@@ -579,6 +609,22 @@ mod imp {
         pub fn menu_command(&mut self) -> Option<MenuCommand> {
             None
         }
+        /// The refresh rate of the screen the window is on (NSScreen maximumFramesPerSecond).
+        pub fn refresh_rate(&self) -> Option<usize> {
+            unsafe {
+                let screen: *mut AnyObject = msg_send![self.win, screen];
+                if screen.is_null() {
+                    return None;
+                }
+                let selector = sel!(maximumFramesPerSecond);
+                let supported: Bool = msg_send![screen, respondsToSelector: selector];
+                if !supported.as_bool() {
+                    return None;
+                }
+                let rate: isize = msg_send![screen, maximumFramesPerSecond];
+                (rate > 0).then_some(rate as usize)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -611,6 +657,9 @@ mod imp {
             None
         }
         pub fn menu_command(&mut self) -> Option<MenuCommand> {
+            None
+        }
+        pub fn refresh_rate(&self) -> Option<usize> {
             None
         }
         pub fn bar_room(&self) -> Option<usize> {

@@ -587,6 +587,17 @@ fn main() {
 fn run(cfg: Config) -> Result<(), String> {
     let germ =
         std::fs::read(&cfg.germ_path).map_err(|e| format!("{}: {e}", cfg.germ_path.display()))?;
+    if !cfg.ini_path.exists() {
+        let local_disk = cfg.disk_path.parent() == Some(cfg.gvwin_dir.as_path());
+        let disk = if local_disk {
+            cfg.disk_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "GVWIN001.DSK".into())
+        } else {
+            cfg.disk_path.to_string_lossy().into_owned()
+        };
+        if let Err(e) = gvwin::frontend::config::write_default_ini_if_missing(&cfg.ini_path, &disk, cfg.real_pages) {
+            eprintln!("{}: {e}", cfg.ini_path.display());
+        }
+    }
     // [Display] Mode 1 (four bit planes) is shown in byte colour, a superset (the planar
     // COLORBLT is not implemented)
     let display_type: u16 = if cfg.color { 2 } else { 0 };
@@ -734,7 +745,7 @@ fn flush_print_jobs(cfg: &Config, shared: &Rc<RefCell<Shared>>) {
 fn drives(cfg: &Config) -> hostsvc::dospath::Drives {
     let mut v = Vec::new();
     for c in 'A'..='Z' {
-        if let Some(p) = cfg.ini.get("Drives", &c.to_string()) {
+        if let Some(p) = cfg.ini.get("Drives", &c.to_string()).filter(|p| !p.trim().is_empty()) {
             v.push((c, std::path::PathBuf::from(p.trim())));
         }
     }
@@ -848,9 +859,13 @@ fn resume(cfg: &Config, m: &mut Machine) -> bool {
 /// Runs the machine for about `slice`; Ok(false) when GlobalView ended the session (stop
 /// emulator, or a quick-restart snapshot was written); Err on an emulator failure.
 fn run_slice(cfg: &Config, m: &mut Machine, slice: Duration) -> Result<bool, String> {
+    run_slice_quantum(cfg, m, slice, 200_000)
+}
+
+fn run_slice_quantum(cfg: &Config, m: &mut Machine, slice: Duration, quantum: u64) -> Result<bool, String> {
     let t = Instant::now();
     while t.elapsed() < slice {
-        match m.run(200_000) {
+        match m.run(quantum) {
             None => {}
             Some(Ex::Stop(StopReason::StopEmulator { .. })) => return Ok(false),
             Some(Ex::Stop(StopReason::Suspend)) => {
@@ -867,6 +882,32 @@ fn run_slice(cfg: &Config, m: &mut Machine, slice: Duration) -> Result<bool, Str
         }
     }
     Ok(true)
+}
+
+/// Presents frames on a fixed refresh-period grid. minifb's own rate limiter is unsuitable
+/// here: it sleeps after every update in addition to the emulation time instead of pacing the
+/// whole frame.
+struct FramePacer {
+    period: Duration,
+    next: Instant,
+}
+
+impl FramePacer {
+    fn new(period: Duration) -> FramePacer {
+        FramePacer { period, next: Instant::now() + period }
+    }
+    fn pace(&mut self) {
+        let target = self.next;
+        let now = Instant::now();
+        if now < target {
+            std::thread::sleep(target - now);
+        }
+        self.next = target + self.period;
+        let now = Instant::now();
+        if self.next <= now {
+            self.next = now + self.period;
+        }
+    }
 }
 
 fn push_key(m: &mut Machine, keys: &KeyTable, k: PcKey, down: bool) {
@@ -1098,6 +1139,19 @@ fn run_window(
     let drop_drives = drives(cfg);
     // pointer warps, window states, lock keys, the Control menu (GVWMAIN's own window code)
     let mut host_win = gvwin::frontend::hostwin::HostWin::new(win.get_window_handle() as u64);
+    let refresh_rate = host_win
+        .as_ref()
+        .and_then(|h| h.refresh_rate())
+        .unwrap_or(60)
+        .clamp(30, 240);
+    // Disable minifb's additional post-update sleep; FramePacer below owns frame timing.
+    win.set_target_fps(0);
+    let frame_period = Duration::from_secs_f64(1.0 / refresh_rate as f64);
+    // Leave room for input conversion and presentation; small instruction quanta keep the
+    // emulation slice from overrunning the frame boundary.
+    let emulation_slice = frame_period
+        .saturating_sub(Duration::from_millis(2))
+        .clamp(Duration::from_millis(1), Duration::from_millis(15));
     let mut last_size = client_size(&win, host_win.as_ref());
     let mut beeper = gvwin::frontend::beep::Beeper::default();
     // other Windows programs' DDE transactions (GVDDE's "CUSPDDE" service)
@@ -1127,6 +1181,7 @@ fn run_window(
     let mut help: Option<Panel> = None;
     let mut help_down = false;
     let mut ignore_help_buttons = [false; 3];
+    let mut pacer = FramePacer::new(frame_period);
     loop {
         if !win.is_open() && close_sent.is_none() {
             // the close box: GlobalView puts up its Logoff option sheet (WNDCTRL)
@@ -1140,7 +1195,7 @@ fn run_window(
                 break;
             }
         }
-        if !machine_stopped && !run_slice(cfg, m, Duration::from_millis(15))? {
+        if !machine_stopped && !run_slice_quantum(cfg, m, emulation_slice, 20_000)? {
             // the Installer's QUIT stops the processor right after its answer: show GV
             // Admin's result before closing
             machine_stopped = true;
@@ -1260,6 +1315,7 @@ fn run_window(
             }
             dlg_down = down;
             show_host_cursor(&mut win, &mut host_cursor, true);
+            pacer.pace();
             continue;
         }
         if let Some(viewer) = shared.borrow_mut().help.take() {
@@ -1302,6 +1358,7 @@ fn run_window(
                 win.set_cursor_style(minifb::CursorStyle::Arrow);
                 help = None;
             }
+            pacer.pace();
             continue;
         }
         // input
@@ -1488,6 +1545,7 @@ fn run_window(
                 format!("GlobalView - {mp:04}")
             });
         }
+        pacer.pace();
     }
     // GVWMAIN 0x1dff at exit: [Window] Window=left,top,width,height,state and FullScreen
     let full = shared.borrow().win.borrow().state == window::WinState::Maximized;

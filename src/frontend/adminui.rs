@@ -80,7 +80,9 @@ fn ask(win: &mut Option<Window>, fonts: &mut Option<FontSet>, page: &Page) -> Re
     }
     let w = win.as_mut().unwrap();
     let (_, rows) = page.rows();
-    let mut was_down = true;
+    // Start from the real button state: pages that return on a release would otherwise see
+    // that same release again as a new click and immediately toggle back.
+    let mut was_down = w.get_mouse_down(MouseButton::Left);
     while w.is_open() && !w.is_key_down(Key::Escape) {
         let pos = w.get_mouse_pos(MouseMode::Discard).map(|(x, y)| (x as i32, y as i32));
         let hover = pos.and_then(|(x, y)| rows.iter().position(|&(rx, ry, rw, rh)| x >= rx && x < rx + rw && y >= ry && y < ry + rh));

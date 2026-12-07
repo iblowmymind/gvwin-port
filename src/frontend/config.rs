@@ -82,6 +82,69 @@ pub fn parse_processor_id(s: &str) -> [u16; 3] {
     [(v >> 32) as u16, (v >> 16) as u16, v as u16]
 }
 
+/// Every GVWIN.INI setting this port reads, at its default. Empty values are the written form
+/// of an unset default (the readers treat them the same as a missing key); drive letters are
+/// empty because the C: and Z: defaults are host-dependent and the other drives start unmapped.
+pub fn default_ini_entries(disk_path: &str, real_pages: u32) -> Vec<(&'static str, &'static str, String)> {
+    let mut entries: Vec<(&'static str, &'static str, String)> = [
+        ("GVWin", "nRealPages", real_pages.to_string()),
+        ("GVWin", "nVirtualPages", "131072".into()),
+        ("Disk", "DiskPath", disk_path.into()),
+        ("Floppy", "Image", String::new()),
+        ("Display", "Mode", "2".into()),
+        ("Display", "ColorDepth", String::new()),
+        ("Display", "Scale", "1".into()),
+        ("Window", "WorkspaceWidth", "1024".into()),
+        ("Window", "WorkspaceHeight", "768".into()),
+        ("Window", "Width", "1024".into()),
+        ("Window", "Height", "768".into()),
+        ("Window", "FullScreen", "FALSE".into()),
+        ("Window", "TitleBar", "TRUE".into()),
+        ("Window", "Window", String::new()),
+        ("Network", "Network_Type", "None".into()),
+        ("Network", "NetHubHost", "localhost".into()),
+        ("Network", "NetHubPort", "3333".into()),
+        ("Network", "Device", String::new()),
+        ("Processor", "ID", DEFAULT_PROCESSOR_ID.into()),
+        ("DragDrop", "DefaultPath", String::new()),
+        ("AddPackage", "Path", "A:\\".into()),
+        ("Print", "Mode", "dialog".into()),
+        ("Print", "SpoolDir", String::new()),
+        ("Print", "Paper", "Letter".into()),
+        ("Help", "HelpFile", "gvwin.hlp".into()),
+        ("Help", "HelpSystemMessageFile", "gvsysmsg.hlp".into()),
+        ("Tutorial", "TutorialCmdLine", String::new()),
+    ]
+    .into();
+    for letter in ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"] {
+        entries.push(("Drives", letter, String::new()));
+    }
+    entries
+}
+
+/// Add the supported settings that `text` does not already have, preserving its existing text,
+/// comments, ordering and values.
+pub fn ini_text_with_defaults(text: &str, disk_path: &str, real_pages: u32) -> String {
+    let parsed = Ini::parse(text);
+    let mut out = text.to_string();
+    for (section, key, value) in default_ini_entries(disk_path, real_pages) {
+        if parsed.get(section, key).is_none() {
+            out = super::ini::set_in_text(&out, section, key, &value);
+        }
+    }
+    out
+}
+
+/// Create `path` as a complete GVWIN.INI when there is none. Existing files are user data and
+/// are never rewritten here.
+pub fn write_default_ini_if_missing(path: &Path, disk_path: &str, real_pages: u32) -> std::io::Result<bool> {
+    if path.exists() {
+        return Ok(false);
+    }
+    std::fs::write(path, ini_text_with_defaults("", disk_path, real_pages))?;
+    Ok(true)
+}
+
 impl Config {
     pub fn usage() -> &'static str {
         "usage: gvwin [options]\n\
@@ -189,7 +252,7 @@ impl Config {
         // byte-colour bitmap is converted through the 256-entry CLT, so it works the same on a
         // true-colour host as on a palette device.
         let mode = ini.get_int("Display", "Mode", -1);
-        let ini_color = match ini.get("Display", "ColorDepth") {
+        let ini_color = match ini.get("Display", "ColorDepth").filter(|v| !v.trim().is_empty()) {
             Some(v) => v.trim() != "1",
             None => mode != 0,
         };
@@ -248,6 +311,7 @@ impl Config {
             paper: ini.get("Print", "Paper").and_then(pcl2pdf::paper_code).unwrap_or(pcl2pdf::PAPER_LETTER),
             spool_dir: ini
                 .get("Print", "SpoolDir")
+                .filter(|v| !v.trim().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| gvwin_dir.join("SPOOL")),
             help_file: resolve(&gvwin_dir, ini.get_or("Help", "HelpFile", "gvwin.hlp")),
@@ -273,8 +337,52 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{default_ini_entries, ini_text_with_defaults, write_default_ini_if_missing, Config};
+    use crate::frontend::ini::Ini;
     use crate::frontend::viewport::Viewport;
+
+    #[test]
+    fn generated_ini_has_every_supported_option_without_replacing_existing_text() {
+        let original = "; keep me\n[Disk]\nDiskPath=CUSTOM.DSK\n\n[Print]\nPaper=A4\n";
+        let text = ini_text_with_defaults(original, "GVWIN001.DSK", 32768);
+        assert!(text.contains("; keep me"));
+        assert_eq!(text.matches("DiskPath=").count(), 1);
+        assert!(text.contains("DiskPath=CUSTOM.DSK"));
+        let ini = Ini::parse(&text);
+        for (section, key, _) in default_ini_entries("GVWIN001.DSK", 32768) {
+            assert!(ini.get(section, key).is_some(), "{section}.{key}");
+        }
+        assert_eq!(ini.get("Print", "Paper"), Some("A4"));
+    }
+
+    #[test]
+    fn empty_written_defaults_mean_unset() {
+        let dir = std::env::temp_dir().join(format!("gvwin-config-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("GVWIN.INI"), "[Display]\nMode=0\nColorDepth=\n\n[Print]\nSpoolDir=\n").unwrap();
+        let cfg = Config::from_args(&["--dir".into(), dir.to_string_lossy().into_owned()]).unwrap();
+        assert!(!cfg.color);
+        assert_eq!(cfg.spool_dir, dir.join("SPOOL"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_ini_is_complete_and_existing_ini_is_not_rewritten() {
+        let dir = std::env::temp_dir().join(format!("gvwin-default-ini-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("GVWIN.INI");
+        assert!(write_default_ini_if_missing(&path, "GVWIN001.DSK", 32768).unwrap());
+        let ini = Ini::parse(&std::fs::read_to_string(&path).unwrap());
+        for (section, key, _) in default_ini_entries("GVWIN001.DSK", 32768) {
+            assert!(ini.get(section, key).is_some(), "{section}.{key}");
+        }
+        std::fs::write(&path, "[Print]\nPaper=A4\n").unwrap();
+        assert!(!write_default_ini_if_missing(&path, "GVWIN001.DSK", 32768).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[Print]\nPaper=A4\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn exact_fit_workspace_does_not_need_native_scrollbars() {
