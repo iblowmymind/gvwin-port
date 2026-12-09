@@ -392,12 +392,14 @@ fn native_bars(host: Option<&mut gvwin::frontend::hostwin::HostWin>, view: &mut 
     h.set_scroll_bars(hb, vb);
 }
 
-/// Show or hide the host cursor when that changes.
-fn show_host_cursor(win: &mut minifb::Window, state: &mut Option<bool>, show: bool) {
-    if *state != Some(show) {
-        win.set_cursor_visibility(show);
-        *state = Some(show);
+/// Show or hide the host cursor when that changes; true when the visibility was changed.
+fn show_host_cursor(win: &mut minifb::Window, state: &mut Option<bool>, show: bool) -> bool {
+    if *state == Some(show) {
+        return false;
     }
+    win.set_cursor_visibility(show);
+    *state = Some(show);
+    true
 }
 
 fn agents(m: &mut Machine) -> &mut GuamAgents {
@@ -1235,6 +1237,9 @@ fn run_window(
         }
         if let Some(d) = &dialog {
             // modal: the workspace keeps running but gets no input
+            if let Some(host) = host_win.as_mut() {
+                host.clear_pilot_cursor();
+            }
             screen.render(m);
             display::upscale(&screen.pixels, screen.width, screen.height, scale, &mut scaled);
             let (w, h) = (screen.width * scale, screen.height * scale);
@@ -1283,6 +1288,9 @@ fn run_window(
             }
         }
         if let Some(panel) = &mut help {
+            if let Some(host) = host_win.as_mut() {
+                host.clear_pilot_cursor();
+            }
             let (ww, wh) = client_size(&win, host_win.as_ref());
             let (cw, ch) = (screen.width * scale, screen.height * scale);
             let (vw, vh, ..) = view.bars(ww, wh, cw, ch);
@@ -1363,8 +1371,34 @@ fn run_window(
         if let Some((x, y)) = over {
             agents(m).mouse.pointer((x / scale) as i16, (y / scale) as i16);
         }
-        show_host_cursor(&mut win, &mut host_cursor, over.is_none());
-        screen.show_cursor = over.is_some();
+        let pilot_cursor = {
+            let a = agents(m);
+            match a.display.mp_cursor {
+                Some(mp) => gvwin::frontend::hostwin::PilotCursor::MaintenancePanel(mp),
+                None => gvwin::frontend::hostwin::PilotCursor::Pattern {
+                    pattern: a.display.cursor,
+                    inverted: a.display.complemented,
+                },
+            }
+        };
+        // GVWMAIN used a real host cursor, so its pointer motion was not coupled to emulation
+        // or framebuffer presentation. Use one where the backend permits it; otherwise draw it.
+        let native_cursor = if over.is_some() {
+            host_win.as_mut().is_some_and(|h| h.set_pilot_cursor(pilot_cursor))
+        } else {
+            if let Some(h) = host_win.as_mut() {
+                h.clear_pilot_cursor();
+            }
+            false
+        };
+        let visibility_changed = show_host_cursor(&mut win, &mut host_cursor, over.is_none() || native_cursor);
+        if native_cursor && visibility_changed {
+            // MiniFB installs its standard cursor again when changing visibility.
+            if let Some(h) = host_win.as_mut() {
+                h.set_pilot_cursor(pilot_cursor);
+            }
+        }
+        screen.show_cursor = over.is_some() && !native_cursor;
         for (i, (b, vk)) in [
             (MouseButton::Left, 1u8),
             (MouseButton::Right, 2),

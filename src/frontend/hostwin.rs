@@ -39,17 +39,100 @@ impl Bar {
     }
 }
 
+/// The cursor Pilot asked the display agent to use, or the maintenance-panel cursor that
+/// temporarily replaces it (GVWMAIN's native Windows cursors).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PilotCursor {
+    /// 16x16 pixels, MSB = leftmost pixel, hot spot (0, 0). `inverted` is the mono display's
+    /// complemented background: the software fallback draws the ink white instead of black.
+    Pattern { pattern: [u16; 16], inverted: bool },
+    /// GVWMAIN WRMP: the 32x32 white cursor bearing the decimal MP code, hot spot at its centre.
+    MaintenancePanel(u16),
+}
+
+#[cfg(unix)]
+struct CursorImage {
+    width: u32,
+    height: u32,
+    hot_x: u32,
+    hot_y: u32,
+    rgba: Vec<u8>,
+}
+
+#[cfg(unix)]
+fn cursor_image(cursor: PilotCursor) -> CursorImage {
+    match cursor {
+        PilotCursor::Pattern { pattern, inverted } => {
+            let ink = if inverted { 255 } else { 0 };
+            let mut rgba = Vec::with_capacity(16 * 16 * 4);
+            for bits in pattern {
+                for col in 0..16 {
+                    let on = (bits >> (15 - col)) & 1 != 0;
+                    rgba.extend([ink, ink, ink, if on { 255 } else { 0 }]);
+                }
+            }
+            CursorImage { width: 16, height: 16, hot_x: 0, hot_y: 0, rgba }
+        }
+        PilotCursor::MaintenancePanel(mp) => {
+            let mut rgba = vec![255; 32 * 32 * 4];
+            let text = format!("{:04}", mp % 10000);
+            for (i, ch) in text.bytes().enumerate() {
+                let glyph = &crate::frontend::display::MP_DIGITS[(ch - b'0') as usize];
+                for (row, bits) in glyph.iter().enumerate() {
+                    for col in 0..8 {
+                        if bits >> (7 - col) & 1 == 0 {
+                            continue;
+                        }
+                        let (x, y) = (i * 8 + col, row);
+                        if x < 32 && y < 32 {
+                            let p = (y * 32 + x) * 4;
+                            rgba[p..p + 4].copy_from_slice(&[0, 0, 0, 255]);
+                        }
+                    }
+                }
+            }
+            CursorImage { width: 32, height: 32, hot_x: 16, hot_y: 16, rgba }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cursor_image_tests {
+    use super::*;
+
+    #[test]
+    fn pilot_cursor_is_transparent_except_ink() {
+        let mut pattern = [0; 16];
+        pattern[0] = 0x8001;
+        let image = cursor_image(PilotCursor::Pattern { pattern, inverted: false });
+        assert_eq!((image.width, image.height, image.hot_x, image.hot_y), (16, 16, 0, 0));
+        assert_eq!(&image.rgba[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&image.rgba[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&image.rgba[15 * 4..16 * 4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn mp_cursor_is_an_opaque_white_square_with_black_digits() {
+        let image = cursor_image(PilotCursor::MaintenancePanel(8000));
+        assert_eq!((image.width, image.height, image.hot_x, image.hot_y), (32, 32, 16, 16));
+        assert_eq!(&image.rgba[0..4], &[255, 255, 255, 255]);
+        assert!(image.rgba.chunks_exact(4).any(|p| p == [0, 0, 0, 255]));
+    }
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 mod imp {
-    use super::{Bar, Locks, MenuCommand, WinState};
+    use super::{cursor_image, Bar, Locks, MenuCommand, PilotCursor, WinState};
     use std::ffi::CString;
     use std::os::raw::{c_long, c_uint};
-    use x11_dl::xlib;
+    use x11_dl::{xcursor, xlib};
 
     pub struct HostWin {
         x: xlib::Xlib,
+        xcursor: Option<xcursor::Xcursor>,
         dpy: *mut xlib::Display,
         window: xlib::Window,
+        pilot_cursor: Option<(PilotCursor, xlib::Cursor)>,
     }
 
     impl HostWin {
@@ -59,8 +142,79 @@ mod imp {
             if dpy.is_null() || window == 0 {
                 return None;
             }
-            Some(HostWin { x, dpy, window })
+            let xcursor = xcursor::Xcursor::open().ok();
+            Some(HostWin { x, xcursor, dpy, window, pilot_cursor: None })
         }
+
+        fn make_cursor(&self, key: PilotCursor) -> Option<xlib::Cursor> {
+            let xcursor = self.xcursor.as_ref()?;
+            let image = cursor_image(key);
+            unsafe {
+                let xi = (xcursor.XcursorImageCreate)(image.width as i32, image.height as i32);
+                if xi.is_null() {
+                    return None;
+                }
+                (*xi).xhot = image.hot_x;
+                (*xi).yhot = image.hot_y;
+                let pixels: Vec<u32> = image
+                    .rgba
+                    .chunks_exact(4)
+                    .map(|p| ((p[3] as u32) << 24) | ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32)
+                    .collect();
+                std::ptr::copy_nonoverlapping(pixels.as_ptr(), (*xi).pixels, pixels.len());
+                let cursor = (xcursor.XcursorImageLoadCursor)(self.dpy, xi);
+                (xcursor.XcursorImageDestroy)(xi);
+                (cursor != 0).then_some(cursor)
+            }
+        }
+
+        /// Use a native X cursor for Pilot's cursor. MiniFB does not expose custom cursors,
+        /// so unsupported failure leaves the software-drawn fallback in place.
+        pub fn set_pilot_cursor(&mut self, key: PilotCursor) -> bool {
+            if self.xcursor.is_none() {
+                return false;
+            }
+            let cursor = match self.pilot_cursor {
+                Some((k, cursor)) if k == key => Some(cursor),
+                _ => match self.make_cursor(key) {
+                    Some(cursor) => Some(cursor),
+                    None => {
+                        self.clear_pilot_cursor();
+                        return false;
+                    }
+                },
+            };
+            let Some(cursor) = cursor else { return false };
+            unsafe {
+                (self.x.XDefineCursor)(self.dpy, self.window, cursor);
+                (self.x.XFlush)(self.dpy);
+            }
+            if let Some((_, old)) = self.pilot_cursor.replace((key, cursor)) {
+                if old != cursor {
+                    unsafe {
+                        (self.x.XFreeCursor)(self.dpy, old);
+                    }
+                }
+            }
+            true
+        }
+
+        pub fn clear_pilot_cursor(&mut self) {
+            let Some((_, cursor)) = self.pilot_cursor.take() else { return };
+            unsafe {
+                if let Some(xcursor) = self.xcursor.as_ref() {
+                    let name = CString::new("arrow").unwrap();
+                    let arrow = (xcursor.XcursorLibraryLoadCursor)(self.dpy, name.as_ptr());
+                    if arrow != 0 {
+                        (self.x.XDefineCursor)(self.dpy, self.window, arrow);
+                        (self.x.XFreeCursor)(self.dpy, arrow);
+                    }
+                }
+                (self.x.XFreeCursor)(self.dpy, cursor);
+                (self.x.XFlush)(self.dpy);
+            }
+        }
+
         /// Move the host pointer to (x, y) in the window's client area.
         pub fn warp(&self, x: i32, y: i32) {
             unsafe {
@@ -137,10 +291,10 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use super::{Bar, Locks, MenuCommand, WinState};
+    use super::{Bar, Locks, MenuCommand, PilotCursor, WinState};
     use crate::hostsvc::window::{TERMINATE_CAPTION, TERMINATE_TEXT};
     use std::sync::Mutex;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::Controls::{SetScrollInfo, ShowScrollBar};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
@@ -152,6 +306,8 @@ mod imp {
     static COMMANDS: Mutex<Vec<MenuCommand>> = Mutex::new(Vec::new());
     /// WM_HSCROLL / WM_VSCROLL: (vertical, request code, thumb position)
     static SCROLLS: Mutex<Vec<(bool, u32, i32)>> = Mutex::new(Vec::new());
+    /// Active native Pilot cursor as an HCURSOR cast to usize (raw pointers are not Send).
+    static PILOT_CURSOR: Mutex<(usize, bool)> = Mutex::new((0, false));
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
@@ -166,6 +322,13 @@ mod imp {
             WM_SYSCOMMAND if wp == ID_TERMINATE => {
                 COMMANDS.lock().unwrap().push(MenuCommand::Terminate);
                 return 0;
+            }
+            WM_SETCURSOR if (lp as u32 & 0xffff) == HTCLIENT as u32 => {
+                let (cursor, active) = *PILOT_CURSOR.lock().unwrap();
+                if active && cursor != 0 {
+                    SetCursor(cursor as HCURSOR);
+                    return 1;
+                }
             }
             // GVWMAIN 0x13bf4: the window's own scroll bars
             WM_HSCROLL | WM_VSCROLL => {
@@ -200,6 +363,7 @@ mod imp {
         normal: Option<RECT>,
         /// the scroll bars as last shown (horizontal, vertical)
         bars: (Option<Bar>, Option<Bar>),
+        pilot_cursor: Option<(PilotCursor, HCURSOR)>,
     }
 
     impl HostWin {
@@ -225,8 +389,97 @@ mod imp {
                     }
                 }
             }
-            Some(HostWin { hwnd, normal: None, bars: (None, None) })
+            Some(HostWin { hwnd, normal: None, bars: (None, None), pilot_cursor: None })
         }
+
+        fn mask_word(out: &mut Vec<u8>, bits: u16) {
+            out.push((bits >> 8) as u8);
+            out.push(bits as u8);
+        }
+
+        /// GVWMAIN's own mechanism: monochrome AND/XOR cursor masks, top-down. A set Pilot
+        /// bit is opaque black; with a complemented background it is opaque white instead.
+        fn make_cursor(&self, key: PilotCursor) -> Option<HCURSOR> {
+            let (width, height, hot_x, hot_y, and, xor) = match key {
+                PilotCursor::Pattern { pattern, inverted } => {
+                    let (mut and, mut xor) = (Vec::new(), Vec::new());
+                    for bits in pattern {
+                        Self::mask_word(&mut and, !bits);
+                        Self::mask_word(&mut xor, if inverted { bits } else { 0 });
+                    }
+                    (16, 16, 0, 0, and, xor)
+                }
+                PilotCursor::MaintenancePanel(mp) => {
+                    let (mut and, mut xor) = (Vec::new(), Vec::new());
+                    let text = format!("{:04}", mp % 10000);
+                    for y in 0..32 {
+                        let (mut x0, mut x1) = (0xffffu16, 0xffffu16);
+                        if y < 15 {
+                            for (i, ch) in text.bytes().enumerate() {
+                                let glyph = crate::frontend::display::MP_DIGITS[(ch - b'0') as usize][y];
+                                for col in 0..8 {
+                                    if glyph >> (7 - col) & 1 == 0 {
+                                        continue;
+                                    }
+                                    let x = i * 8 + col;
+                                    if x < 16 {
+                                        x0 &= !(1 << (15 - x));
+                                    } else {
+                                        x1 &= !(1 << (31 - x));
+                                    }
+                                }
+                            }
+                        }
+                        Self::mask_word(&mut and, 0);
+                        Self::mask_word(&mut and, 0);
+                        Self::mask_word(&mut xor, x0);
+                        Self::mask_word(&mut xor, x1);
+                    }
+                    (32, 32, 16, 16, and, xor)
+                }
+            };
+            unsafe {
+                let instance = GetWindowLongPtrW(self.hwnd, GWLP_HINSTANCE) as HINSTANCE;
+                let cursor = CreateCursor(instance, hot_x, hot_y, width, height, and.as_ptr() as *const std::ffi::c_void, xor.as_ptr() as *const std::ffi::c_void);
+                (!cursor.is_null()).then_some(cursor)
+            }
+        }
+
+        /// Use a native Windows cursor for Pilot's cursor, as GVWMAIN did.
+        pub fn set_pilot_cursor(&mut self, key: PilotCursor) -> bool {
+            if self.pilot_cursor.is_none_or(|(k, _)| k != key) {
+                let Some(cursor) = self.make_cursor(key) else {
+                    self.clear_pilot_cursor();
+                    return false;
+                };
+                let old = self.pilot_cursor.replace((key, cursor)).map(|(_, old)| old);
+                *PILOT_CURSOR.lock().unwrap() = (cursor as usize, true);
+                unsafe {
+                    SetCursor(cursor);
+                    if let Some(old) = old {
+                        DestroyCursor(old);
+                    }
+                }
+            } else {
+                let Some((_, cursor)) = self.pilot_cursor else { return false };
+                *PILOT_CURSOR.lock().unwrap() = (cursor as usize, true);
+                unsafe {
+                    SetCursor(cursor);
+                }
+            }
+            true
+        }
+
+        pub fn clear_pilot_cursor(&mut self) {
+            *PILOT_CURSOR.lock().unwrap() = (0, false);
+            if let Some((_, cursor)) = self.pilot_cursor.take() {
+                unsafe {
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+                    DestroyCursor(cursor);
+                }
+            }
+        }
+
         pub fn warp(&self, x: i32, y: i32) {
             let mut p = POINT { x, y };
             unsafe {
@@ -332,10 +585,11 @@ mod imp {
 /// macOS: the window library's handle is its NSWindow.
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{Bar, Locks, MenuCommand, WinState};
+    use super::{cursor_image, Bar, Locks, MenuCommand, PilotCursor, WinState};
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool, NSObject};
-    use objc2::{class, define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+    use objc2::{class, define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace, NSImage};
     use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize};
     use std::cell::Cell;
 
@@ -402,6 +656,7 @@ mod imp {
         /// the bars as last shown and the scroller values set for them
         bars: [Option<Bar>; 2],
         values: [f64; 2],
+        pilot_cursor: Option<(PilotCursor, Retained<NSCursor>)>,
     }
 
     impl HostWin {
@@ -415,8 +670,60 @@ mod imp {
             unsafe {
                 let _: () = msg_send![win, setDelegate: &*close_delegate];
             }
-            Some(HostWin { win, close_delegate, scrollers: [std::ptr::null_mut(); 2], bars: [None; 2], values: [0.0; 2] })
+            Some(HostWin { win, close_delegate, scrollers: [std::ptr::null_mut(); 2], bars: [None; 2], values: [0.0; 2], pilot_cursor: None })
         }
+
+        fn make_cursor(key: PilotCursor) -> Option<Retained<NSCursor>> {
+            let image = cursor_image(key);
+            let bitmap = unsafe {
+                NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                    NSBitmapImageRep::alloc(),
+                    std::ptr::null_mut(),
+                    image.width as isize,
+                    image.height as isize,
+                    8,
+                    4,
+                    true,
+                    false,
+                    NSDeviceRGBColorSpace,
+                    image.width as isize * 4,
+                    32,
+                )?
+            };
+            unsafe {
+                let data = std::slice::from_raw_parts_mut(bitmap.bitmapData(), image.rgba.len());
+                data.copy_from_slice(&image.rgba);
+                let nsimage = NSImage::initWithSize(NSImage::alloc(), NSSize::new(image.width as f64, image.height as f64));
+                nsimage.addRepresentation(&bitmap);
+                Some(NSCursor::initWithImage_hotSpot(
+                    NSCursor::alloc(),
+                    &nsimage,
+                    NSPoint::new(image.hot_x as f64, image.hot_y as f64),
+                ))
+            }
+        }
+
+        /// Use a native NSCursor for Pilot's cursor, leaving software drawing as the fallback
+        /// if cursor construction fails.
+        pub fn set_pilot_cursor(&mut self, key: PilotCursor) -> bool {
+            if self.pilot_cursor.as_ref().is_none_or(|(k, _)| *k != key) {
+                let Some(cursor) = Self::make_cursor(key) else {
+                    self.clear_pilot_cursor();
+                    return false;
+                };
+                self.pilot_cursor = Some((key, cursor));
+            }
+            let Some((_, cursor)) = &self.pilot_cursor else { return false };
+            cursor.set();
+            true
+        }
+
+        pub fn clear_pilot_cursor(&mut self) {
+            if self.pilot_cursor.take().is_some() {
+                NSCursor::arrowCursor().set();
+            }
+        }
+
         pub fn take_close_request(&self) -> bool {
             self.close_delegate.ivars().replace(false)
         }
@@ -620,6 +927,10 @@ mod imp {
             (None, None)
         }
         pub fn set_scroll_bars(&mut self, _h: Option<Bar>, _v: Option<Bar>) {}
+        pub fn set_pilot_cursor(&mut self, _cursor: super::PilotCursor) -> bool {
+            false
+        }
+        pub fn clear_pilot_cursor(&mut self) {}
     }
 }
 

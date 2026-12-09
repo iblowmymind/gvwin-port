@@ -83,11 +83,13 @@ had them) and AppKit NSScrollers along the content view's edges on macOS (the kn
 the wheel scrolls). X11 has no scroll bar of its own (toolkits draw theirs), so there the
 viewport (`src/frontend/viewport.rs`) draws and handles them.
 
-The pointer is not captured: over the workspace the host cursor is hidden and Pilot's cursor is
-drawn at its place; when it leaves the workspace (title bar, scroll bars, other windows) the
-host cursor shows normally, Pilot's cursor is not drawn and Pilot's pointer stays where it was,
-much like a virtual machine with pointer integration. Pilot's pointer warps (mouse agent
-setPosition) move the host cursor only while it is over the window.
+The pointer is not captured: over the workspace Pilot's cursor replaces the host cursor. Where
+the platform backend can create one it is a native host cursor, as in GVWMAIN; otherwise the host
+cursor is hidden and Pilot's cursor is drawn into the presented frame. When the pointer leaves
+the workspace (title bar, scroll bars, other windows) the host cursor shows normally, Pilot's
+cursor is not drawn and Pilot's pointer stays where it was, much like a virtual machine with
+pointer integration. Pilot's pointer warps (mouse agent setPosition) move the host cursor only
+while it is over the window.
 
 ## Display
 Pilot is told the display geometry by the display agent; any width/height is accepted

@@ -124,7 +124,7 @@ pub fn draw_cursor(
 /// font loop (0x20e35) settles on for four digits in 32 pixels, as the Windows rasterizer draws
 /// them (monochrome, hinted): an 8x15 cell per digit, bit 7 = leftmost pixel, baseline below row
 /// 10 (tmAscent 11). Rendered from Microsoft's Courier New 2.82 (cour.ttf, core fonts package).
-const MP_DIGITS: [[u8; 15]; 10] = [
+pub(crate) const MP_DIGITS: [[u8; 15]; 10] = [
     [0, 0, 0, 60, 66, 66, 66, 66, 66, 66, 60, 0, 0, 0, 0],
     [0, 0, 8, 56, 8, 8, 8, 8, 8, 62, 0, 0, 0, 0, 0],
     [0, 0, 0, 56, 68, 4, 8, 16, 32, 68, 124, 0, 0, 0, 0],
