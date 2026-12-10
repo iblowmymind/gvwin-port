@@ -24,7 +24,6 @@ struct Opts {
     size: u32,
     out: PathBuf,
     work: PathBuf,
-    developer: bool,
     printer_fonts: bool,
     /// only these printer font files (CD names, any case); None = all
     font_list: Option<Vec<String>>,
@@ -43,7 +42,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: gvbuild --cd <2.1 iso|iso.gz|dir> [--upgrade <2.2 iso|iso.gz|dir>] [--lang US]\n\
          \t[--packages all|GVWORKS,DSA,...] [--modules all|\"A,B\"] [--size MB (default: maximum, {} MB)]\n\
-         \t[--out GVWIN001.DSK] [--work DIR] [--developer on|off] [--printer-fonts on|off|FILE,FILE,...] (both default on)\n\
+         \t[--out GVWIN001.DSK] [--work DIR] [--printer-fonts on|off|FILE,FILE,...]\n\
          \t[--add-fonts FILE,FILE,... (add printer fonts to the existing disk --out)] [--list-printer-fonts]\n\
          \t[--format dynamic|raw (default dynamic: space is allocated as the disk fills)]\n\
          \t[--real-pages N (GVWIN.INI nRealPages, 512-byte pages; default 32768 = 16 MB; nVirtualPages is 131072 = 64 MB)]\n\
@@ -72,7 +71,6 @@ fn parse_args() -> Opts {
         size: makevol::max_megabytes(),
         out: PathBuf::from("GVWIN001.DSK"),
         work: std::env::temp_dir().join("gvbuild"),
-        developer: true,
         printer_fonts: true,
         font_list: None,
         add_fonts: None,
@@ -115,7 +113,6 @@ fn parse_args() -> Opts {
                     o.font_list = Some(l.split(',').map(|n| n.trim().to_ascii_uppercase()).filter(|n| !n.is_empty()).collect());
                 }
             },
-            "--developer" => o.developer = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
             _ => usage(),
         }
         i += 2;
@@ -205,7 +202,6 @@ fn check(step: &str, r: Result<Outcome, String>, nv: &Nativins) -> Result<(), St
 /// Files changed while staging: WorkstationProfile gets System / Application Loader developer
 /// mode (same byte length, so the serialized file's sizes stay valid).
 struct Patches {
-    developer: bool,
     work: PathBuf,
 }
 
@@ -224,7 +220,7 @@ fn patched(p: &Path, name: &str, patches: &Patches) -> Result<PathBuf, String> {
             return Ok(out);
         }
     }
-    if patches.developer && name.eq_ignore_ascii_case("1WRKSTAT.PRO") {
+    if name.eq_ignore_ascii_case("1WRKSTAT.PRO") {
         let mut d = std::fs::read(p).map_err(|e| e.to_string())?;
         let (from, to) = (b"Developer: FALSE", b"Developer:  TRUE");
         let mut n = 0;
@@ -347,7 +343,7 @@ fn add_fonts(o: &Opts, list: &[String]) -> Result<(), String> {
         pilotfs::copy_pages(&mut d, &mut r).map_err(|e| e.to_string())?;
     }
     let mut nv = load_nativins(&cd)?;
-    let patches = Patches { developer: o.developer, work: o.work.clone() };
+    let patches = Patches { work: o.work.clone() };
     session(&mut nv, &raw_path, &fonts, None, &patches)?;
     if dynamic {
         let mut r = pilotfs::RawDisk::open(&raw_path).map_err(|e| e.to_string())?;
@@ -390,7 +386,7 @@ fn run(o: Opts) -> Result<(), String> {
     let base = packdesc::resolve(gvworks, "GVWBASE.DAT").ok_or("GVWBASE.DAT missing (is this the 2.1 CD?)")?;
     let work = collect_actions(&dirs, &o.modules)?;
     let mut nv = load_nativins(&cd)?;
-    let patches = Patches { developer: o.developer, work: o.work.clone() };
+    let patches = Patches { work: o.work.clone() };
     session(&mut nv, &o.out, &work, Some((base, o.size)), &patches)?;
     let mut insns = nv.instructions();
 
