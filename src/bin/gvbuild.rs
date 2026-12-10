@@ -210,6 +210,20 @@ struct Patches {
 }
 
 fn patched(p: &Path, name: &str, patches: &Patches) -> Result<PathBuf, String> {
+    if name.eq_ignore_ascii_case("BWSGUAM.BOO") {
+        let mut d = std::fs::read(p).map_err(|e| e.to_string())?;
+        // ContainerWindowImplB allocates container row tables with two spare entries. Workspaces
+        // taller than the original 1024 pixels can need more; give the table 64 spare entries.
+        let needle = [0x03, 0xb4, 0x02, 0x31, 0x06, 0xb1, 0xb4, 0x03];
+        let at: Vec<_> = d.windows(needle.len()).enumerate().filter_map(|(i, w)| (w == needle).then_some(i)).collect();
+        if at.len() == 1 {
+            d[at[0] + 2] = 0x40;
+            let out = patches.work.join("BWSGUAM.BOO");
+            std::fs::write(&out, d).map_err(|e| e.to_string())?;
+            eprintln!("  BWSGUAM.BOO: container row-table spare entries 2 -> 64");
+            return Ok(out);
+        }
+    }
     if patches.developer && name.eq_ignore_ascii_case("1WRKSTAT.PRO") {
         let mut d = std::fs::read(p).map_err(|e| e.to_string())?;
         let (from, to) = (b"Developer: FALSE", b"Developer:  TRUE");
