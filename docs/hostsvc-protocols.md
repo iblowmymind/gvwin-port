@@ -249,6 +249,14 @@ Request read 0x1aa6: `StrGet(h, conn+0x29d+got, 0x1000-got, 2, &info)`; once end
 | 0xd | 0x61a2 | **close** open file: if opened for write (+0x13a5 == 2) set modification time from conn+0x166 (MySetModTime / 0x71da), then MyLClose/LZClose; reply {0}; no open file -> 0x12 |
 | 0xff | 0x6376 | reply {0}, then close this connection (0x1d0c: StrDelete, free) |
 | other | 0x1c8c | ignored (no reply, connection kept) |
+
+GVWin 2.3's Japanese `FIL.EXE` keeps this command family and adds three commands (2.3 offsets):
+| cmd | handler | action |
+|---|---|---|
+| 0xe | 0x3ec2 | release the temporary drive alias assigned to a `\\` path (0x193a clears conn+0x15d6/0x15d7), then {0} |
+| 0x64 | 0x3ef2 | reply {0x64, dword freeBytes} for the drive containing the current directory; inaccessible/zero is not an error |
+| 0x65 | 0x3fce | request byte 1 is a GetDriveType mask (bit0 fixed/type 3, bit1 remote/type 4, bit2 removable/type 2); reply is a type-5 data record {5, dword count, ASCII drive letters}, then {0} |
+
 ### Reply records (PC -> Pilot) — queued: every handler pushes codes with 0x1f74 into an 8-slot queue; 0x1fbc sends them one by one as separate records, terminated by 0x27 (final status 0). Codes 1..0x24 are errors (0x2110), 0x25/0x26/0x27 are 1-byte statuses (0x21d4).
 * status record: 1 byte: code 0x25 -> {1}, 0x26 -> {2}, 0x27 (or anything else) -> {0}. Every command ends with {0} unless it errored (an error record is followed by the final {0} too, since 0x27 is queued unconditionally).
 * error record: {0xff, word code, word msgLen, text} (text = GMESSAGE ord 1 with id = 0x14 + code, i.e. ids 0x15..0x38 for codes 1..0x24; see DS:0xba table), length 5 + msgLen. (same format as INSTALAG).

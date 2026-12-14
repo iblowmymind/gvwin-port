@@ -22,6 +22,9 @@
 //! | 0xb | {0xb, dword n, bytes} | write to the open file |
 //! | 0xc | {0xc} | nothing |
 //! | 0xd | {0xd} | close the open file |
+//! | 0xe | {0xe} | release the temporary drive alias used for `\\` paths (GVWin 2.3) |
+//! | 0x64 | {0x64} | free bytes on the current drive: {0x64, dword bytes} (GVWin 2.3) |
+//! | 0x65 | {0x65, byte typeMask} | drive letters: {5, dword count, letters}; mask bit0 fixed, bit1 remote, bit2 removable (GVWin 2.3) |
 //! | 0xff | {0xff} | {0}, then the connection is closed |
 //!
 //! Entry record: {4, dword 0, dword time, dword size, byte attributes, byte name length, name};
@@ -202,6 +205,36 @@ pub(crate) fn pilot_time(t: std::time::SystemTime) -> u32 {
 
 fn file_time(meta: &std::fs::Metadata) -> u32 {
     meta.modified().map(pilot_time).unwrap_or(0)
+}
+
+/// Drives selected by cmd 0x65's type mask, as FIL.EXE filters GetDriveType: removable
+/// (type 2) is bit 2, fixed (type 3) bit 0, and remote (type 4) bit 1. Non-Windows
+/// drive letters are the port's configured virtual mappings and count as fixed.
+fn drive_letters(drives: &Drives, mask: u8) -> Vec<char> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDriveTypeW(root: *const u16) -> u32;
+        }
+        let _ = drives;
+        let mut out = Vec::new();
+        for n in 0..26u8 {
+            let c = (b'A' + n) as char;
+            let root = format!("{c}:\\");
+            let wide: Vec<u16> = std::ffi::OsStr::new(&root).encode_wide().chain(Some(0)).collect();
+            let bit = match unsafe { GetDriveTypeW(wide.as_ptr()) } { 2 => 4, 3 => 1, 4 => 2, _ => 0 };
+            if mask & bit != 0 {
+                out.push(c);
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        if mask & 1 != 0 { drives.drives() } else { Vec::new() }
+    }
 }
 
 /// Entry record {4, dword type, dword time, dword size, byte attributes, byte n, name}.
@@ -577,6 +610,28 @@ impl PcFileService {
                 Ok(Vec::new())
             }
             0xc => Ok(Vec::new()),
+            0xe => {
+                // GVWin 2.3 releases the temporary drive letter it assigns for \\ paths.
+                // The port resolves host paths directly, so there is no alias to release.
+                Ok(Vec::new())
+            }
+            0x64 => {
+                // GVWin 2.3: free bytes on the drive containing the current directory;
+                // an inaccessible drive reports zero rather than an error.
+                let free = self.drives.host(&self.cwd).and_then(|p| free_bytes(&p)).unwrap_or(0);
+                let mut rec = vec![0x64];
+                rec.extend_from_slice(&free.to_le_bytes());
+                Ok(vec![rec])
+            }
+            0x65 => {
+                // GVWin 2.3: enumerate host drives whose GetDriveType class is selected
+                // by the request mask.
+                let letters = drive_letters(&self.drives, r.get(1).copied().unwrap_or(0));
+                let mut rec = vec![5];
+                rec.extend_from_slice(&(letters.len() as u32).to_le_bytes());
+                rec.extend(letters.iter().map(|c| *c as u8));
+                Ok(vec![rec])
+            }
             0xd => match self.open.take() {
                 // close (0x61a2): a file written gets the request's modification time
                 Some(Open::Write { path, file, time }) => {
@@ -607,7 +662,7 @@ impl StreamService for PcFileService {
     fn receive(&mut self, r: &[u8], _sst: Option<u8>) -> Vec<Vec<u8>> {
         let cmd = r.first().copied().unwrap_or(0);
         // other commands are ignored without a reply (0x1c8c)
-        if !matches!(cmd, 1..=0xd | 0xff) {
+        if !matches!(cmd, 1..=0xe | 0x64..=0x65 | 0xff) {
             return Vec::new();
         }
         let mut out = match self.handle(r) {
@@ -657,6 +712,25 @@ mod tests {
     }
     fn le(r: &[u8], o: usize) -> u32 {
         u32::from_le_bytes(r[o..o + 4].try_into().unwrap())
+    }
+    #[test]
+    fn gvwin23_commands() {
+        if cfg!(windows) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("gvpcfile23{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut svc = PcFileService::new(Drives::new([('D', dir.clone())]));
+        assert_eq!(svc.receive(&[0xe], None), vec![vec![0]]);
+        let space = svc.receive(&[0x64], None);
+        assert_eq!(space.len(), 2);
+        assert_eq!(space[0][0], 0x64);
+        assert_eq!(space[0].len(), 5);
+        assert_eq!(space[1], vec![0]);
+        assert_eq!(svc.receive(&[0x65, 1], None), vec![[vec![5, 3, 0, 0, 0], b"CDZ".to_vec()].concat(), vec![0]]);
+        assert_eq!(svc.receive(&[0x65, 2], None), vec![vec![5, 0, 0, 0, 0], vec![0]]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn round_trip() {
