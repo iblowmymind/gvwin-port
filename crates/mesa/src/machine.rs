@@ -53,6 +53,11 @@ pub trait AgentBus {
     }
     /// ESC 0x82: host setting.
     fn esc82(&mut self, _m: &mut Machine, _arg: u16) {}
+    /// ESC 0x8c: move the host IME conversion window. The arguments are GVWin's packed
+    /// POINT/DIMENSION longs: caret position, conversion-area origin and extent.
+    fn esc8c(&mut self, _m: &mut Machine, _position: u32, _area_origin: u32, _area_extent: u32) -> u16 {
+        0
+    }
     /// WRMP: maintenance panel code.
     fn set_mp(&mut self, _mp: u16) {}
     /// The processor has no runnable process; wait for an interrupt (at most `max_ms`).
@@ -105,6 +110,10 @@ pub struct Machine {
     pub fp_trap_mask: u16,
     /// display type for BitBlt pattern quirks (0 mono, 1 4-bit, 2 byte colour)
     pub display_type: u16,
+    /// Fuji Xerox GVWin 2.3 display flush mode (ESC 0306/0307). Only the byte is
+    /// guest-visible: this port renders directly from display memory, so the modes do not
+    /// defer any host repaint work.
+    pub display_flush_mode: u8,
     pub insns: u64,
     pub agents: Option<Box<dyn AgentBus>>,
     pub it_base: std::time::Instant,
@@ -142,6 +151,7 @@ impl Machine {
             fp_sticky: 0,
             fp_trap_mask: 0x1f,
             display_type: 0,
+            display_flush_mode: 0,
             insns: 0,
             agents: Some(Box::new(NullAgents)),
             it_base: std::time::Instant::now(),

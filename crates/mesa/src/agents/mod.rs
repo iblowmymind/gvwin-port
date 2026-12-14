@@ -31,6 +31,13 @@ pub trait Host {
     fn print_close(&mut self) -> bool {
         true
     }
+    /// Move the host IME conversion window (GVWin 2.3 ESC 0214). The arguments are packed
+    /// POINT/DIMENSION longs; the host computes the end of the conversion area itself.
+    fn ime_move_convert_window(&mut self, _position: u32, _area_origin: u32, _area_extent: u32) -> bool {
+        // When GVWMAIN's keyboard/IME integration is not active its host entry point is a
+        // successful no-op rather than an error.
+        true
+    }
     /// Maintenance panel code.
     fn maintenance_panel(&mut self, _code: u16) {}
     /// Pilot connects to a PC service (stream agent): return the service for this server ID
@@ -187,6 +194,10 @@ impl AgentBus for GuamAgents {
         self.disk.poll(m, self.fcb[idx::DISK]);
         self.network.poll(m, self.fcb[idx::NETWORK]);
         self.stream.service(m, self.fcb[idx::STREAM]);
+    }
+
+    fn esc8c(&mut self, _m: &mut Machine, position: u32, area_origin: u32, area_extent: u32) -> u16 {
+        self.host.ime_move_convert_window(position, area_origin, area_extent) as u16
     }
 
     fn set_mp(&mut self, mp: u16) {

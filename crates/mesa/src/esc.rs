@@ -429,6 +429,23 @@ impl Machine {
                 }
                 Err(Ex::Stop(StopReason::StopEmulator { reboot: v == 0 }))
             }
+            0x8c => {
+                // GVWin 2.3 IMECMD.DLL!ImeMoveConvertWin: position, conversion-area origin
+                // and conversion-area extent, all packed as two 16-bit coordinates in a LONG.
+                self.need(6, 0)?;
+                let area_extent = self.pop_long()?;
+                let area_origin = self.pop_long()?;
+                let position = self.pop_long()?;
+                let r = match self.agents.take() {
+                    Some(mut a) => {
+                        let r = a.esc8c(self, position, area_origin, area_extent);
+                        self.agents = Some(a);
+                        r
+                    }
+                    None => 0,
+                };
+                self.push(r)
+            }
             0x8d => {
                 if std::env::var_os("GVWIN_TRACE_MP").is_some() {
                     eprintln!("SUSPEND sp {} @insn {}", self.sp, self.insns);
@@ -447,6 +464,26 @@ impl Machine {
                 }
             }
             0xc2 => self.op_bitbltx(),
+            0xc5 => {
+                // GVWin 2.3 flush of the host-side display copy. The port has no deferred
+                // display copy: every repaint reads the current display memory, so there is
+                // never batching state to flush. The instruction still has no operands or
+                // results, exactly as in GVWMAIN 2.3.
+                self.need(0, 0)?;
+                Ok(())
+            }
+            0xc6 => {
+                // GVWin 2.3 display flush mode: the low byte replaces the current mode and
+                // the previous mode byte is returned. GVWMAIN also flushes for an invalid
+                // mode; that is a no-op here for the same reason as ESC 0305.
+                self.need(1, 0)?;
+                let new_mode = self.top(0) as u8;
+                let old_mode = self.display_flush_mode;
+                self.display_flush_mode = new_mode;
+                self.stack[self.sp - 1] = old_mode as u16;
+                Ok(())
+            }
+            0xc7 => self.push(self.display_flush_mode as u16),
             _ => Err(self.esc_trap(e)),
         }
     }
@@ -1050,4 +1087,63 @@ fn ieee_rem(a: f64, b: f64) -> f64 {
     }
     let q = round_even(a / b);
     a - q * b
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::machine::{AgentBus, Machine};
+    use crate::mem::Memory;
+
+    fn machine() -> Machine {
+        Machine::new(Memory::new(512, 512, 0, 0))
+    }
+
+    #[test]
+    fn gvwin23_display_flush_mode_is_saved_and_returned() {
+        let mut m = machine();
+        assert_eq!(m.display_flush_mode, 0);
+        m.push(0x0102).unwrap();
+        m.esc(0xc6).unwrap();
+        assert_eq!(m.display_flush_mode, 2);
+        assert_eq!(m.top(0), 0);
+        m.esc(0xc7).unwrap();
+        assert_eq!(m.top(0), 2);
+        m.pop().unwrap();
+        m.push(0xff03).unwrap();
+        m.esc(0xc6).unwrap();
+        assert_eq!(m.display_flush_mode, 3);
+        assert_eq!(m.top(0), 2);
+    }
+
+    struct ImeAgents {
+        args: Option<(u32, u32, u32)>,
+    }
+    impl AgentBus for ImeAgents {
+        fn call_agent(&mut self, _m: &mut Machine, agent: u16) -> Option<u16> {
+            Some(agent)
+        }
+        fn poll(&mut self, _m: &mut Machine) {}
+        fn esc8c(&mut self, _m: &mut Machine, position: u32, area_origin: u32, area_extent: u32) -> u16 {
+            self.args = Some((position, area_origin, area_extent));
+            1
+        }
+        fn as_any(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn gvwin23_ime_opcode_passes_longs_in_order_and_pushes_status() {
+        let mut m = machine();
+        m.agents = Some(Box::new(ImeAgents { args: None }));
+        m.push_long(10 | 20 << 16).unwrap();
+        m.push_long(30 | 40 << 16).unwrap();
+        m.push_long(5 | 6 << 16).unwrap();
+        m.esc(0x8c).unwrap();
+        assert_eq!(m.sp, 1);
+        assert_eq!(m.top(0), 1);
+        let mut a = m.agents.take().unwrap();
+        let ime = a.as_any().downcast_ref::<ImeAgents>().unwrap();
+        assert_eq!(ime.args, Some((10 | 20 << 16, 30 | 40 << 16, 5 | 6 << 16)));
+    }
 }

@@ -66,6 +66,37 @@ Guam-specific:
 | 0xc0 | COLORBLT | patched | see above; mono handler 0x1b51a |
 | 0xc2 | BITBLTX | 0x1b4fb | BitBlt core on a record already pushed onto the stack |
 
+## GVWin 2.3 display flush and IME ESC opcodes
+GVWin 2.3 adds these entries (addresses in the 2.3 flat image):
+| code | handler | behaviour |
+|------|---------|-----------|
+| 0x8c | 0x297eb | pop three LONGs: caret position, conversion-area origin and conversion-area extent; pass the end (`origin + extent` as one dword) to `IMECMD.DLL!ImeMoveConvertWin`; push its WORD status |
+| 0xc5 | 0x29774 | flush the deferred host display copy (0x1c010); no operands/results |
+| 0xc6 | 0x29799 | replace the byte at 0x3198c with the low byte of TOS and return the previous byte in place (0x1cd50); mode 2 suppresses automatic flushes, mode 3 both automatic and explicit flushes, invalid values flush once and leave all flush flags clear |
+| 0xc7 | 0x297c3 | push the current mode byte (0x1ca48) |
+
+`ImeMoveConvertWin` (16-bit `IMECMD.DLL`, ordinal 5) does more than forward the Mesa
+coordinates. It unpacks the three POINT longs as signed 16-bit coordinates, subtracts
+GVWMAIN's workspace scroll position, and uses the window DC's `tmAveCharWidth` and
+`tmAscent` (cached by `IMECREATE`) to compute a `COMPOSITIONFORM` for
+`IGNIME32.DLL!SetGVWinConvertRegion32`:
+```
+point.x = position.x - scroll.x + aveWidth
+point.y = position.y - scroll.y - ascent + 3
+rect.left   = max(0, origin.x - scroll.x)
+rect.top    = max(0, origin.y - scroll.y - ascent)
+rect.right  = min(end.x - scroll.x - 10, client.right), then max(0, ...)
+rect.bottom = min(end.y - scroll.y - 10, client.bottom), then max(0, ...)
+```
+A non-positive caret position or a point outside the client rectangle selects `CFS_DEFAULT`
+with all coordinates zero. Otherwise the rectangle is accepted only if the adjusted caret is
+inside it according to `point.y + ascent <= bottom`, `point.y >= top`, `point.x >= left` and
+`point.x + aveWidth/2 <= right`; success uses `CFS_RECT`. `SetGVWinConvertRegion32` zero-extends
+the packed coordinates into `COMPOSITIONFORM` and returns 1 when the window has an input
+context, ignoring `ImmSetCompositionWindow`'s return value. If GVWMAIN's keyboard/IME
+integration was not activated, its `ImeMoveConvertWin` entry point returns 1 without loading or
+calling `IMECMD.DLL`.
+
 ## Engine state (globals in the flat image)
 | address | register |
 |---------|----------|

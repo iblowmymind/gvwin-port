@@ -38,6 +38,10 @@ struct Shared {
     warp: Option<(i16, i16)>,
     /// the beep agent's latest frequency (0 = silence)
     beep: Option<u16>,
+    /// host window handle once the interactive front end has created it (0 headless/unknown)
+    window_handle: u64,
+    /// latest visible workspace rectangle/scroll position for IME positioning
+    ime_view: gvwin::frontend::hostwin::ImeView,
     help: Option<Viewer>,
 }
 
@@ -234,6 +238,13 @@ impl Host for FrontHost {
             hostsvc::server::HELP => Some(Box::new(help_service(self.0.clone(), &self.1))),
             _ => None,
         }
+    }
+    fn ime_move_convert_window(&mut self, position: u32, area_origin: u32, area_extent: u32) -> bool {
+        let (window, view) = {
+            let sh = self.0.borrow();
+            (sh.window_handle, sh.ime_view)
+        };
+        gvwin::frontend::hostwin::ime_move_convert_window(window, position, area_origin, area_extent, view)
     }
     fn maintenance_panel(&mut self, code: u16) {
         self.0.borrow_mut().mp = code;
@@ -1057,6 +1068,16 @@ fn client_size(win: &minifb::Window, _host: Option<&gvwin::frontend::hostwin::Ho
     win.get_size()
 }
 
+fn update_ime_view(shared: &Rc<RefCell<Shared>>, view: &gvwin::frontend::viewport::Viewport, width: usize, height: usize, scale: usize) {
+    shared.borrow_mut().ime_view = gvwin::frontend::hostwin::ImeView {
+        scale: scale as i32,
+        scroll_x: view.sx as i32,
+        scroll_y: view.sy as i32,
+        width: width as i32,
+        height: height as i32,
+    };
+}
+
 fn client_mouse_pos(win: &minifb::Window, _host: Option<&gvwin::frontend::hostwin::HostWin>, mode: minifb::MouseMode) -> Option<(f32, f32)> {
     #[cfg(target_os = "macos")]
     if let Some((x, y)) = _host.and_then(|h| h.client_mouse_pos()) {
@@ -1101,6 +1122,7 @@ fn run_window(
         _ => (cw, ch),
     };
     let mut win = Window::new("GlobalView", w0, h0, opts).map_err(|e| e.to_string())?;
+    shared.borrow_mut().window_handle = win.get_window_handle() as u64;
     if saved.len() >= 2 && !cfg.fullscreen {
         win.set_position(saved[0].max(-8), saved[1].max(-8));
     }
@@ -1122,6 +1144,11 @@ fn run_window(
         Some(room) => gvwin::frontend::viewport::Viewport::native(room),
         None => gvwin::frontend::viewport::Viewport::default(),
     };
+    {
+        let (ww, wh) = client_size(&win, host_win.as_ref());
+        let (vw, vh, ..) = view.bars(ww, wh, cfg.width * scale, cfg.height * scale);
+        update_ime_view(shared, &view, vw, vh, scale);
+    }
     // the host cursor is shown only outside the workspace (like a VM with pointer integration)
     let mut host_cursor: Option<bool> = None;
     let mut frame_buf: Vec<u32> = Vec::new();
@@ -1364,6 +1391,8 @@ fn run_window(
             view.wheel(dy, sideways, ww, wh, cw, ch);
         }
         native_bars(host_win.as_mut(), &mut view, ww, wh, cw, ch);
+        let (vw, vh, ..) = view.bars(ww, wh, cw, ch);
+        update_ime_view(shared, &view, vw, vh, scale);
         // the pointer belongs to GlobalView only over the workspace: outside it (title bar,
         // scroll bars, other windows) the host cursor shows and Pilot's stays where it was
         let pointer = client_mouse_pos(&win, host_win.as_ref(), MouseMode::Discard);
