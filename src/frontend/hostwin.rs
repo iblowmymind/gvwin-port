@@ -50,6 +50,146 @@ pub enum PilotCursor {
     MaintenancePanel(u16),
 }
 
+/// The visible part of the workspace needed to translate Mesa screen coordinates into host
+/// window coordinates for GVWin 2.3's IME positioning.
+#[derive(Clone, Copy, Default)]
+pub struct ImeView {
+    /// content pixels per Mesa pixel
+    pub scale: i32,
+    /// scroll position in scaled content pixels
+    pub scroll_x: i32,
+    pub scroll_y: i32,
+    /// visible workspace rectangle in host window client pixels
+    pub width: i32,
+    pub height: i32,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn unpack_point(v: u32) -> (i32, i32) {
+    (v as u16 as i16 as i32, (v >> 16) as u16 as i16 as i32)
+}
+
+/// COMPOSITIONFORM exactly as GVWin 2.3's IMECMD.DLL!ImeMoveConvertWin computes it before
+/// calling IGNIME32!SetGVWinConvertRegion32. `position`, `area_origin` and `area_end` are
+/// packed Mesa POINT longs. `font_width`/`font_ascent` are the window DC's tmAveCharWidth and
+/// tmAscent, which IMECREATE caches in its globals. The original private scroll position is
+/// represented here by the port's viewport. Returns `(style, [x, y, left, top, right, bottom])`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ime_composition(position: u32, area_origin: u32, area_end: u32, view: ImeView, font_width: i32, font_ascent: i32) -> (u32, [i32; 6]) {
+    let scale = view.scale.max(1);
+    let (px, py) = unpack_point(position);
+    // IMECMD rejects a non-positive caret position and falls back to CFS_DEFAULT.
+    if px <= 0 || py <= 0 {
+        return (0, [0; 6]);
+    }
+    let (px, py) = (px * scale - view.scroll_x, py * scale - view.scroll_y);
+    let (x, y) = (px + font_width, py - font_ascent + 3);
+    // Win16 PtInRect on the client rectangle (left/top are zero), strictly inside right/bottom.
+    if x < 0 || x >= view.width || y < 0 || y >= view.height {
+        return (0, [0; 6]);
+    }
+
+    let (ox, oy) = unpack_point(area_origin);
+    let (ex, ey) = unpack_point(area_end);
+    let left = (ox * scale - view.scroll_x).max(0);
+    let top = (oy * scale - view.scroll_y - font_ascent).max(0);
+    let right = (ex * scale - view.scroll_x - 10).min(view.width).max(0);
+    let bottom = (ey * scale - view.scroll_y - 10).min(view.height).max(0);
+
+    // IMECMD accepts the rectangle only when the adjusted caret, plus roughly half an
+    // average character, fits inside it. Otherwise everything is zeroed and CFS_DEFAULT results.
+    if y + font_ascent > bottom || y < top || x < left || x + font_width / 2 > right {
+        return (0, [0; 6]);
+    }
+    (1, [x, y, left, top, right, bottom]) // CFS_RECT
+}
+
+/// GVWin 2.3 ESC 0214, IMECMD.DLL!ImeMoveConvertWin -> IGNIME32!SetGVWinConvertRegion32.
+/// The original returns success when an input context exists; it ignores ImmSetCompositionWindow's
+/// own return value.
+#[cfg(windows)]
+pub fn ime_move_convert_window(window: u64, position: u32, area_origin: u32, area_extent: u32, view: ImeView) -> bool {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetTextMetricsW, ReleaseDC, TEXTMETRICW};
+    use windows_sys::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, COMPOSITIONFORM};
+
+    let hwnd = window as windows_sys::Win32::Foundation::HWND;
+    if hwnd.is_null() {
+        return false;
+    }
+    let area_end = area_origin.wrapping_add(area_extent);
+    unsafe {
+        let hdc = GetDC(hwnd);
+        if hdc.is_null() {
+            return false;
+        }
+        let mut tm = TEXTMETRICW::default();
+        let ok = GetTextMetricsW(hdc, &mut tm);
+        ReleaseDC(hwnd, hdc);
+        if ok == 0 {
+            return false;
+        }
+        let (style, [x, y, left, top, right, bottom]) = ime_composition(
+            position,
+            area_origin,
+            area_end,
+            view,
+            tm.tmAveCharWidth,
+            tm.tmAscent,
+        );
+        let himc = ImmGetContext(hwnd);
+        if himc.is_null() {
+            return false;
+        }
+        let form = COMPOSITIONFORM {
+            dwStyle: style,
+            ptCurrentPos: POINT { x, y },
+            rcArea: RECT { left, top, right, bottom },
+        };
+        ImmSetCompositionWindow(himc, &form);
+        ImmReleaseContext(hwnd, himc);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub fn ime_move_convert_window(_window: u64, _position: u32, _area_origin: u32, _area_extent: u32, _view: ImeView) -> bool {
+    // No host IMM integration exists here; as in GVWMAIN when that integration is inactive,
+    // the positioning request is a successful no-op.
+    true
+}
+
+#[cfg(test)]
+mod ime_composition_tests {
+    use super::{ime_composition, ImeView};
+
+    fn view() -> ImeView {
+        ImeView { scale: 1, scroll_x: 0, scroll_y: 0, width: 640, height: 480 }
+    }
+
+    #[test]
+    fn gvwin_ime_form_clips_and_offsets_like_imecmd() {
+        let position = 100 | 200 << 16;
+        let origin = 50 | 150 << 16;
+        let end = 300 | 250 << 16;
+        assert_eq!(
+            ime_composition(position, origin, end, view(), 8, 12),
+            (1, [108, 191, 50, 138, 290, 240])
+        );
+    }
+
+    #[test]
+    fn gvwin_ime_form_uses_default_when_cannot_position() {
+        assert_eq!(ime_composition(0, 0, 0, view(), 8, 12), (0, [0; 6]));
+        let position = 100 | 200 << 16;
+        let origin = 50 | 150 << 16;
+        let end = 300 | 250 << 16;
+        let mut outside = view();
+        outside.scroll_x = 500;
+        assert_eq!(ime_composition(position, origin, end, outside, 8, 12), (0, [0; 6]));
+    }
+}
+
 #[cfg(unix)]
 struct CursorImage {
     width: u32,
