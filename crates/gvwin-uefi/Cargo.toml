@@ -1,6 +1,6 @@
 [package]
 name = "gvwin-uefi"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "GVWin on bare-metal x86-64 UEFI PCs"
 license = "MIT"

@@ -1,6 +1,6 @@
 [package]
 name = "pcl2pdf"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "Render the PCL written by GVWin's LaserJet desktop printing to PDF"
 
