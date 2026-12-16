@@ -189,6 +189,11 @@ impl FirmwarePointer {
                 if dx != 0 || dy != 0 {
                     out.push(Event::Move { dx, dy });
                 }
+                // the wheel, where the firmware reports one (negative away from the user)
+                if s.relative_movement_z != 0 {
+                    let notches = -s.relative_movement_z.signum() * (s.relative_movement_z.abs() / m.resolution_z.max(1) as i32).max(1);
+                    out.push(Event::Wheel { notches });
+                }
                 let b = s.left_button as u8 | (s.right_button as u8) << 1;
                 super::decode::buttons(&mut self.buttons, b, out);
             }

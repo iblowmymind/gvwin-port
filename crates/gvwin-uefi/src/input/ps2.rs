@@ -132,7 +132,19 @@ impl Ps2 {
         // a mouse on the auxiliary port (whether or not the firmware lists one): defaults
         // (100 samples/s, 4 counts/mm, 3-byte packets), then data reporting on
         command(0xa8);
-        let mouse = (mouse_send(0xf6) && mouse_send(0xf4)).then(Ps2Mouse::default);
+        let mouse = mouse_send(0xf6).then(|| {
+            // the IntelliMouse knock (sample rates 200, 100, 80) turns on the wheel: the mouse
+            // then reports ID 3 and sends four-byte packets
+            let knocked = [200u8, 100, 80].iter().all(|&r| mouse_send(0xf3) && mouse_send(r));
+            let wheel = knocked && mouse_send(0xf2) && read_data(50) == Some(3);
+            mouse_send(0xf3);
+            mouse_send(100);
+            mouse_send(0xf4).then_some(Ps2Mouse::with_wheel(wheel))
+        });
+        let mouse = mouse.flatten();
+        if mouse.as_ref().is_some_and(|m| m.wheel) {
+            eprintln!("ps2: mouse wheel");
+        }
         flush();
         eprintln!(
             "ps2: keyboard{} ({} firmware device(s) disconnected)",

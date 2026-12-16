@@ -1,7 +1,7 @@
 //! GlobalView's in-window online help.
 use super::{font_dirs, render, Canvas, FontSet, Layouter, Page, Style};
 #[cfg(not(target_os = "uefi"))]
-use minifb::{CursorStyle, Key};
+pub use minifb::{CursorStyle, Key};
 
 /// The keys the viewer handles (the window's minifb keys elsewhere).
 #[cfg(target_os = "uefi")]
@@ -43,6 +43,10 @@ const BAR_BG: u32 = 0xc0c0c0;
 const BUTTONS: [&str; 5] = ["Contents", "Search", "Back", "<<", ">>"];
 const CLOSE_WIDTH: i32 = 56;
 const GRIP: i32 = 16;
+/// The vertical scroll bar's width (and its arrow buttons' height).
+const SB: i32 = 16;
+/// Pixels an arrow click or a wheel notch scrolls.
+const LINE: i32 = 24;
 const DEFAULT_SIZE: (i32, i32) = (640, 520);
 const MIN_SIZE: (i32, i32) = (240, 160);
 
@@ -114,17 +118,20 @@ pub struct Panel {
     viewer: Viewer,
     geometry: Geometry,
     drag: Option<Drag>,
+    /// the scroll bar's thumb is being dragged: (pointer y, scroll) when it started
+    thumb: Option<(i32, i32)>,
     canvas: Canvas,
     dirty: bool,
 }
 
 impl Panel {
     pub fn new(viewer: Viewer) -> Self {
-        Self { viewer, geometry: Geometry::default(), drag: None, canvas: Canvas::new(0, 0, BG), dirty: true }
+        Self { viewer, geometry: Geometry::default(), drag: None, thumb: None, canvas: Canvas::new(0, 0, BG), dirty: true }
     }
 
     pub fn cancel_drag(&mut self) {
         self.drag = None;
+        self.thumb = None;
     }
 
     pub fn mouse(
@@ -143,9 +150,28 @@ impl Panel {
             self.geometry.drag(drag.rect, (x - drag.point.0, y - drag.point.1), drag.resize, viewport);
             return (false, if drag.resize { CursorStyle::ResizeAll } else { CursorStyle::ClosedHand });
         }
+        if let Some((y0, scroll0)) = self.thumb {
+            self.viewer.drag_thumb(scroll0, y - y0);
+            self.dirty = true;
+            return (false, CursorStyle::Arrow);
+        }
         let Some((lx, ly)) = rect.local((x, y)) else {
             return (false, CursorStyle::Arrow);
         };
+        if pressed {
+            match self.viewer.scroll_bar_hit(lx, ly) {
+                Some(BarHit::Thumb) => {
+                    self.thumb = Some((y, self.viewer.scroll));
+                    return (false, CursorStyle::Arrow);
+                }
+                Some(hit) => {
+                    self.viewer.scroll_bar_click(hit);
+                    self.dirty = true;
+                    return (false, CursorStyle::Arrow);
+                }
+                None => {}
+            }
+        }
         let resize = rect.grip(lx, ly);
         let title = ly < CAPTION && lx < close_left(rect.w as usize);
         if pressed && (resize || title) {
@@ -153,7 +179,7 @@ impl Panel {
             return (false, if resize { CursorStyle::ResizeAll } else { CursorStyle::ClosedHand });
         }
         if wheel != 0.0 {
-            self.viewer.scroll_by((-wheel * 24.0) as i32);
+            self.viewer.scroll_by((-wheel * LINE as f32) as i32);
             self.dirty = true;
         }
         let close = if pressed {
@@ -208,6 +234,17 @@ fn close_left(width: usize) -> i32 {
 fn toolbar_buttons(width: usize) -> [(i32, i32); BUTTONS.len()] {
     let w = (width as i32 / BUTTONS.len() as i32).min(76);
     std::array::from_fn(|i| (i as i32 * w + 3, w - 6))
+}
+
+/// Parts of the scroll bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BarHit {
+    Up,
+    Down,
+    /// the track above or below the thumb
+    PageUp,
+    PageDown,
+    Thumb,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -307,8 +344,9 @@ impl Viewer {
             Page_::Index => index_topic(&self.help),
             Page_::About => about_topic(),
         };
+        let width = self.content_width();
         let mut l = Layouter { help: &self.help, fonts: &mut self.fonts, pictures: &mut self.pictures };
-        self.page = l.layout(&topic, self.width as i32);
+        self.page = l.layout(&topic, width);
         self.scroll = 0;
         self.popup = None;
     }
@@ -368,6 +406,7 @@ impl Viewer {
                 self.fonts.draw(c, &s, (x + 2) as f32, (BAR - 10) as f32, &text[..1]);
             }
         }
+        self.draw_scroll_bar(c);
         if let Some((pg, px, py)) = &self.popup {
             let (w, h) = (pg.width, pg.height);
             c.fill(px + 4, py + 4, w, h, 0x606060);
@@ -500,6 +539,9 @@ impl Viewer {
         if y >= self.height as i32 - GRIP {
             return false;
         }
+        if x >= self.content_width() && y >= BAR {
+            return false;
+        }
         if y < BAR {
             for (i, (bx, w)) in toolbar_buttons(self.width).into_iter().enumerate() {
                 if (CAPTION + 4..CAPTION + 25).contains(&y) && (bx..bx + w).contains(&x) {
@@ -528,12 +570,103 @@ impl Viewer {
 
     fn over_link(&self, x: i32, y: i32) -> bool {
         let (dx, dy) = (x, y - BAR + self.scroll);
-        self.popup.is_none() && (BAR..self.height as i32 - GRIP).contains(&y) && self.page.hotspots.iter().any(|h| dx >= h.x && dx < h.x + h.w && dy >= h.y && dy < h.y + h.h)
+        self.popup.is_none() && x < self.content_width() && (BAR..self.height as i32 - GRIP).contains(&y) && self.page.hotspots.iter().any(|h| dx >= h.x && dx < h.x + h.w && dy >= h.y && dy < h.y + h.h)
     }
 
     fn scroll_by(&mut self, d: i32) {
-        let max = (self.page.height - (self.height as i32 - BAR - GRIP).max(0)).max(0);
-        self.scroll = self.scroll.saturating_add(d).clamp(0, max);
+        self.scroll = self.scroll.saturating_add(d).clamp(0, self.max_scroll());
+    }
+
+    /// The width text is laid out in (the scroll bar is on the right).
+    fn content_width(&self) -> i32 {
+        (self.width as i32 - SB).max(1)
+    }
+
+    /// The height of the visible part of the page.
+    fn view_height(&self) -> i32 {
+        (self.height as i32 - BAR - GRIP).max(0)
+    }
+
+    fn max_scroll(&self) -> i32 {
+        (self.page.height - self.view_height()).max(0)
+    }
+
+    /// The scroll bar's track (between the arrows), and the thumb in it: (track top, track
+    /// height, thumb top, thumb height), in panel coordinates.
+    fn thumb(&self) -> (i32, i32, i32, i32) {
+        let track_y = BAR + SB;
+        let track_h = (self.view_height() - 2 * SB).max(0);
+        let max = self.max_scroll();
+        if max == 0 || self.page.height <= 0 {
+            return (track_y, track_h, track_y, track_h);
+        }
+        let th = (track_h as i64 * self.view_height() as i64 / self.page.height as i64).clamp(12.min(track_h as i64), track_h as i64) as i32;
+        let ty = track_y + ((track_h - th) as i64 * self.scroll as i64 / max as i64) as i32;
+        (track_y, track_h, ty, th)
+    }
+
+    fn scroll_bar_hit(&self, x: i32, y: i32) -> Option<BarHit> {
+        if x < self.content_width() || !(BAR..BAR + self.view_height()).contains(&y) || self.popup.is_some() {
+            return None;
+        }
+        let (track_y, track_h, ty, th) = self.thumb();
+        Some(if y < track_y {
+            BarHit::Up
+        } else if y >= track_y + track_h {
+            BarHit::Down
+        } else if y < ty {
+            BarHit::PageUp
+        } else if y >= ty + th {
+            BarHit::PageDown
+        } else {
+            BarHit::Thumb
+        })
+    }
+
+    fn scroll_bar_click(&mut self, hit: BarHit) {
+        let page = (self.view_height() - LINE).max(LINE);
+        match hit {
+            BarHit::Up => self.scroll_by(-LINE),
+            BarHit::Down => self.scroll_by(LINE),
+            BarHit::PageUp => self.scroll_by(-page),
+            BarHit::PageDown => self.scroll_by(page),
+            BarHit::Thumb => {}
+        }
+    }
+
+    /// The thumb was dragged `dy` pixels from where it was at scroll position `from`.
+    fn drag_thumb(&mut self, from: i32, dy: i32) {
+        let (_, track_h, _, th) = self.thumb();
+        let room = (track_h - th).max(1);
+        let max = self.max_scroll();
+        self.scroll = (from as i64 + dy as i64 * max as i64 / room as i64).clamp(0, max as i64) as i32;
+    }
+
+    fn draw_scroll_bar(&self, c: &mut Canvas) {
+        let x = self.content_width();
+        let vh = self.view_height();
+        if vh <= 0 {
+            return;
+        }
+        c.fill(x, BAR, SB, vh, 0xe8e8e8);
+        c.fill(x, BAR, 1, vh, 0x808080);
+        let (track_y, track_h, ty, th) = self.thumb();
+        // the arrows: buttons with a triangle each
+        for (top, up) in [(BAR, true), (BAR + vh - SB, false)] {
+            c.fill(x + 1, top, SB - 1, SB, 0xd0d0d0);
+            c.frame(x, top, SB, SB, 0x404040);
+            let enabled = if up { self.scroll > 0 } else { self.scroll < self.max_scroll() };
+            let ink = if enabled { 0x000000 } else { 0x909090 };
+            for i in 0..4 {
+                let row = if up { top + 5 + i } else { top + SB - 6 - i };
+                c.fill(x + SB / 2 - i, row, 2 * i + 1, 1, ink);
+            }
+        }
+        if self.max_scroll() > 0 && track_h > 0 {
+            c.fill(x + 2, ty, SB - 3, th, 0xb0b0b0);
+            c.frame(x + 1, ty, SB - 1, th, 0x404040);
+        }
+        let _ = track_y;
     }
 
     fn key(&mut self, key: Key) -> bool {

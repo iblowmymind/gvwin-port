@@ -57,15 +57,21 @@ impl Set1 {
     }
 }
 
-/// A PS/2 mouse's three-byte packets.
+/// A PS/2 mouse's three-byte packets, or four with an IntelliMouse wheel.
 #[derive(Default)]
 pub struct Ps2Mouse {
-    buf: [u8; 3],
+    buf: [u8; 4],
     n: usize,
     buttons: u8,
+    /// IntelliMouse mode: a fourth byte with the wheel
+    pub wheel: bool,
 }
 
 impl Ps2Mouse {
+    pub fn with_wheel(wheel: bool) -> Ps2Mouse {
+        Ps2Mouse { wheel, ..Default::default() }
+    }
+
     pub fn byte(&mut self, b: u8, out: &mut Vec<Event>) {
         // the first byte always has bit 3 set: resynchronise on it
         if self.n == 0 && b & 0x08 == 0 {
@@ -73,11 +79,11 @@ impl Ps2Mouse {
         }
         self.buf[self.n] = b;
         self.n += 1;
-        if self.n < 3 {
+        if self.n < if self.wheel { 4 } else { 3 } {
             return;
         }
         self.n = 0;
-        let [s, x, y] = self.buf;
+        let [s, x, y, z] = self.buf;
         if s & 0xc0 == 0 {
             let dx = x as i32 - (((s as i32) << 4) & 0x100);
             let dy = y as i32 - (((s as i32) << 3) & 0x100);
@@ -87,6 +93,13 @@ impl Ps2Mouse {
             }
         }
         buttons(&mut self.buttons, s & 7, out);
+        if self.wheel {
+            // four-bit two's complement, negative away from the user
+            let dz = ((z << 4) as i8 >> 4) as i32;
+            if dz != 0 {
+                out.push(Event::Wheel { notches: -dz });
+            }
+        }
     }
 }
 
@@ -176,6 +189,12 @@ impl HidMouse {
             out.push(Event::Move { dx, dy });
         }
         buttons(&mut self.buttons, r[0] & 7, out);
+        // most mice add the wheel as a fourth byte, positive away from the user
+        if let Some(&z) = r.get(3) {
+            if z != 0 {
+                out.push(Event::Wheel { notches: z as i8 as i32 });
+            }
+        }
     }
 }
 
@@ -317,6 +336,19 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn wheels() {
+        let mut m = Ps2Mouse { wheel: true, ..Default::default() };
+        let mut out = Vec::new();
+        // wheel away from the user (Z = -1), then towards (Z = +2), no motion
+        for b in [0x08, 0, 0, 0x0f, 0x08, 0, 0, 0x02] {
+            m.byte(b, &mut out);
+        }
+        let mut h = HidMouse::default();
+        h.report(&[0, 0, 0, 0xff], &mut out);
+        assert_eq!(out, vec![Event::Wheel { notches: 1 }, Event::Wheel { notches: -2 }, Event::Wheel { notches: -1 }]);
     }
 
     #[test]

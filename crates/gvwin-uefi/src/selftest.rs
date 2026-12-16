@@ -111,7 +111,16 @@ fn help(dir: &Path) -> Result<String, String> {
     if drawn < 10_000 || colours.len() < 3 {
         return Err(format!("the help panel drew {drawn} pixels in {} colours", colours.len()));
     }
-    Ok(format!("{} drawn: {drawn} pixels, {} colours", hlp.display(), colours.len()))
+    // the wheel scrolls the Search page (longer than the panel)
+    panel.key(gvwin::helpview::viewer::Key::S);
+    panel.draw_over(&mut buf, w, (w, h));
+    let _ = std::fs::write(dir.join("SPOOL").join("HELPTST1.PNG"), gvwin::frontend::png::encode(&buf, w, h));
+    let top = buf.clone();
+    panel.mouse((w, h), Some((w as f32 / 2.0, h as f32 / 2.0)), false, false, -3.0);
+    panel.draw_over(&mut buf, w, (w, h));
+    let _ = std::fs::write(dir.join("SPOOL").join("HELPTST2.PNG"), gvwin::frontend::png::encode(&buf, w, h));
+    let scrolled = buf != top;
+    Ok(format!("{} drawn: {drawn} pixels, {} colours; the wheel {}", hlp.display(), colours.len(), if scrolled { "scrolls" } else { "did not scroll (a short page)" }))
 }
 
 /// Run the checks; true when all passed.

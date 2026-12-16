@@ -147,8 +147,10 @@ second after it stops writing (the firmware's FAT driver caches writes until the
   from `network.address = "a.b.c.d/n"` and `gateway`. The hub's host must be an IPv4 address
   (there is no name lookup; in QEMU's user network the host is `10.0.2.2`).
 * Online help (the Help menu, GVWHELP): the help file opens in the help viewer over the
-  workspace, drawn with the Xerox TrueType fonts in `\GVWIN\FONTS`; mouse, arrow keys, Page
-  Up/Down, Home/End, Backspace (back), C (contents), S (search), Esc (close).
+  workspace, drawn with the Xerox TrueType fonts in `\GVWIN\FONTS`; its scroll bar (arrows,
+  track, draggable thumb), the mouse wheel (USB mice, PS/2 IntelliMouse wheels, the firmware's
+  pointer), arrow keys, Page Up/Down, Home/End, Backspace (back), C (contents), S (search),
+  Esc (close).
 * Document conversion (MSLINK, the Word-for-Word filters `W4W*.DLL` in `\GVWIN`), with
   scratch files in `\GVWIN\TEMP`.
 * Drag and drop, DDE, the launcher, the tutorial and database access need a host operating

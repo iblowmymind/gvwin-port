@@ -22,6 +22,8 @@ pub enum Event {
     Abs { x: u32, y: u32 },
     /// Button 0 left (POINT), 1 right (ADJUST), 2 middle (MENU).
     Button { index: usize, down: bool },
+    /// The wheel turned: notches, positive away from the user (scrolling up).
+    Wheel { notches: i32 },
 }
 
 #[cfg(target_os = "uefi")]

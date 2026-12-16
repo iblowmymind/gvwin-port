@@ -908,6 +908,16 @@ impl Ui {
                 }
                 agents(m).mouse.pointer(p.0 as i16, p.1 as i16);
             }
+            Event::Wheel { notches } => {
+                // the help viewer scrolls; GlobalView has no wheel
+                if self.dialog.is_none() {
+                    if let Some(p) = self.help.as_mut() {
+                        let (w, h) = (self.screen.width, self.screen.height);
+                        let point = Some((self.pointer.0 as f32, self.pointer.1 as f32));
+                        p.mouse((w, h), point, self.left_down, false, notches as f32);
+                    }
+                }
+            }
             Event::Button { index, down } => {
                 let pressed = index == 0 && down && !self.left_down;
                 if index == 0 {
