@@ -1,13 +1,22 @@
 //! Dodo's NetHub (github.com/devhawala/dodo): a TCP connection to the hub carrying each
 //! Ethernet frame as a 2-byte big-endian length and the frame, as the desktop builds'
-//! `[Network] Network_Type=NetHub` (src/frontend/net.rs). TCP/IP is the program's own small
+//! `network.type = "nethub"` (src/frontend/net.rs). TCP/IP is the program's own small
 //! stack (netstack.rs) on the network card.
 //!
-//! The address comes from DHCP, or from GVWIN.INI `[UEFI] IPAddress`, `SubnetMask` and
-//! `Gateway`. `[Network] NetHubHost` must be an IPv4 address here (there is no name lookup).
+//! The address comes from DHCP, or from config.toml `network.address` ("a.b.c.d/n") and
+//! `network.gateway`. The host in `network.nethub` must be an IPv4 address here (there is no
+//! name lookup).
 use crate::netstack::{ip_text, Ipv4Config, Stack};
 use mesa::agents::NetDevice;
 use std::time::Duration;
+
+/// "a.b.c.d/n": the address and its network mask.
+pub fn parse_cidr(s: &str) -> Option<([u8; 4], [u8; 4])> {
+    let (a, n) = s.trim().split_once('/')?;
+    let bits: u32 = n.trim().parse().ok().filter(|&b| b <= 32)?;
+    let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+    Some((parse_ip(a)?, mask.to_be_bytes()))
+}
 
 pub fn parse_ip(s: &str) -> Option<[u8; 4]> {
     let v: Vec<u8> = s.trim().split('.').map(|p| p.trim().parse().ok()).collect::<Option<_>>()?;
@@ -24,7 +33,7 @@ pub struct NetHub {
 pub fn connect(link: Box<dyn NetDevice>, mac: [u8; 6], ip: Option<Ipv4Config>, host: [u8; 4], port: u16) -> Result<NetHub, String> {
     let seed = (mesa::clock::Instant::now().elapsed().as_nanos() as u32) ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]);
     let mut stack = Stack::new(link, mac, ip, seed);
-    let cfg = stack.configure(Duration::from_secs(20)).map_err(|e| format!("{e} (set [UEFI] IPAddress for a static address)"))?;
+    let cfg = stack.configure(Duration::from_secs(20)).map_err(|e| format!("{e} (set network.address for a static address)"))?;
     eprintln!(
         "net: IPv4 {} mask {}{} ({})",
         ip_text(cfg.address),

@@ -17,6 +17,7 @@ pub mod keyboard;
 pub mod net;
 pub mod png;
 pub mod script;
+pub mod settings;
 #[cfg(not(target_os = "uefi"))]
 pub mod userdata;
 pub mod viewport;

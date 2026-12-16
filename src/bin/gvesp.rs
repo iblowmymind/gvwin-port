@@ -2,7 +2,7 @@
 //! one FAT32 EFI system partition. Two ways to fill it:
 //!
 //! * from a GVWin directory (`--efi PROGRAM --dir GVWIN-DIR`): `\EFI\BOOT\BOOTX64.EFI` and an
-//!   installed `\GVWIN` (GVWIN.INI, GVWIN.GRM, KEYBD.DAT, the virtual disk, the filters...);
+//!   installed `\GVWIN` (config.toml, GVWIN.GRM, KEYBD.DAT, the virtual disk, the filters...);
 //! * from the bare-metal release (`--add EFI --add gvwin-data.tar.xz`): the files and folders
 //!   given go to the root, and GVWin unpacks the archive into `\GVWIN` on its first boot.
 //!
@@ -10,7 +10,7 @@
 //! The image boots in QEMU (`-drive format=raw,file=IMAGE` with OVMF) and can be written to a
 //! disk as it is. See docs/baremetal.md.
 use gvwin::fat32::{self, Node};
-use gvwin::frontend::ini::{self, Ini};
+use gvwin::frontend::settings::{self, Settings};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: gvesp --out <image> (--efi <gvwin-uefi.efi> --dir <gvwin-dir> | --add <file-or-folder>...) [options]\n\
@@ -18,14 +18,15 @@ const USAGE: &str = "usage: gvesp --out <image> (--efi <gvwin-uefi.efi> --dir <g
     \t--size <MB>             make the whole image this large (default: the contents and --free)\n\
     \t--free <MB>             free space to leave on the partition without --size (default 64)\n\
     \t--all                   with --dir: copy every file of the GVWin directory\n\
-    \t--ini <file>            with --dir: use this GVWIN.INI instead of the directory's\n\
-    \t--set Section.Key=Value with --dir: change a GVWIN.INI setting (repeatable; empty unsets)\n\
+    \t--config <file>         with --dir: use these settings instead of the directory's config.toml\n\
+    \t                        (or GVWIN.INI, converted)\n\
+    \t--set section.key=value with --dir: change a setting, e.g. network.type=nethub\n\
+    \t                        (repeatable; TOML values or plain text; empty restores the default)\n\
     \t--dynamic               with --dir: store the virtual disk as a GVWDSK container\n\
     \t--no-gpt                a bare FAT32 volume instead of a partitioned disk\n";
 
 /// What bare-metal GVWin reads besides the virtual disk (and the W4W*.DLL filters).
 const RUNTIME: &[&str] = &[
-    "GVWIN.INI",
     "GVWIN.GRM",
     "KEYBD.DAT",
     "NSINSTLR.DAT",
@@ -68,7 +69,7 @@ struct Options {
     efi: Option<PathBuf>,
     dir: Option<PathBuf>,
     out: Option<PathBuf>,
-    ini: Option<PathBuf>,
+    config: Option<PathBuf>,
     add: Vec<PathBuf>,
     size_mb: Option<u64>,
     free_mb: u64,
@@ -101,14 +102,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--efi" => o.efi = Some(val()?.into()),
             "--dir" => o.dir = Some(val()?.into()),
             "--out" => o.out = Some(val()?.into()),
-            "--ini" => o.ini = Some(val()?.into()),
+            "--config" => o.config = Some(val()?.into()),
             "--add" => o.add.push(val()?.into()),
             "--size" => o.size_mb = Some(mb(val()?, "--size")?),
             "--free" => o.free_mb = mb(val()?, "--free")?,
             "--set" => {
                 let v = val()?;
-                let (k, value) = v.split_once('=').ok_or("--set Section.Key=Value")?;
-                let (s, k) = k.split_once('.').ok_or("--set Section.Key=Value")?;
+                let (k, value) = v.split_once('=').ok_or("--set section.key=value")?;
+                let (s, k) = k.split_once('.').ok_or("--set section.key=value")?;
                 o.sets
                     .push((s.to_string(), k.to_string(), value.to_string()));
             }
@@ -222,22 +223,27 @@ fn sizes(nodes: &[Node]) -> u64 {
 
 /// The `\GVWIN` files from an installed GVWin directory.
 fn installation(o: &Options, dir: &Path, tmp_disk: &Path) -> Result<Vec<Node>, String> {
-    // GVWIN.INI: the directory's (or --ini), with --set applied
-    let ini_src = o.ini.clone().or_else(|| find(dir, "GVWIN.INI"));
-    let mut ini_text = match &ini_src {
-        Some(p) => String::from_utf8_lossy(&std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?).into_owned(),
-        None => "[GVWin]\r\nnRealPages=32768\r\nnVirtualPages=131072\r\n\r\n[Disk]\r\nDiskPath=GVWIN001.DSK\r\n\r\n[Display]\r\nMode=2\r\n".to_string(),
+    // the settings: --config, else the directory's (config.toml, or GVWIN.INI converted), with
+    // --set applied
+    let mut cfg: Settings = match &o.config {
+        Some(p) => {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            settings::parse(&text).map_err(|e| format!("{}: {e}", p.display()))?.0
+        }
+        None => {
+            if find(dir, settings::FILE_NAME).is_some() {
+                settings::load(dir)?.settings
+            } else if let Some(ini) = find(dir, settings::LEGACY_FILE_NAME) {
+                settings::from_ini(&gvwin::frontend::ini::Ini::load(&ini).map_err(|e| format!("{}: {e}", ini.display()))?)
+            } else {
+                Settings::default()
+            }
+        }
     };
     for (s, k, v) in &o.sets {
-        ini_text = ini::set_in_text(&ini_text, s, k, v);
+        cfg = settings::set(&cfg, &format!("{s}.{k}"), v).map_err(|e| format!("--set {s}.{k}={v}: {e}"))?;
     }
-    let ini = Ini::parse(&ini_text);
-    let disk_name = ini
-        .get_or("Disk", "DiskPath", "GVWIN001.DSK")
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("GVWIN001.DSK")
-        .to_ascii_uppercase();
+    let disk_name = cfg.machine.disk.rsplit(['\\', '/']).next().unwrap_or("GVWIN001.DSK").to_ascii_uppercase();
     let disk = find(dir, &disk_name)
         .ok_or_else(|| format!("{disk_name} not found in {}", dir.display()))?;
     if find(dir, "GVWIN.GRM").is_none() {
@@ -246,10 +252,7 @@ fn installation(o: &Options, dir: &Path, tmp_disk: &Path) -> Result<Vec<Node>, S
             dir.display()
         ));
     }
-    let mut files: Vec<Node> = vec![Node::Data {
-        name: "GVWIN.INI".into(),
-        data: ini_text.into_bytes(),
-    }];
+    let mut files: Vec<Node> = vec![Node::Data { name: settings::FILE_NAME.into(), data: settings::render(&cfg).into_bytes() }];
     if o.dynamic {
         let mut src = pilotfs::open_disk(&disk).map_err(|e| format!("{}: {e}", disk.display()))?;
         let mut dst =
@@ -262,7 +265,8 @@ fn installation(o: &Options, dir: &Path, tmp_disk: &Path) -> Result<Vec<Node>, S
     let skip = |n: &str| {
         SKIP.iter().any(|s| s.eq_ignore_ascii_case(n))
             || n.eq_ignore_ascii_case(&disk_name)
-            || n.eq_ignore_ascii_case("GVWIN.INI")
+            || n.eq_ignore_ascii_case(settings::FILE_NAME)
+            || n.eq_ignore_ascii_case(settings::LEGACY_FILE_NAME)
     };
     if o.all {
         add_tree(dir, &mut files, &skip)?;

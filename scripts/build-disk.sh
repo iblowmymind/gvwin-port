@@ -8,7 +8,7 @@
 #   1. gvbuild: create a disk of the maximum size GVWMAIN can address (1020 MB), install
 #      every GVWin 2.1 package and module, apply the 2.2 upgrade
 #      (US English), set System and Application Loader developer mode in the
-#      WorkstationProfile, and copy germ / KEYBD.DAT / help files / GVWIN.INI next to it;
+#      WorkstationProfile, and copy germ / KEYBD.DAT / help files next to it and write config.toml;
 #   2. only with --printer-fonts (takes about 40 minutes): for each batch of 25 printer fonts: gvbuild --add-fonts puts them on the disk, then
 #      gvwin (headless, scripted) logs on, catalogs them in the Font Loader (Show Printer
 #      Fonts > Edit Font Directory > Save Font Directory) and logs off with Exit, leaving

@@ -47,7 +47,7 @@ and the Launcher are further companions started from the `[AutoRun]` section of 
 * root crate:
   * `src/hostsvc`  – the companion programs' stream services (docs/hostsvc-re.md) and GV Admin's
                      boot stream and script feeder (docs/gvadmin-re.md);
-  * `src/frontend` – configuration (GVWIN.INI), window, keyboard, display conversion, host
+  * `src/frontend` – configuration (config.toml, converted from GVWIN.INI once), window, keyboard, display conversion, host
                      printing, host drag and drop and DDE, GV Admin's menu, scripted input,
                      the packaged-build data directory (docs/packaging.md);
   * `src/helpview` – the help viewer drawn with the Xerox TrueType fonts;

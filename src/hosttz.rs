@@ -16,7 +16,7 @@ pub fn current_year() -> i32 {
     (yoe + era * 400 + (m <= 2) as i64) as i32
 }
 
-/// Parameters for a GVWIN.INI / command-line value: a POSIX TZ rule (or a TIMEZONE.TXT
+/// Parameters for a command-line value: a POSIX TZ rule (or a TIMEZONE.TXT
 /// entry), or "host".
 pub fn params(spec: &str) -> Option<TimeParams> {
     if spec.eq_ignore_ascii_case("host") {

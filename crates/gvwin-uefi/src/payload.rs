@@ -14,15 +14,10 @@ fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
     std::fs::read_dir(dir).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name)).map(|e| e.path())
 }
 
-/// The disk GVWIN.INI names (base name).
-fn disk_name(dir: &Path) -> Option<String> {
-    let ini = gvwin::frontend::ini::Ini::load(&dir.join("GVWIN.INI")).ok()?;
-    Some(ini.get_or("Disk", "DiskPath", "GVWIN001.DSK").trim().rsplit(['\\', '/']).next().unwrap_or("GVWIN001.DSK").to_string())
-}
-
-/// True when `dir` holds GVWIN.INI and the disk it names.
+/// True when `dir` holds settings (config.toml, or GVWIN.INI from an older archive) and the
+/// disk they name.
 pub fn installed(dir: &Path) -> bool {
-    disk_name(dir).and_then(|d| find_ci(dir, &d)).is_some()
+    gvwin::frontend::settings::installed_disk(dir).is_some()
 }
 
 /// The archive: at the root of the boot volume, in the GVWin directory or beside the program.

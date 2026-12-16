@@ -14,6 +14,8 @@ mesa = { path = "crates/mesa" }
 pilotfs = { path = "crates/pilotfs" }
 pcl2pdf = { path = "crates/pcl2pdf" }
 miniz_oxide = "0.9.1"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
 winhelp = { path = "crates/winhelp" }
 win16 = { path = "crates/win16" }
 

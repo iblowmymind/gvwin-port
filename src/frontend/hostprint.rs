@@ -17,13 +17,13 @@ pub enum PrintMode {
 }
 
 impl PrintMode {
-    pub fn from_ini(v: &str) -> PrintMode {
-        let v = v.trim();
-        match v.to_ascii_lowercase().as_str() {
-            "" | "dialog" => PrintMode::Dialog,
-            "file" | "fileonly" | "none" => PrintMode::FileOnly,
-            "direct" | "default" => PrintMode::Direct(None),
-            _ => PrintMode::Direct(Some(v.trim_start_matches("printer:").to_string())),
+    /// config.toml `[print]`: `mode` and, for direct printing, `printer`.
+    pub fn from_settings(p: &super::settings::Print) -> PrintMode {
+        use super::settings::{nonempty, PrintMode as Mode};
+        match p.mode {
+            Mode::Dialog => PrintMode::Dialog,
+            Mode::File => PrintMode::FileOnly,
+            Mode::Direct => PrintMode::Direct(nonempty(&p.printer).map(str::to_string)),
         }
     }
 }

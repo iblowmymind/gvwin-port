@@ -3,7 +3,7 @@
 //! normally the EFI system partition; the workspace fills the screen in byte colour.
 //!
 //! ESP layout (see docs/baremetal.md): `\EFI\BOOT\BOOTX64.EFI` (this program) and a `\GVWIN`
-//! directory holding GVWIN.INI, GVWIN.GRM, KEYBD.DAT and GVWIN001.DSK, as C:\GVWIN did.
+//! directory holding config.toml, GVWIN.GRM, KEYBD.DAT and GVWIN001.DSK, as C:\GVWIN did.
 use crate::dialog::Dialog;
 use crate::efi;
 use crate::font::Font;
@@ -182,7 +182,7 @@ fn agents(m: &mut Machine) -> &mut GuamAgents {
         .unwrap()
 }
 
-/// GVWIN.INI `[UEFI]` settings (bare metal only).
+/// config.toml `[uefi]` (bare metal only), as the rest of this file uses it.
 struct Settings {
     input: Policy,
     force_ps2: bool,
@@ -193,37 +193,26 @@ struct Settings {
     screen: Option<(u32, u32)>,
 }
 
-fn size_value(v: Option<&str>) -> Option<(u32, u32)> {
-    let (w, h) = v?.trim().split_once(['x', 'X'])?;
-    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
-}
-
 impl Settings {
     fn from(cfg: &Config) -> Settings {
-        let ini = &cfg.ini;
-        let ps2 = ini
-            .get_or("UEFI", "PS2", "Auto")
-            .trim()
-            .to_ascii_lowercase();
+        use gvwin::frontend::settings::{InputPolicy, OnExit, Ps2};
+        let u = &cfg.settings.uefi;
         Settings {
-            input: if ini
-                .get_or("UEFI", "Input", "Auto")
-                .trim()
-                .eq_ignore_ascii_case("firmware")
-            {
-                Policy::Firmware
-            } else {
-                Policy::Auto
+            input: match u.input {
+                InputPolicy::Auto => Policy::Auto,
+                InputPolicy::Firmware => Policy::Firmware,
             },
-            force_ps2: ps2 == "force" || ps2 == "on",
-            no_ps2: ps2 == "off",
-            mouse_speed: ini.get_int("UEFI", "MouseSpeed", 100).clamp(10, 1000) as i32,
-            on_exit: ini
-                .get_or("UEFI", "OnExit", "Shutdown")
-                .trim()
-                .to_ascii_lowercase(),
-            rtc_offset_minutes: ini.get_int("UEFI", "RtcOffset", 0),
-            screen: size_value(ini.get("UEFI", "Screen")),
+            force_ps2: u.ps2 == Ps2::Force,
+            no_ps2: u.ps2 == Ps2::Off,
+            mouse_speed: u.mouse_speed as i32,
+            on_exit: match u.on_exit {
+                OnExit::Shutdown => "shutdown",
+                OnExit::Reboot => "reboot",
+                OnExit::Firmware => "firmware",
+            }
+            .into(),
+            rtc_offset_minutes: u.rtc_offset_minutes,
+            screen: gvwin::frontend::settings::nonempty(&u.screen).and_then(gvwin::frontend::settings::parse_size),
         }
     }
 }
@@ -262,12 +251,16 @@ fn first_boot(dir: &Path) -> Result<(), String> {
     })
     .map_err(|e| format!("unpacking {}: {e}", archive.display()))?;
     if !crate::payload::installed(dir) {
-        return Err(format!("{}: the archive has no GVWIN.INI or disk", archive.display()));
+        return Err(format!("{}: the archive has no settings (config.toml) or disk", archive.display()));
     }
-    // on a PC the workspace is the screen (GVWin's default), not the desktop builds' window
-    let ini = dir.join("GVWIN.INI");
-    for key in ["WorkspaceWidth", "WorkspaceHeight"] {
-        let _ = gvwin::frontend::ini::write_profile_string(&ini, "Window", key, "");
+    // on a PC the workspace is the screen (GVWin's default), not the desktop builds' window;
+    // an archive with GVWIN.INI only is converted here
+    use gvwin::frontend::settings;
+    let mut loaded = settings::load(dir)?;
+    if loaded.settings.display.width.is_some() || loaded.settings.display.height.is_some() || loaded.migrated {
+        loaded.settings.display.width = None;
+        loaded.settings.display.height = None;
+        std::fs::write(&loaded.path, settings::render(&loaded.settings)).map_err(|e| format!("{}: {e}", loaded.path.display()))?;
     }
     eprintln!("first boot: {n} files from {} into {}", archive.display(), dir.display());
     Ok(())
@@ -414,7 +407,7 @@ pub fn main() {
     }
 }
 
-/// Runs GlobalView; Ok(what to do at the end: [UEFI] OnExit).
+/// Runs GlobalView; Ok(what to do at the end: uefi.on_exit).
 fn run() -> Result<String, String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if !args.iter().any(|a| a == "--dir") {
@@ -435,6 +428,9 @@ fn run() -> Result<String, String> {
     // SAFETY: single-threaded, set before anything reads it.
     unsafe { LOG_PATH = Some(cfg.gvwin_dir.join("GVWIN.LOG")) };
     eprintln!("GVWin directory {}", cfg.gvwin_dir.display());
+    for w in &cfg.warnings {
+        eprintln!("settings: {w}");
+    }
     let settings = Settings::from(&cfg);
     if selftest {
         crate::selftest::run(&cfg.gvwin_dir, &cfg.spool_dir);
@@ -446,26 +442,18 @@ fn run() -> Result<String, String> {
         format!("{}: {e}\nThe GVWin files belong in \\GVWIN on the EFI system partition (see docs/baremetal.md).", cfg.germ_path.display())
     })?;
 
-    // the screen: [UEFI] Screen, else a mode that holds [Window] WorkspaceWidth x Height times
-    // [Display] Scale, else the mode the firmware set up; the workspace is the screen's size
-    // (GVWin's default) unless GVWIN.INI or --size give one
+    // the screen: uefi.screen, else a mode that holds display.width x height times
+    // display.scale, else the mode the firmware set up; the workspace is the screen's size
+    // (GVWin's default) unless the settings or --size give one
     let mut gop = Gop::open().ok_or("no graphics output (GOP)")?;
-    // [Display] Scale: a whole number, or auto (2 on 4K screens: about 1920x1080 or more of
+    // display.scale: a whole number, or auto (2 on 4K screens: about 1920x1080 or more of
     // workspace at each step)
-    let auto_scale = cfg.ini.get("Display", "Scale").is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"));
+    let auto_scale = cfg.settings.display.scale == gvwin::frontend::settings::Scale::Auto;
     let mut scale = cfg.scale.max(1);
-    let ws_ini = size_value(
-        match (
-            cfg.ini.get("Window", "WorkspaceWidth"),
-            cfg.ini.get("Window", "WorkspaceHeight"),
-        ) {
-            (Some(w), Some(h)) if !w.trim().is_empty() && !h.trim().is_empty() => {
-                Some(format!("{w}x{h}"))
-            }
-            _ => None,
-        }
-        .as_deref(),
-    );
+    let ws_ini = match (cfg.settings.display.width, cfg.settings.display.height) {
+        (Some(w), Some(h)) => Some((w, h)),
+        _ => None,
+    };
     let ws_req = if args.iter().any(|a| a == "--size") {
         Some((cfg.width as u32, cfg.height as u32))
     } else {
@@ -511,13 +499,13 @@ fn run() -> Result<String, String> {
         io_region_pages(),
     ));
     let shared = Rc::new(RefCell::new(Shared::default()));
-    // PC File Access: C: is the boot volume, the other volumes as [Drives] / AutoDrives say
+    // PC File Access: C: is the boot volume, the other volumes as [drives] says
     let drives = {
         let vols = crate::volumes::list();
         for (i, v) in vols.iter().enumerate() {
             eprintln!("volume FS{i}: {:?} {}{}", v.label, v.root.display(), if v.boot { " (boot)" } else { "" });
         }
-        let v = crate::volumes::drives(&cfg.ini, &vols, cfg.ini.get_bool("UEFI", "AutoDrives", true));
+        let v = crate::volumes::drives(&cfg.settings.drives, &vols);
         for (c, p) in &v {
             eprintln!("drive {c}: {}", p.display());
         }
@@ -528,16 +516,14 @@ fn run() -> Result<String, String> {
             .dos(&cfg.gvwin_dir)
             .unwrap_or_else(|| "C:\\GVWIN".into())
     } else {
-        cfg.ini
-            .get("AddPackage", "Path")
-            .unwrap_or("A:\\")
-            .to_string()
+        cfg.settings.files.package_dir.clone()
     };
     // the network: Ethernet frames directly on the interface (GVWin's NDIS / ODI; the desktop
-    // builds' PCap), or Dodo's NetHub over TCP/IP. Without [Processor] ID the workstation
-    // takes the Ethernet card's address, as GVWin did.
-    let kind = cfg.ini.get_or("Network", "Network_Type", "None").trim().to_ascii_lowercase();
-    let id_set = cfg.ini.get("Processor", "ID").is_some_and(|v| !v.trim().is_empty());
+    // builds' PCap), or Dodo's NetHub over TCP/IP. Without machine.processor_id the
+    // workstation takes the Ethernet card's address, as GVWin did.
+    use gvwin::frontend::settings::{nonempty, NetworkType};
+    let netcfg = &cfg.settings.network;
+    let id_set = cfg.settings.processor_id().is_some();
     let id_bytes = |id: [u16; 3]| -> [u8; 6] {
         let mut b = [0u8; 6];
         for i in 0..3 {
@@ -547,8 +533,8 @@ fn run() -> Result<String, String> {
     };
     let mut net: Option<Box<dyn mesa::agents::NetDevice>> = None;
     let mut processor_id = cfg.processor_id;
-    match kind.as_str() {
-        "ndis" | "odi" | "xns" | "pcap" | "snp" | "ethernet" => match crate::net::open(id_set.then(|| id_bytes(cfg.processor_id))) {
+    match netcfg.kind {
+        NetworkType::Ethernet => match crate::net::open(id_set.then(|| id_bytes(cfg.processor_id))) {
             Ok((dev, mac)) => {
                 if !id_set {
                     processor_id = [u16::from_be_bytes([mac[0], mac[1]]), u16::from_be_bytes([mac[2], mac[3]]), u16::from_be_bytes([mac[4], mac[5]])];
@@ -557,24 +543,24 @@ fn run() -> Result<String, String> {
             }
             Err(e) => eprintln!("net: {e}; running without a network"),
         },
-        "nethub" => {
-            let host = cfg.ini.get_or("Network", "NetHubHost", "");
-            let port = cfg.ini.get_int("Network", "NetHubPort", 3333) as u16;
-            let ip = crate::nethub::parse_ip(cfg.ini.get_or("UEFI", "IPAddress", "")).map(|address| crate::netstack::Ipv4Config {
-                address,
-                mask: crate::nethub::parse_ip(cfg.ini.get_or("UEFI", "SubnetMask", "255.255.255.0")).unwrap_or([255, 255, 255, 0]),
-                gateway: crate::nethub::parse_ip(cfg.ini.get_or("UEFI", "Gateway", "")),
-            });
-            match crate::nethub::parse_ip(host) {
-                None => eprintln!("net: [Network] NetHubHost={host}: an IPv4 address is needed on bare metal; running without a network"),
-                Some(addr) => match crate::net::open(None).and_then(|(link, mac)| crate::nethub::connect(Box::new(link), mac, ip, addr, port)) {
-                    Ok(hub) => net = Some(Box::new(hub)),
-                    Err(e) => eprintln!("net: {e}; running without a network"),
+        NetworkType::NetHub => {
+            let ip = match nonempty(&netcfg.address).map(crate::nethub::parse_cidr) {
+                None => Ok(None),
+                Some(Some((address, mask))) => Ok(Some(crate::netstack::Ipv4Config { address, mask, gateway: nonempty(&netcfg.gateway).and_then(crate::nethub::parse_ip) })),
+                Some(None) => Err(format!("network.address = \"{}\": not an IPv4 address with a prefix length, like 192.168.1.50/24", netcfg.address.as_deref().unwrap_or(""))),
+            };
+            match (netcfg.nethub_address(), ip) {
+                (Err(e), _) | (_, Err(e)) => eprintln!("net: {e}; running without a network"),
+                (Ok((host, port)), Ok(ip)) => match crate::nethub::parse_ip(&host) {
+                    None => eprintln!("net: network.nethub = \"{host}:{port}\": an IPv4 address is needed on bare metal; running without a network"),
+                    Some(addr) => match crate::net::open(None).and_then(|(link, mac)| crate::nethub::connect(Box::new(link), mac, ip, addr, port)) {
+                        Ok(hub) => net = Some(Box::new(hub)),
+                        Err(e) => eprintln!("net: {e}; running without a network"),
+                    },
                 },
             }
         }
-        "" | "none" => {}
-        other => eprintln!("net: [Network] Network_Type={other}: not None, NDIS (Ethernet) or NetHub"),
+        NetworkType::None => {}
     }
     let acfg = AgentConfig {
         disk_path: cfg.disk_path.clone(),
@@ -1099,7 +1085,7 @@ fn open_notifications(m: &mut Machine, shared: &Rc<RefCell<Shared>>) {
     }
 }
 
-/// LaserJet jobs: PCL -> PDF files in the spool directory ([Print] SpoolDir, default
+/// LaserJet jobs: PCL -> PDF files in the spool directory (print.spool_dir, default
 /// \GVWIN\SPOOL on the ESP), for printing elsewhere.
 fn flush_print_jobs(cfg: &Config, shared: &Rc<RefCell<Shared>>) {
     let jobs = std::mem::take(&mut shared.borrow_mut().jobs);

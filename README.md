@@ -34,7 +34,7 @@ See [docs/baremetal.md](docs/baremetal.md).
 ## Options and features
 
 Use `gvwin --help` to list all the command-line options. See the
-[`GVWIN.INI` configuration reference](docs/configuration.md) for file settings.
+[`config.toml` reference](docs/configuration.md) for the settings file.
 
 Use `gvwin --dir gvwin-2.2 --admin` to open the GV Admin menu.
 
@@ -77,7 +77,7 @@ The default keyboard mapping is for a US English keyboard.
 
 ### Printing
 
-GlobalView's LaserJet IV Desktop Printing (using Xerox Interpress fonts) is emulated and connected to the host printer dialog. You will have to run the "LP LJ4 Printing" application from the Loader and copy in the Printing Fonts into the loader from a GVWIN 2.1 CD (PRNTFONT). To change paper size, change setting in printer inside GlobalView and set on GVWIN.INI, i.e.: `[Print] Paper=A4` (default: Letter).
+GlobalView's LaserJet IV Desktop Printing (using Xerox Interpress fonts) is emulated and connected to the host printer dialog. You will have to run the "LP LJ4 Printing" application from the Loader and copy in the Printing Fonts into the loader from a GVWIN 2.1 CD (PRNTFONT). To change paper size, change setting in printer inside GlobalView and set it in config.toml, i.e.: `[print]` `paper = "A4"` (default: Letter).
 
 ### Help
 
@@ -85,7 +85,7 @@ The Help menu opens GlobalView's Windows Help documents in a window.
 
 ### Integration features
 
-PC File Access (Use `[Drives] C=/home/me` to map DOS drives on non-Windows hosts), host clipboard integration, window control, launcher, DDE (on Windows), floppy drive emulation, networking (via Npcap or `devhawala/dodo` NetHub, see docs/network.md), WfW document conversion, Database Access (via host ODBC data sources), Quick Restart are supported.
+PC File Access (Use `[drives]` `C = "/home/me"` in config.toml to map DOS drives on non-Windows hosts), host clipboard integration, window control, launcher, DDE (on Windows), floppy drive emulation, networking (via Npcap or `devhawala/dodo` NetHub, see docs/network.md), WfW document conversion, Database Access (via host ODBC data sources), Quick Restart are supported.
 
 ## Documentation
 

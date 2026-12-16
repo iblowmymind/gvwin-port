@@ -32,7 +32,7 @@ struct Opts {
     /// only print the names of the printer font files the CD has
     list_fonts: bool,
     dynamic: bool,
-    /// GVWIN.INI [GVWin] nRealPages (Setup's Advanced Config "real pages")
+    /// machine.memory_mb in pages (Setup's Advanced Config "real pages"; 2048 per MB)
     real_pages: u32,
     /// Pilot's time zone (Setup's SetMesaTimeParameters): a POSIX TZ rule, "host" or "none"
     timezone: String,
@@ -45,7 +45,7 @@ fn usage() -> ! {
          \t[--out GVWIN001.DSK] [--work DIR] [--printer-fonts on|off|FILE,FILE,...]\n\
          \t[--add-fonts FILE,FILE,... (add printer fonts to the existing disk --out)] [--list-printer-fonts]\n\
          \t[--format dynamic|raw (default dynamic: space is allocated as the disk fills)]\n\
-         \t[--real-pages N (GVWIN.INI nRealPages, 512-byte pages; default 32768 = 16 MB; nVirtualPages is 131072 = 64 MB)]\n\
+         \t[--real-pages N (config.toml machine.memory_mb in 512-byte pages, 2048 per MB; default 32768 = 16 MB)]\n\
          \t[--timezone host|none|TZ (Pilot's time zone, as Setup set it; a POSIX TZ rule like EST5EDT,M3.2.0,M11.1.0; default host)]",
         makevol::max_megabytes()
     );
@@ -504,16 +504,16 @@ fn run(o: Opts) -> Result<(), String> {
     if nfonts > 0 {
         eprintln!("{nfonts} Xerox TrueType fonts -> {}", fonts_dir.display());
     }
-    let ini = run_dir.join("GVWIN.INI");
-    if !ini.exists() {
-        let template = sources.iter().rev().find_map(|d| packdesc::resolve(d, "GVWININI.TEM"));
-        let text = match template {
-            Some(t) => String::from_utf8_lossy(&std::fs::read(t).map_err(|e| e.to_string())?).replace('\r', ""),
-            None => String::from("[GVWin]\nnRealPages=32768\nnVirtualPages=131072\n\n[Window]\nWorkspaceWidth=1024\nWorkspaceHeight=768\n\n[Display]\nMode=2\n\n[Disk]\nDiskPath=C:\\gvwin001.dsk\n"),
-        };
-        let disk_name = o.out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or("GVWIN001.DSK".into());
-        let text = gvwin::frontend::config::ini_text_with_defaults(&text, &disk_name, o.real_pages);
-        std::fs::write(&ini, text + "\n").map_err(|e| e.to_string())?;
+    // the port's settings (config.toml); Setup's GVWIN.INI template is not used
+    {
+        use gvwin::frontend::settings::{self, PAGES_PER_MB};
+        if settings::load(&run_dir)?.missing {
+            let mut s = settings::Settings::default();
+            s.machine.disk = o.out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or("GVWIN001.DSK".into());
+            s.machine.memory_mb = (o.real_pages / PAGES_PER_MB).clamp(1, 32);
+            let path = run_dir.join(settings::FILE_NAME);
+            std::fs::write(&path, settings::render(&s)).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
     }
     eprintln!("run directory: {}", run_dir.display());
     eprintln!("done: {} ({insns} x86 instructions)", o.out.display());

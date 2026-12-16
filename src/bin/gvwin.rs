@@ -600,17 +600,15 @@ fn main() {
 fn run(cfg: Config) -> Result<(), String> {
     let germ =
         std::fs::read(&cfg.germ_path).map_err(|e| format!("{}: {e}", cfg.germ_path.display()))?;
-    if !cfg.ini_path.exists() {
-        let disk = if cfg.disk_path.parent() == Some(cfg.gvwin_dir.as_path()) {
-            cfg.disk_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "GVWIN001.DSK".into())
-        } else {
-            cfg.disk_path.to_string_lossy().into_owned()
-        };
-        if let Err(e) = gvwin::frontend::config::write_default_ini_if_missing(&cfg.ini_path, &disk, cfg.real_pages) {
-            eprintln!("{}: {e}", cfg.ini_path.display());
+    for w in &cfg.warnings {
+        eprintln!("gvwin: {w}");
+    }
+    if cfg.settings_missing {
+        if let Err(e) = gvwin::frontend::config::write_default_if_missing(&cfg.gvwin_dir, &cfg.settings) {
+            eprintln!("{}: {e}", cfg.settings_path.display());
         }
     }
-    // [Display] Mode 1 (four bit planes) is shown in byte colour, a superset (the planar
+    // GVWin's [Display] Mode 1 (four bit planes) is shown in byte colour, a superset (the planar
     // COLORBLT is not implemented)
     let display_type: u16 = if cfg.color { 2 } else { 0 };
     let (w, h) = (cfg.width as u16, cfg.height as u16);
@@ -637,7 +635,7 @@ fn run(cfg: Config) -> Result<(), String> {
     let ga = GuamAgents::new(&mut m, &acfg, Box::new(FrontHost(shared.clone(), HelpConfig {
         help_file: cfg.help_file.clone(),
         sysmsg_file: cfg.help_sysmsg_file.clone(),
-        tutorial: cfg.ini.get("Tutorial", "TutorialCmdLine").unwrap_or_default().to_string(),
+        tutorial: gvwin::frontend::settings::nonempty(&cfg.settings.help.tutorial).unwrap_or_default().to_string(),
         headless: cfg.headless,
         gvwin_dir: cfg.gvwin_dir.clone(),
     }, drives(&cfg), InstallConfig {
@@ -645,21 +643,21 @@ fn run(cfg: Config) -> Result<(), String> {
         dir: if admin_task.is_some() || cfg.boot_from == "stream" {
             drives(&cfg).dos(&cfg.gvwin_dir).unwrap_or_else(|| "C:\\".into())
         } else {
-            cfg.ini.get("AddPackage", "Path").unwrap_or("A:\\").to_string()
+            cfg.settings.files.package_dir.clone()
         },
         file: Default::default(),
     })))
         .map_err(|e| format!("{}: {e}", cfg.disk_path.display()))?;
     // the Ethernet agent's network (GVWMAIN: EVD.386 over NDIS / ODI)
     let mut ga = ga;
-    match gvwin::frontend::net::open(&cfg.ini) {
+    match gvwin::frontend::net::open(&cfg.settings.network) {
         Ok(dev) => ga.network.device = dev,
         Err(e) => eprintln!("gvwin: network: {e}; running without a network"),
     }
     // where icons dragged out of GlobalView go: [DragDrop] DefaultPath (DRAGDROP.EXE), else the
     // host's Desktop folder
     {
-        let dd = cfg.ini.get("DragDrop", "DefaultPath").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let dd = gvwin::frontend::settings::nonempty(&cfg.settings.files.drop_dir).map(str::to_string);
         let path = dd.or_else(|| {
             let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
             let desk = std::path::PathBuf::from(home).join("Desktop");
@@ -744,7 +742,7 @@ fn flush_print_jobs(cfg: &Config, shared: &Rc<RefCell<Shared>>) {
                 );
                 static JOBS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let n = JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                if let Err(e) = hostprint::deliver(&path, &PrintMode::from_ini(&cfg.print_mode), &hostprint::job_title(n)) {
+                if let Err(e) = hostprint::deliver(&path, &PrintMode::from_settings(&cfg.settings.print), &hostprint::job_title(n)) {
                     eprintln!("print: {e}");
                 }
             }
@@ -753,14 +751,9 @@ fn flush_print_jobs(cfg: &Config, shared: &Rc<RefCell<Shared>>) {
     }
 }
 
-/// `[Drives]` of GVWIN.INI: drive letter = host directory (PC services' DOS paths).
+/// config.toml `[drives]`: drive letter = host directory (PC services' DOS paths).
 fn drives(cfg: &Config) -> hostsvc::dospath::Drives {
-    let mut v = Vec::new();
-    for c in 'A'..='Z' {
-        if let Some(p) = cfg.ini.get("Drives", &c.to_string()).filter(|p| !p.trim().is_empty()) {
-            v.push((c, std::path::PathBuf::from(p.trim())));
-        }
-    }
+    let v = cfg.settings.drives.mapped().into_iter().map(|(c, p)| (c, std::path::PathBuf::from(p))).collect::<Vec<_>>();
     hostsvc::dospath::Drives::new(v)
 }
 
@@ -1101,11 +1094,9 @@ fn run_window(
 ) -> Result<(), String> {
     use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
     let scale = cfg.scale.max(1);
-    let borderless = cfg.fullscreen || !cfg.title_bar;
     let opts = WindowOptions {
-        borderless,
         // the window may be smaller than the workspace: it then scrolls (GVWMAIN 0x13bf4)
-        resize: !borderless,
+        resize: true,
         // The frame already covers the client area; don't apply MiniFB's cached Metal offsets.
         #[cfg(target_os = "macos")]
         scale_mode: minifb::ScaleMode::Stretch,
@@ -1113,26 +1104,21 @@ fn run_window(
         scale_mode: minifb::ScaleMode::UpperLeft,
         ..WindowOptions::default()
     };
-    // GVWMAIN 0x1ab4: the window goes where [Window] Window=left,top,width,height,state left it,
-    // at that size (at most the workspace's)
-    let saved: Vec<isize> = cfg.ini.get("Window", "Window").unwrap_or("").split(',').filter_map(|v| v.trim().parse().ok()).collect();
-    let (cw, ch) = (cfg.width * scale, cfg.height * scale);
-    let (w0, h0) = match saved.get(2..4) {
-        Some(&[w, h]) if !borderless && w >= 64 && h >= 64 => ((w as usize).min(cw), (h as usize).min(ch)),
-        _ => (cw, ch),
-    };
-    let mut win = Window::new("GlobalView", w0, h0, opts).map_err(|e| e.to_string())?;
+    // the workspace's size; where it goes and how it is resized is the host's business
+    let mut win = Window::new("GlobalView", cfg.width * scale, cfg.height * scale, opts).map_err(|e| e.to_string())?;
     shared.borrow_mut().window_handle = win.get_window_handle() as u64;
-    if saved.len() >= 2 && !cfg.fullscreen {
-        win.set_position(saved[0].max(-8), saved[1].max(-8));
-    }
-    let mut last_pos = win.get_position();
     // files dropped from the host desktop (DRAGDROP's WM_DROPFILES)
     let mut host_drop = gvwin::frontend::hostdrop::HostDrop::new(win.get_window_handle() as u64);
     let drop_drives = drives(cfg);
     // pointer warps, window states, lock keys, the Control menu (GVWMAIN's own window code)
     let mut host_win = gvwin::frontend::hostwin::HostWin::new(win.get_window_handle() as u64);
-    let mut last_size = client_size(&win, host_win.as_ref());
+    // [window] fullscreen: the host's own full screen mode (macOS: a full screen space)
+    if cfg.fullscreen {
+        if let Some(h) = host_win.as_mut() {
+            h.set_state(window::WinState::Maximized);
+            shared.borrow().win.borrow_mut().state = window::WinState::Maximized;
+        }
+    }
     let mut beeper = gvwin::frontend::beep::Beeper::default();
     // other Windows programs' DDE transactions (GVDDE's "CUSPDDE" service)
     let mut host_dde = gvwin::frontend::hostdde::HostDde::new();
@@ -1339,8 +1325,6 @@ fn run_window(
             view.compose(&scaled, cw, ch, &mut frame_buf, ww, wh);
             panel.draw_over(&mut frame_buf, ww, (vw, vh));
             win.update_with_buffer(&frame_buf, ww, wh).map_err(|e| e.to_string())?;
-            last_pos = win.get_position();
-            last_size = (ww, wh);
             if close {
                 ignore_help_buttons = [MouseButton::Left, MouseButton::Right, MouseButton::Middle]
                     .map(|button| win.get_mouse_down(button));
@@ -1548,10 +1532,6 @@ fn run_window(
         let (ww, wh) = client_size(&win, host_win.as_ref());
         view.compose(&scaled, screen.width * scale, screen.height * scale, &mut frame_buf, ww, wh);
         win.update_with_buffer(&frame_buf, ww, wh).map_err(|e| e.to_string())?;
-        if win.is_open() {
-            last_pos = win.get_position();
-            last_size = client_size(&win, host_win.as_ref());
-        }
         let mp = shared.borrow().mp;
         if mp != last_mp {
             last_mp = mp;
@@ -1562,11 +1542,6 @@ fn run_window(
             });
         }
     }
-    // GVWMAIN 0x1dff at exit: [Window] Window=left,top,width,height,state and FullScreen
-    let full = shared.borrow().win.borrow().state == window::WinState::Maximized;
-    let ini = &cfg.ini_path;
-    let _ = gvwin::frontend::ini::write_profile_string(ini, "Window", "Window", &format!("{},{},{},{},0", last_pos.0, last_pos.1, last_size.0, last_size.1));
-    let _ = gvwin::frontend::ini::write_profile_string(ini, "Window", "FullScreen", if full || cfg.fullscreen { "TRUE" } else { "FALSE" });
     Ok(())
 }
 
@@ -1579,7 +1554,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gvwin-drives-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("GVWIN.INI"), "[Drives]\nA=\nB=/tmp\n").unwrap();
+        std::fs::write(dir.join(gvwin::frontend::settings::FILE_NAME), "[drives]\nA = \"\"\nB = \"/tmp\"\n").unwrap();
         let cfg = Config::from_args(&["--dir".into(), dir.to_string_lossy().into_owned()]).unwrap();
         let d = drives(&cfg);
         assert!(!d.drives().contains(&'A'));

@@ -11,7 +11,7 @@
 set -eu
 src=$1
 out=$2
-[ -f "$src/GVWIN.INI" ] || { echo "$src: no GVWIN.INI (run scripts/build-disk.sh first)" >&2; exit 1; }
+[ -f "$src/config.toml" ] || [ -f "$src/GVWIN.INI" ] || { echo "$src: no config.toml (run scripts/build-disk.sh first)" >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 list=$work/list

@@ -23,7 +23,7 @@ push origin v0.2.0`. The release workflow's jobs:
    - `scripts/build-disk.sh` builds the disk at the largest size GVWMAIN can address, with every
      package and module installed and the 2.2 upgrade applied. The printer fonts are left out.
    - `scripts/make-payload.sh` packs the installation directory into `gvwin-data.tar.xz`. This is
-     a tar archive of the disk, GVWIN.INI, the germ, KEYBD.DAT, the help files, the Xerox
+     a tar archive of the disk, config.toml, the germ, KEYBD.DAT, the help files, the Xerox
      TrueType fonts and GV Admin's files. It is compressed with xz at its strongest settings:
      LZMA2 preset 9e, a 128 MiB dictionary, and pb=1 lp=1 for the disk's 16-bit words. A
      freshly built installation of about 60 MB comes to about 16 MB; the AppImage is about 18 MB.
@@ -71,18 +71,19 @@ directory:
 gvwin unpacks the archive into that directory, which takes about a second, in two cases:
 
 - on the first run;
-- whenever GVWIN.INI or the disk it names (`[Disk] DiskPath`) is missing.
+- whenever its settings (config.toml, or an older GVWIN.INI) or the disk they name
+  (`machine.disk`) is missing.
 
 After unpacking, gvwin writes the host's time zone into the disk, as GVWin Setup did with the
 zone chosen during installation (`gvdisk timezone DISK host|TZ` shows or changes it later).
 
-Unpacking never replaces files that are already there. A GVWIN.INI you have edited stays as it
-is; delete the disk to get a fresh one.
+Unpacking never replaces files that are already there. A config.toml you have edited stays as
+it is; delete the disk to get a fresh one.
 
 Everything GlobalView writes goes to this directory:
 
 - the disk (`GVWIN001.DSK`);
-- `GVWIN.INI`;
+- `config.toml`, when it is created (gvwin does not change it afterwards);
 - `OUTLOAD` (Exit with Quick Restart);
 - `SPOOL` (print jobs);
 - `gvwin.log`, which holds the reason when a packaged gvwin cannot start. On Windows the reason

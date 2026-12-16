@@ -1,16 +1,16 @@
 //! The PC's file systems (every FAT volume the firmware can read: ESPs, other partitions, USB
 //! sticks) as drive letters for PC File Access. C: is the volume GVWin started from. Volumes
 //! are numbered as `FS0:` (the boot volume), `FS1:`, ... in the firmware's order, as the log
-//! lists them; GVWIN.INI `[Drives]` takes
+//! lists them; config.toml `[drives]` takes
 //!
-//! * `D=FS1:` or `D=FS1:\DOCS` – a volume by number (and a directory on it);
-//! * `D=LABEL=DATA` or `D=LABEL=DATA\DOCS` – a volume by its label;
-//! * `D=\SHARED` – a directory on the boot volume;
+//! * `D = "FS1:"` or `D = "FS1:\\DOCS"` – a volume by number (and a directory on it);
+//! * `D = "LABEL=DATA"` or `D = "LABEL=DATA\\DOCS"` – a volume by its label;
+//! * `D = "\\SHARED"` – a directory on the boot volume;
 //!
-//! and with `[UEFI] AutoDrives=TRUE` (the default) the volumes no entry names get the free
-//! letters from D: on, like DOS gave its drives letters.
+//! and with `auto = true` (the default) the volumes no entry names get the free letters from
+//! D: on, like DOS gave its drives letters.
 use crate::efi::{self, DevicePathToText, FileProtocol, LoadedImage, SimpleFileSystem};
-use gvwin::frontend::ini::Ini;
+use gvwin::frontend::settings::Drives;
 use std::path::PathBuf;
 
 pub struct Volume {
@@ -93,8 +93,8 @@ pub fn list() -> Vec<Volume> {
     v
 }
 
-/// The `[Drives]` entries (letter, host path) for PC File Access.
-pub fn drives(ini: &Ini, vols: &[Volume], auto: bool) -> Vec<(char, PathBuf)> {
+/// The `[drives]` entries (letter, host path) for PC File Access.
+pub fn drives(cfg: &Drives, vols: &[Volume]) -> Vec<(char, PathBuf)> {
     let mut out: Vec<(char, PathBuf)> = Vec::new();
     let mut used: Vec<usize> = Vec::new();
     // a volume root, then the rest of the entry as a directory on it
@@ -105,14 +105,8 @@ pub fn drives(ini: &Ini, vols: &[Volume], auto: bool) -> Vec<(char, PathBuf)> {
         }
         p
     };
-    for c in 'A'..='Z' {
-        let Some(v) = ini
-            .get("Drives", &c.to_string())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        else {
-            continue;
-        };
+    for (c, v) in cfg.mapped() {
+        let v = v.as_str();
         let upper = v.to_ascii_uppercase();
         let found = if let Some(rest) = upper.strip_prefix("FS") {
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -148,7 +142,7 @@ pub fn drives(ini: &Ini, vols: &[Volume], auto: bool) -> Vec<(char, PathBuf)> {
             None => out.push((c, PathBuf::from(v))),
         }
     }
-    if auto {
+    if cfg.auto {
         let taken: Vec<char> = out.iter().map(|(c, _)| *c).collect();
         let mut letters = ('D'..='Z').filter(|l| !taken.contains(l));
         for (_, vol) in vols

@@ -9,29 +9,24 @@
 //!   loaded when the network is opened; the interface is put in promiscuous mode because the
 //!   workstation's Ethernet address is its processor ID, not the interface's own address.
 //!
-//! GVWIN.INI `[Network]`: `Network_Type=None|NetHub|PCap` (GVWin's NDIS, ODI and XNS mean
-//! PCap), `NetHubHost`, `NetHubPort`, `Device` (a pcap interface name; default the first
-//! interface that is up and not a loopback).
+//! config.toml `[network]`: `type = "none" | "nethub" | "ethernet"` (pcap, GVWin's NDIS / ODI),
+//! `nethub = "host:port"`, `device` (a pcap interface name; default the first interface that
+//! is up and not a loopback).
 use mesa::agents::NetDevice;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::mpsc;
 
-/// Open the network GVWIN.INI asks for; None for no network.
-pub fn open(ini: &super::ini::Ini) -> Result<Option<Box<dyn NetDevice>>, String> {
-    let kind = ini.get_or("Network", "Network_Type", "None").trim().to_ascii_lowercase();
-    match kind.as_str() {
-        "" | "none" => Ok(None),
-        "nethub" => {
-            let host = ini.get_or("Network", "NetHubHost", "localhost").trim().to_string();
-            let port = ini.get_int("Network", "NetHubPort", 3333) as u16;
+/// Open the network the settings ask for; None for no network.
+pub fn open(net: &super::settings::Network) -> Result<Option<Box<dyn NetDevice>>, String> {
+    use super::settings::NetworkType;
+    match net.kind {
+        NetworkType::None => Ok(None),
+        NetworkType::NetHub => {
+            let (host, port) = net.nethub_address()?;
             Ok(Some(Box::new(NetHub::connect(&host, port)?)))
         }
-        "pcap" | "ndis" | "odi" | "xns" => {
-            let dev = ini.get("Network", "Device").map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
-            Ok(Some(Box::new(Pcap::open(dev.as_deref())?)))
-        }
-        other => Err(format!("[Network] Network_Type={other}: not None, NetHub or PCap")),
+        NetworkType::Ethernet => Ok(Some(Box::new(Pcap::open(super::settings::nonempty(&net.device))?))),
     }
 }
 
@@ -153,7 +148,7 @@ impl Pcap {
                         p = d.next;
                     }
                     freealldevs(all);
-                    found.ok_or("pcap: no network interface is up (set [Network] Device=)")?
+                    found.ok_or("pcap: no network interface is up (set network.device in config.toml)")?
                 }
             };
             let cname = std::ffi::CString::new(name.clone()).map_err(|e| e.to_string())?;

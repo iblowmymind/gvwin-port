@@ -31,7 +31,7 @@ pub use devices::{Inputs, Policy};
 mod devices {
     use super::{firmware, ps2, usb, Event};
 
-    /// Which kinds of device to use (GVWIN.INI `[UEFI] Input`).
+    /// Which kinds of device to use (config.toml `uefi.input`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Policy {
         /// USB and PS/2 directly, the firmware console for what they do not cover

@@ -234,7 +234,7 @@ jobs:
           fi
           # the backticks are Markdown, not command substitution
           # shellcheck disable=SC2016
-          notes=$(printf '## Packages\n\n- Linux x86_64: `gvwin-%s-x86_64.AppImage`\n- macOS (Apple silicon and Intel): `gvwin-%s-macos-universal.tar.gz`\n- Windows x86_64: `gvwin-%s-windows-x86_64.exe`\n- Bare-metal x86_64 UEFI PCs: `gvwin-%s-bm-x86_64-uefi.zip` (see its README.txt)\n\n## Changes %s\n\n%s\n' "$VERSION" "$VERSION" "$VERSION" "$VERSION" "$since" "${changes:-- (none)}")
+          notes=$(printf '## Packages\n\n- Linux x86_64: `gvwin-%s-x86_64.AppImage`\n- macOS (Apple silicon and Intel): `gvwin-%s-macos-universal.tar.gz`\n- Windows x86_64: `gvwin-%s-windows-x86_64.exe`\n- Bare-metal (x86_64 UEFI PC): `gvwin-%s-bm-x86_64-uefi.zip` (see its README.txt)\n\n## Changes %s\n\n%s\n' "$VERSION" "$VERSION" "$VERSION" "$VERSION" "$since" "${changes:-- (none)}")
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             # a re-run: replace the files
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber

@@ -8,24 +8,24 @@ port's agent (`mesa::agents::NetworkAgent`) does the same with one of two host n
 * **NetHub**: Dodo's virtual Ethernet (github.com/devhawala/dodo). GlobalView connects to the
   hub over TCP; every machine attached to it sees the frames: Dodo XNS servers, Darkstar,
   Dwarf, other GlobalViews. Works the same on Windows, macOS and Linux, with no privileges.
-* **PCap**: a real network interface through Npcap (Windows) or libpcap (Linux, macOS), for real
+* **Ethernet** (`type = "ethernet"`): a real network interface through Npcap (Windows) or
+  libpcap (Linux, macOS), or the network card's own UEFI driver on bare metal, for real
   Xerox machines or XNS servers on the LAN. The interface is opened in promiscuous mode
   because the workstation's Ethernet address is its processor ID, not the interface's address,
   and capturing needs administrator rights (Linux: root or `cap_net_raw,cap_net_admin`;
   macOS: access to /dev/bpf*). Npcap is installed from npcap.com.
 
-## GVWIN.INI
+## config.toml
 
-```ini
-[Network]
-Network_Type=NetHub        ; None (default), NetHub or PCap (GVWin's NDIS, ODI and XNS mean PCap)
-NetHubHost=localhost       ; NetHub
-NetHubPort=3333
-Device=eth0                ; PCap: the interface (default: the first one that is up, not loopback);
-                           ; on Windows a name like \Device\NPF_{...}
+```toml
+[network]
+type = "nethub"            # "none" (default), "nethub" or "ethernet" (pcap; GVWin's NDIS / ODI)
+nethub = "localhost:3333"  # nethub: host:port
+device = "eth0"            # ethernet: the interface (default: the first one that is up, not
+                           # loopback); on Windows a name like \Device\NPF_{...}
 
-[Processor]
-ID=1000FF123476            ; the workstation's Ethernet address: unique on the network
+[machine]
+processor_id = "1000FF123476"   # the workstation's Ethernet address: unique on the network
 ```
 
 A network that cannot be opened is reported on the terminal and GlobalView runs without one.
@@ -46,6 +46,11 @@ java -cp dodoserver-and-nethub.jar dev.hawala.hub.NetHub &
 java -cp dodoserver-and-nethub.jar dev.hawala.xns.DodoServer &
 ```
 With Dodo's sample configuration (domain `dev:hawala`, user `guest`, password `guest`) and the
-INI above, GlobalView finds the Clearinghouse while booting, and logging on as guest with
+settings above, GlobalView finds the Clearinghouse while booting, and logging on as guest with
 domain `dev` and organization `hawala` authenticates against Dodo and looks up the home file
 service fs1.
+
+On bare metal NetHub goes over the program's own small TCP/IP stack, with an address from DHCP
+or `network.address`, and `nethub` must name the hub by IPv4 address (in QEMU's user network
+the host is `10.0.2.2`). Tested that way with Dodo: logging on as `guest:dev:hawala` created a
+workspace on fs1. See [Bare metal](baremetal.md).

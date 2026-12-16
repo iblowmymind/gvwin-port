@@ -1,4 +1,4 @@
-//! Packaged builds: the GVWin installation (disk, GVWIN.INI, germ, keyboard and help files)
+//! Packaged builds: the GVWin installation (disk, settings, germ, keyboard and help files)
 //! travels inside the application as one xz-compressed tar archive, and runs from a per-user
 //! data directory (see docs/packaging.md):
 //!
@@ -7,10 +7,10 @@
 //! - elsewhere: `$XDG_DATA_HOME/gvwin-port` (default `~/.local/share/gvwin-port`)
 //!
 //! (`GVWIN_DATA_DIR` names another directory.) When gvwin starts without `--dir` and finds the
-//! archive, it uses that directory as its GVWin directory. If GVWIN.INI or the disk it names is
+//! archive, it uses that directory as its GVWin directory. If config.toml or the disk it names is
 //! missing there, the archive is unpacked into it first; files already there are kept, so
-//! GVWIN.INI, once created, stays the user's. Everything GlobalView writes (the disk, OUTLOAD,
-//! SPOOL, GVWIN.INI) is in that directory.
+//! config.toml, once created, stays the user's. Everything GlobalView writes (the disk, OUTLOAD,
+//! SPOOL, config.toml) is in that directory.
 //!
 //! The archive is found next to the program: `../Resources/` (macOS app bundle),
 //! `../share/gvwin-port/` (AppImage), the program's own directory, or appended to the
@@ -96,20 +96,15 @@ pub fn find_payload() -> Option<Payload> {
     appended(&exe)
 }
 
-/// True when `dir` holds a GVWin installation: GVWIN.INI and the disk it names.
+/// True when `dir` holds a GVWin installation: settings (config.toml, or an older GVWIN.INI)
+/// and the disk they name.
 pub fn installed(dir: &Path) -> bool {
     disk_path(dir).is_some()
 }
 
-/// The disk GVWIN.INI names, if it exists.
+/// The disk the settings name, if it exists.
 fn disk_path(dir: &Path) -> Option<PathBuf> {
-    let ini = super::ini::Ini::load(&dir.join("GVWIN.INI")).ok()?;
-    let disk = ini.get_or("Disk", "DiskPath", "GVWIN001.DSK").trim().to_string();
-    let p = Path::new(&disk);
-    if p.is_absolute() && !disk.contains('\\') && p.is_file() {
-        return Some(p.to_path_buf());
-    }
-    find_ci(dir, disk.rsplit(['\\', '/']).next().unwrap_or(""))
+    super::settings::installed_disk(dir)
 }
 
 /// `name` in `dir`, matching regardless of case (DOS names).
@@ -170,7 +165,7 @@ pub fn prepare(args: &[String]) -> Option<Result<PathBuf, String>> {
             return Some(Err(e));
         }
         if !installed(&dir) {
-            return Some(Err(format!("{}: the packaged GlobalView has no GVWIN.INI or disk", dir.display())));
+            return Some(Err(format!("{}: the packaged GlobalView has no config.toml or disk", dir.display())));
         }
         // as GVWin Setup did for the time zone chosen at installation: the host's
         if let (Some(tp), Some(disk)) = (crate::hosttz::host(), disk_path(&dir)) {
@@ -207,7 +202,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("gvwin-userdata-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let dir = tmp.join("data");
-        let xz = archive(&[("GVWIN.INI", b"[Disk]\nDiskPath=GVWIN001.DSK\n"), ("GVWIN001.DSK", b"disk"), ("FONTS/A.TTF", b"font")]);
+        let xz = archive(&[("config.toml", b"[machine]\ndisk = \"GVWIN001.DSK\"\n"), ("GVWIN001.DSK", b"disk"), ("FONTS/A.TTF", b"font")]);
         // appended to a "program"
         let exe = tmp.join("prog");
         std::fs::create_dir_all(&tmp).unwrap();
@@ -223,14 +218,14 @@ mod tests {
         assert_eq!(unpack(&p, &dir).unwrap(), 3);
         assert!(installed(&dir));
         assert_eq!(std::fs::read(dir.join("FONTS/A.TTF")).unwrap(), b"font");
-        // the user's GVWIN.INI stays; a missing disk comes back
-        std::fs::write(dir.join("GVWIN.INI"), "[Disk]\nDiskPath=GVWIN001.DSK\n[Print]\nPaper=A4\n").unwrap();
+        // the user's config.toml stays; a missing disk comes back
+        std::fs::write(dir.join("config.toml"), "[machine]\ndisk = \"GVWIN001.DSK\"\n[print]\npaper = \"A4\"\n").unwrap();
         std::fs::remove_file(dir.join("GVWIN001.DSK")).unwrap();
         assert!(!installed(&dir));
         assert_eq!(unpack(&p, &dir).unwrap(), 1);
-        assert!(std::fs::read_to_string(dir.join("GVWIN.INI")).unwrap().contains("A4"));
+        assert!(std::fs::read_to_string(dir.join("config.toml")).unwrap().contains("A4"));
         assert_eq!(std::fs::read(dir.join("GVWIN001.DSK")).unwrap(), b"disk");
-        assert!(appended(&dir.join("GVWIN.INI")).is_none());
+        assert!(appended(&dir.join("config.toml")).is_none());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -3,7 +3,7 @@
 `crates/gvwin-uefi` builds GVWin as a UEFI application. It needs no operating system: the
 firmware loads it from the EFI system partition (ESP), it reads the GlobalView files from that
 FAT32 partition, keeps the virtual disk there, and runs GlobalView full screen in byte colour
-(256-entry colour table, `[Display] Mode=2`), the way GVWMAIN ran it inside Windows.
+(256-entry colour table), the way GVWMAIN ran it inside Windows.
 
 It uses the firmware's boot services throughout (it never calls ExitBootServices): the FAT
 driver for files, the Graphics Output Protocol for the screen, the USB stack for USB devices,
@@ -23,9 +23,8 @@ make-esp.sh, make-esp.ps1, tools/gvesp-*   making a bootable disk image
 Copy `EFI` and `gvwin-data.tar.xz` to the root of an ESP (or any FAT32 partition or USB stick)
 and boot it: when there is no installation in `\GVWIN` yet, the program unpacks the archive
 there first, as the desktop packages unpack it into the user's data directory. The virtual
-disk is written as a GVWDSK container (only blocks with data take space), and GVWIN.INI's
-`[Window] WorkspaceWidth` / `WorkspaceHeight` are cleared so that the workspace fills the
-screen. Allow about 150 MB of free space. Files already in `\GVWIN` are kept.
+disk is written as a GVWDSK container (only blocks with data take space), and `display.width` / `height` are
+left unset in config.toml so that the workspace fills the screen. Allow about 150 MB of free space. Files already in `\GVWIN` are kept.
 
 Or make a disk image to write to a whole USB stick or disk, of any size (the partition fills
 it): `./make-esp.sh gvwin-esp.img 4096` (Linux, macOS) or `make-esp.ps1 -Image gvwin-esp.img
@@ -36,7 +35,7 @@ it): `./make-esp.sh gvwin-esp.img 4096` (Linux, macOS) or `make-esp.ps1 -Image g
 ```sh
 scripts/build-uefi.sh                                    # target/x86_64-unknown-uefi/release/gvwin-uefi.efi
 scripts/build-uefi.sh gvwin-2.2                          # + target/gvwin-esp.img from that GVWin directory
-scripts/build-uefi.sh gvwin-2.2 out.img --set Window.WorkspaceWidth= --set Window.WorkspaceHeight=
+scripts/build-uefi.sh gvwin-2.2 out.img --set display.width= --set display.height= --set network.type=nethub
 ```
 
 A nightly toolchain with the `rust-src` component is needed (std is built for the
@@ -47,7 +46,7 @@ A nightly toolchain with the `rust-src` component is needed (std is built for th
 
 ```
 \EFI\BOOT\BOOTX64.EFI     gvwin-uefi.efi (the removable-media boot path)
-\GVWIN\GVWIN.INI          configuration (as GVWin's; [UEFI] below)
+\GVWIN\config.toml        the settings (docs/configuration.md)
 \GVWIN\GVWIN.GRM          the germ
 \GVWIN\KEYBD.DAT          the keyboard table
 \GVWIN\GVWIN001.DSK       the virtual disk ([Disk] DiskPath)
@@ -57,8 +56,8 @@ A nightly toolchain with the `rust-src` component is needed (std is built for th
 (plus the `W4W*.DLL` filters, the help files and `FONTS`). `gvesp` options: `--add PATH`
 (a file or folder at the root of the partition; with only `--add`s, as make-esp does, no
 GVWin directory is needed), `--size MB` (the whole image), `--free MB` (space left on the
-partition without `--size`, default 64), `--all` (copy the whole GVWin directory), `--ini
-FILE`, `--set Section.Key=Value` (an empty value unsets), `--dynamic` (store the virtual disk
+partition without `--size`, default 64), `--all` (copy the whole GVWin directory), `--config
+FILE` (the settings to use), `--set section.key=value` (an empty value restores the default), `--dynamic` (store the virtual disk
 as a GVWDSK container holding only written blocks), `--no-gpt` (a bare FAT32 volume).
 
 Write the image to a USB stick (`dd if=target/gvwin-esp.img of=/dev/sdX bs=4M`) and boot it
@@ -82,12 +81,12 @@ The script finds OVMF where QEMU, Homebrew or the Linux distributions install it
 ## Screen
 
 The workspace is the screen's size, as GVWin's default was ("the size of the primary physical
-display"). `[Window] WorkspaceWidth` / `WorkspaceHeight` ask for another size: the graphics
+display"). `display.width` / `height` ask for another size: the graphics
 mode that fits it best (exactly, else the smallest larger one) is chosen and the workspace is
-centred. `[Display] Scale=n` enlarges every pixel n times (high-resolution screens).
-`[Display] Scale=auto` picks 2 on 4K screens (at least about 1600x900 of workspace per
-step). `[UEFI] Screen=WxH` picks the graphics mode directly; the log lists the modes the
-firmware offers (`gop: modes ...`). For example `Screen=3840x2160` with `Scale=2` gives a
+centred. `display.scale = n` enlarges every pixel n times (high-resolution screens);
+`scale = "auto"` picks 2 on 4K screens (at least about 1600x900 of workspace per
+step). `uefi.screen = "WxH"` picks the graphics mode directly; the log lists the modes the
+firmware offers (`gop: modes ...`). For example `screen = "3840x2160"` with `scale = 2` gives a
 1920x1080 workspace with every pixel doubled. Only display rows that changed are converted,
 about 30 times a second, and only changed pixels are written to the screen; the pointer is
 redrawn at up to 60 frames a second, independently of the display refresh. The pointer is Pilot's cursor, or the maintenance-panel code while BWS starts
@@ -122,8 +121,8 @@ firmware when GVWin ends.
 
 Logging off with Exit (or Exit with Quick Restart, which writes `\GVWIN\OUTLOAD` and resumes
 from it next time) ends the program; the virtual disk is flushed and the machine is switched
-off (`[UEFI] OnExit=Shutdown`), restarted (`Reboot`) or left to the firmware's boot manager
-(`Firmware`). While GlobalView runs the virtual disk is written back to the medium about a
+off (`uefi.on_exit = "shutdown"`), restarted (`"reboot"`) or left to the firmware's boot
+manager (`"firmware"`). While GlobalView runs the virtual disk is written back to the medium about a
 second after it stops writing (the firmware's FAT driver caches writes until then).
 
 ## Other services
@@ -131,21 +130,21 @@ second after it stops writing (the firmware's FAT driver caches writes until the
 * PC File Access: drive C: is the root of the volume GVWin started from (the ESP). The
   other FAT volumes the firmware can read (partitions, other disks, USB sticks) are numbered
   `FS0:` (the boot volume), `FS1:`, ... as the log lists them (`volume FS1: "LABEL" ...`).
-  `[Drives]` maps letters: `D=FS1:` or `D=FS1:\DOCS` (a volume by number), `D=LABEL=DATA` or
-  `D=LABEL=DATA\DOCS` (by volume label), `D=\SHARED` (a directory on the boot volume). With
-  `[UEFI] AutoDrives=TRUE` (the default) volumes no entry names get the free letters from D:.
-* LaserJet printing: each job is converted to PDF in `\GVWIN\SPOOL` (`[Print] SpoolDir`).
+  `[drives]` maps letters: `D = "FS1:"` or `D = "FS1:\\DOCS"` (a volume by number),
+  `D = "LABEL=DATA"` or `D = "LABEL=DATA\\DOCS"` (by volume label), `D = "\\SHARED"` (a
+  directory on the boot volume). With `auto = true` (the default) the volumes no letter names
+  get the free letters from D:.
+* LaserJet printing: each job is converted to PDF in `\GVWIN\SPOOL` (`print.spool_dir`).
 * Cut & Paste: a clipboard in memory (there is no other program to exchange with).
 * Beeps: the PC speaker.
-* XNS directly on the Ethernet card (`[Network] Network_Type=NDIS`, also `ODI`, `XNS`,
-  `PCap`, `SNP`): the first network interface's Simple Network Protocol carries GlobalView's
+* XNS directly on the Ethernet card (`network.type = "ethernet"`): the first network interface's Simple Network Protocol carries GlobalView's
   frames, as GVWin's NDIS driver did (and the desktop builds' PCap). The interface takes the
   workstation's processor ID as its address when it can, else it receives promiscuously;
-  without `[Processor] ID` the processor ID is the card's own address, as GVWin did.
-* Dodo's NetHub (`[Network] Network_Type=NetHub`, `NetHubHost`, `NetHubPort`): frames go to
+  without `machine.processor_id` the processor ID is the card's own address, as GVWin did.
+* Dodo's NetHub (`network.type = "nethub"`, `nethub = "host:port"`): frames go to
   the hub over TCP, through a small IPv4 stack of the program's own (ARP, DHCP, TCP; many
   firmwares, OVMF among them, have no TCP/IP of their own). The address comes from DHCP, or
-  from `[UEFI] IPAddress`, `SubnetMask` and `Gateway`. `NetHubHost` must be an IPv4 address
+  from `network.address = "a.b.c.d/n"` and `gateway`. The hub's host must be an IPv4 address
   (there is no name lookup; in QEMU's user network the host is `10.0.2.2`).
 * Online help (the Help menu, GVWHELP): the help file opens in the help viewer over the
   workspace, drawn with the Xerox TrueType fonts in `\GVWIN\FONTS`; mouse, arrow keys, Page
@@ -155,20 +154,12 @@ second after it stops writing (the firmware's FAT driver caches writes until the
 * Drag and drop, DDE, the launcher, the tutorial and database access need a host operating
   system and are not offered.
 
-## `[UEFI]` settings
+## Settings
 
-| Key          | Default    | Meaning                                                            |
-|--------------|------------|--------------------------------------------------------------------|
-| `Screen`     | (unset)    | graphics mode `WxH`                                                |
-| `Input`      | `Auto`     | `Firmware`: only the firmware's console input                      |
-| `PS2`        | `Auto`     | `Force`: use the i8042 even if the firmware lists no PS/2 device; `Off` |
-| `MouseSpeed` | `100`      | relative pointer speed in percent                                  |
-| `RtcOffset`  | `0`        | minutes the firmware clock is ahead of UTC (`60` for a CET clock)   |
-| `OnExit`     | `Shutdown` | `Reboot`, `Firmware`                                                |
-| `AutoDrives` | `TRUE`     | give the other FAT volumes PC File Access letters from D:          |
-| `IPAddress`  | (DHCP)     | static IPv4 address for NetHub                                     |
-| `SubnetMask` | `255.255.255.0` | with `IPAddress`                                              |
-| `Gateway`    | (none)     | with `IPAddress`                                                   |
+Bare metal reads the same `config.toml` as the desktop builds (docs/configuration.md); the
+`[uefi]` section is its own: `screen`, `input`, `ps2`, `mouse_speed`, `rtc_offset_minutes`,
+`on_exit`. An ESP set up with an older version (`\GVWIN\GVWIN.INI`) is converted on the next
+boot.
 
 ## Diagnostics
 

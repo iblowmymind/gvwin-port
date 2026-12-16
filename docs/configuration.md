@@ -1,122 +1,184 @@
-# GVWIN.INI configuration
+# config.toml
 
-Edit `GVWIN.INI` in your GVWin data directory **while GlobalView is closed**.
-Use `gvwin --dir PATH` to select a different directory. A build without an
+GVWin's settings are in `config.toml` in the GVWin directory. Edit it **while GlobalView is
+closed**. Use `gvwin --dir PATH` to select a different directory. A build without an
 installation archive uses the current directory unless you pass `--dir`.
 
-| Packaged app | Default data directory |
+| Where | GVWin directory |
 | --- | --- |
-| macOS | `~/Library/Application Support/gvwin-port` |
-| Windows | `%APPDATA%\gvwin-port` |
-| Linux | `$XDG_DATA_HOME/gvwin-port`, or `~/.local/share/gvwin-port` if unset or not absolute |
+| macOS (packaged) | `~/Library/Application Support/gvwin-port` |
+| Windows (packaged) | `%APPDATA%\gvwin-port` |
+| Linux (packaged) | `$XDG_DATA_HOME/gvwin-port`, or `~/.local/share/gvwin-port` if unset or not absolute |
+| Bare metal (UEFI) | `\GVWIN` on the EFI system partition ([Bare metal](baremetal.md)) |
 
-Set `GVWIN_DATA_DIR` to override the packaged app's default. On first launch
-without `--dir`, the app copies the INI and other installation files from its
-data archive. It tries to restore missing files if the INI or its disk is
-missing, but does not overwrite an existing INI. See [Packaging](packaging.md).
-For a source installation, `scripts/build-disk.sh` runs `gvbuild`, which
-creates a missing INI from the original installation template if available
-and sets every supported setting below to its default. If a GVWin directory
-has its germ file but no INI, the runtime creates one with the same complete
-defaults. Legacy settings already present in the installation template are
-kept, but existing INI files are never rewritten except for the window state
-saved on a normal windowed exit.
+`GVWIN_DATA_DIR` overrides the packaged apps' default. On the first launch the packaged apps
+unpack the installation, `config.toml` included, from their data archive; an existing
+`config.toml` is never overwritten ([Packaging](packaging.md)). `scripts/build-disk.sh`
+(through `gvbuild`) writes a `config.toml` with the defaults, and so does gvwin when its
+directory has none.
 
-## Syntax
+gvwin never changes `config.toml` itself. Where the window goes and how large it is are left to
+the host's window manager.
 
-Use plain text with `[Section]` headers and one `Key=Value` per line.
-Section and key names are case-insensitive; the last duplicate wins when
-reading. Surrounding spaces are ignored. A line beginning with `;` is a
-comment, and a space before `;` starts an inline comment. Do not quote path
-values; quotes would become part of the value. Booleans accept `TRUE`,
-`YES`, `ON`, `1` or `FALSE`, `NO`, `OFF`, `0` (case-insensitive).
-Integers are decimal unless stated otherwise. Unknown keys have no effect.
+## Syntax and errors
 
-The defaults below apply when a key is absent; your installed file may
-already set a value. Unrecognized booleans and malformed integers use their
-defaults, except for the memory settings below. Corresponding command-line
-options take precedence.
+The file is [TOML](https://toml.io): `[section]` headers, then `key = value` lines. Text is in
+quotes (`"A4"`; in a path, `\\` is one backslash, or use single quotes: `'C:\GVWIN'`),
+numbers and `true` / `false` are not. `#` starts a comment. Every key is optional: a missing
+key, or a missing file, means the default below.
 
-## Memory, media, and display
+A value of the wrong type or an unknown choice (`memory_mb = "lots"`, `type = "pigeon"`) stops
+gvwin with the file name and the line. A key gvwin does not know is only reported as a warning
+(on the terminal, or in `GVWIN.LOG` on bare metal), so a file written for a newer version
+still works. The command-line options (`--size`, `--disk`, `--mono`, `--scale`,
+`--fullscreen`, `--floppy`, `/s=`, ...) override the file.
 
-| Section | Key | Type and allowed values | Default and effect |
-| --- | --- | --- | --- |
-| `[GVWin]` | `nRealPages` | Decimal digits (use 256–65536), or `-1` for the default | `32768` (16 MiB). Guest RAM in 512-byte pages. The effective range is 256–65536 pages, not exceeding virtual memory. |
-| `[GVWin]` | `nVirtualPages` | Decimal digits; at least `32768` | `131072` (64 MiB). Guest virtual memory in 512-byte pages. Values above `4194304` are capped. Invalid memory settings can prevent startup. |
-| `[Disk]` | `DiskPath` | Virtual disk filename or host path | `GVWIN001.DSK`. The disk attached to the guest; overridden by `--disk`. For packaged apps use a filename in the data directory or an existing absolute path written with forward slashes. Old DOS paths fall back to their filename in the data directory. |
-| `[Floppy]` | `Image` | Raw floppy image path; relative to the data directory or absolute | Unset or empty. Mounts the image in guest drive A:; overridden by `--floppy`. Supported sizes in KiB: 160, 180, 320, 360, 720, 1200, 1440, 1680, and 2880. A read-only image is write-protected. |
-| `[Display]` | `Mode` | Integer: `0` monochrome; `-1`, `1`, `2` (or any other nonzero value) 256 colors | `-1`; the installation builder writes `2`. The port does not have a separate 16-color mode. |
-| `[Display]` | `ColorDepth` | Literal `1` for monochrome; any other nonempty value for 256 colors | Unset or empty; uses `Mode`. When nonempty it overrides `Mode`. `--mono` or `--color` overrides both. |
-| `[Display]` | `Scale` | Integer, at least 1 | `1`. Host pixels per guest pixel along each axis; smaller values become 1. Overridden by `--scale`. |
-| `[Window]` | `WorkspaceWidth`, `WorkspaceHeight` | Integers in guest pixels, minimum 64 per axis | `1024` × `768` unless the fallback keys below are set. Sets the emulated workspace, not the host window size. Overridden by `--size WxH`. |
-| `[Window]` | `Width`, `Height` | Same as `WorkspaceWidth` and `WorkspaceHeight` | `1024` and `768`. Fallbacks when the corresponding workspace setting is missing or not an integer. |
-| `[Window]` | `FullScreen` | Boolean | `FALSE`. Starts a borderless, non-resizable window and ignores saved window geometry. `--fullscreen` enables it too. |
-| `[Window]` | `TitleBar` | Boolean | `TRUE`. Set to false for a borderless, non-resizable window even when `FullScreen` is false. |
-| `[Window]` | `Window` | Comma-separated integers: `left,top,width,height,state` | Unset or empty. By default the host places a window sized to the scaled workspace. Saved position is used when not fullscreen (each coordinate is clamped to at least −8). Saved size is used only for a titled, non-fullscreen window if both dimensions are at least 64, and is capped at the scaled workspace size. The `state` field is ignored. |
+## Settings
 
-Keep workspace dimensions within 16-bit range (at most 65535 per axis);
-large workspaces also need more display memory.
+### `[machine]`
 
-On normal windowed exit, gvwin saves `[Window] Window` (with state `0`) and
-`FullScreen`. The latter is saved as true if fullscreen was requested at
-startup or if the guest window-control state is maximized.
-
-## Networking and host file access
-
-| Section | Key | Type and allowed values | Default and effect |
-| --- | --- | --- | --- |
-| `[Network]` | `Network_Type` | `None` (or empty), `NetHub`, or `PCap`; legacy `NDIS`, `ODI`, and `XNS` are aliases for `PCap` | `None`. Chooses the guest Ethernet backend. An unknown type or an unavailable backend leaves it offline. See [Networking](network.md). |
-| `[Network]` | `NetHubHost` | Hostname or IP address | `localhost`. Address of the NetHub server when using `NetHub`. |
-| `[Network]` | `NetHubPort` | TCP port number, 1–65535 | `3333`. Port of the NetHub server. |
-| `[Network]` | `Device` | PCap/Npcap interface name | Unset or empty: selects the first interface that is up and not loopback. Used only with `PCap` or its aliases. |
-| `[Processor]` | `ID` | 48-bit hexadecimal ID, normally 12 digits; non-hex separators are ignored | `0200AA001234` if missing or unparseable. The guest's processor ID and Ethernet address; give each workstation on a shared network a unique ID. |
-| `[Drives]` | `A`–`Z` | One drive letter per key, without the colon; value is a host directory (prefer an absolute path) | On macOS/Linux, an unset or empty `C` defaults to your home directory and an unset or empty `Z` to `/`; other drives start unmapped. Used to translate DOS paths in host file services. Windows uses native paths instead. Mapping `A` is separate from mounting a floppy image. |
-| `[DragDrop]` | `DefaultPath` | DOS directory path on a mapped or native drive | Unset or empty: uses the host's Desktop as a DOS path, if available. Destination for files dragged out of GlobalView; if no destination is available, dragging out is refused. |
-| `[AddPackage]` | `Path` | DOS directory path on a mapped or native drive | `A:\`. Where the installer service looks for relative package filenames during normal operation. GV Admin and stream boot use the GVWin data directory instead (falling back to `C:\` if it has no DOS mapping). |
-
-Network type names are case-insensitive.
-
-## Printing and help
-
-| Section | Key | Type and allowed values | Default and effect |
-| --- | --- | --- | --- |
-| `[Print]` | `Mode` | `dialog` or empty; `file`, `fileonly`, or `none`; `direct` or `default`; printer name or `printer:NAME` | `dialog`. All LaserJet jobs are saved as PDFs. `dialog` hands the PDF to the host print UI; `file` and its aliases only save it; `direct` and `default` submit it to the host default printer. A name selects a particular printer. Mode words are case-insensitive; use lowercase for the `printer:` prefix. |
-| `[Print]` | `SpoolDir` | Host directory path | Unset or empty: `SPOOL` inside the GVWin data directory. Custom relative paths are relative to the process's working directory; use an absolute path to avoid ambiguity. |
-| `[Print]` | `Paper` | `Letter`, `Legal`, `A4`, `A5`, `A3`, or `Executive` (case-insensitive) | `Letter` if unset or unknown. Default paper for LaserJet jobs that do not specify a size. |
-| `[Help]` | `HelpFile` | WinHelp `.hlp` filename or host path | `gvwin.hlp`. Main help and context topics. A local filename is looked up case-insensitively in the data directory if needed. |
-| `[Help]` | `HelpSystemMessageFile` | WinHelp `.hlp` filename or host path | `gvsysmsg.hlp`. System-message reference, found the same way as the main help file. |
-| `[Tutorial]` | `TutorialCmdLine` | Host executable followed by optional whitespace-separated arguments | Unset or empty: no tutorial launcher. Runs when the guest requests the Quick Tour. No shell, quoting, or Windows-program emulation is provided; the executable must run on the host. |
-
-## Legacy settings the port does not use
-
-Original installation files can contain the following settings. They have
-no runtime effect in the port and can be left in place.
-
-| Section | Ignored keys | What to use instead |
+| Key | Default | Meaning |
 | --- | --- | --- |
-| `[Floppy]` | `BootDrive` | Use `Image` to mount a floppy. Booting from a floppy is not supported. |
-| `[PSPrint]` | `Banner` | The PostScript companion is not supported; configure LaserJet printing under `[Print]`. |
-| `[TimeZone]` | `TimeZoneTable`, `TimeZoneIndex` | The packaged installer sets the disk's time zone from the host. Use `gvdisk timezone DISK host\|TZ` to change it later. |
-| `[AutoRun]` | All `CommandLine*` keys, including `CommandLineHlp`, `CommandLinePcFilAcc`, `CommandLineDragDrop`, `CommandLineCut&Paste`, `CommandLinePSL`, `CommandLineMSL`, `CommandLineWWC`, `CommandLineLinkToVisualRecall`, `CommandLineGDIPrint`, `CommandLineLauncher`, and `CommandLineDatabaseAccess` | The port uses built-in host services in place of the original companion programs where supported. |
-| `[PCPC]` | Registration codes, including `WORKSPLS`, `INTSUPP`, and `FNTSUPP` | Not read by the runtime. |
-| `[GVWin]` | `Path` (legacy installation path) | Select the data directory with `--dir` or `GVWIN_DATA_DIR` as described above. |
+| `disk` | `"GVWIN001.DSK"` | The virtual disk: a file in the GVWin directory, or a path. `--disk` overrides it. |
+| `memory_mb` | `16` | Real memory, 1–32 MB. 1 MB = 2048 of GVWin's 512-byte pages (`nRealPages`). With less than 16 MB, processing printer fonts can deadlock Pilot's paging ([Architecture](architecture.md)). |
+| `virtual_memory_mb` | `64` | Virtual memory, 16–2048 MB (`nVirtualPages`). |
+| `processor_id` | `"0200AA001234"` | The 48-bit processor ID: the workstation's XNS host and Ethernet address, 12 hex digits. Give every workstation on a network its own. On bare metal with the Ethernet network and no ID, the card's own address is used, as GVWin did. |
+
+### `[display]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `color` | `true` | 256 colours; `false` is monochrome. `--color` / `--mono` override it. (GVWin's 16-colour mode is shown in 256 colours.) |
+| `width`, `height` | 1024 × 768 on the desktop, the screen's size on bare metal | The workspace in pixels (64–8192 each; GVWin's limit was 1280 × 1024). `--size WxH` overrides it. |
+| `scale` | `1` | Host pixels per workspace pixel, a whole number 1–16 (`--scale`), or `"auto"`: on bare metal 2 on 4K screens, 1 in a window. |
+
+### `[window]` (desktop)
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `fullscreen` | `false` | Start in the host's full screen mode (on macOS its own full screen space), as GlobalView's "Workspace in full screen" does. `--fullscreen` too. |
+
+### `[floppy]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `image` | unset | A raw diskette image for drive A:, in the GVWin directory or a path (`--floppy`). Sizes: 160, 180, 320, 360, 720, 1200, 1440, 1680 and 2880 KB. A read-only file is a write-protected diskette. |
+
+### `[network]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `type` | `"none"` | `"none"`; `"nethub"`: Dodo's NetHub over TCP; `"ethernet"`: XNS frames directly on an Ethernet interface (pcap / Npcap on the desktop, the card's UEFI driver on bare metal), as GVWin's NDIS / ODI drivers did. See [Networking](network.md). A network that cannot be opened is reported and GlobalView runs without one. |
+| `nethub` | `"localhost:3333"` | The hub, `"host:port"`. On bare metal the host must be an IPv4 address (QEMU's user network: `"10.0.2.2:3333"`). |
+| `device` | unset | Desktop, `ethernet`: the pcap interface (default: the first that is up and not a loopback; on Windows a name like `\Device\NPF_{...}`). |
+| `address` | unset (DHCP) | Bare metal, `nethub`: a static IPv4 address with its prefix length, `"192.168.1.50/24"`. |
+| `gateway` | unset | Bare metal, with `address`: the router. |
+
+### `[drives]` (PC File Access)
+
+DOS drive letters for PC File Access and the other PC services, one key per letter:
+
+```toml
+[drives]
+C = "/home/me"            # desktop: a host directory
+D = 'C:\Data'             # Windows uses DOS paths as they are, so this is rarely needed there
+```
+
+On macOS and Linux an unset `C` is your home directory and an unset `Z` is `/`; the other
+letters are unmapped. On bare metal C: is the EFI system partition, and a letter can name a
+FAT volume: `"FS1:"` or `"FS1:\\DOCS"` (by number, as GVWIN.LOG lists them), `"LABEL=DATA"`
+or `"LABEL=DATA\\DOCS"` (by label), or `"\\SHARED"` (a directory on the ESP).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `auto` | `true` | Bare metal: the FAT volumes no letter names get the free letters from D: on. |
+
+### `[files]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `drop_dir` | the host's Desktop | Where icons dragged out of GlobalView go, a DOS path on a mapped drive (DRAGDROP's DefaultPath). Without one, dragging out is refused. |
+| `package_dir` | `"A:\\"` | Where the install agent looks for packages (GVWin's Add Package path). GV Admin and the stream boot use the GVWin directory. |
+
+### `[print]` (LaserJet desktop printing)
+
+Every LaserJet job becomes a PDF in the spool directory.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `"dialog"` | `"dialog"`: hand the PDF to the host's print dialog; `"direct"`: print it on the default printer (or `printer`); `"file"`: only keep the PDF. Bare metal always keeps the PDF only. |
+| `printer` | unset | With `"direct"`: the host printer to use. |
+| `paper` | `"Letter"` | `Letter`, `Legal`, `A4`, `A5`, `A3` or `Executive`: the paper for jobs that do not name one (GlobalView formats for the size on its print sheet but sends none). |
+| `spool_dir` | `SPOOL` in the GVWin directory | Where the PDFs go. |
+
+### `[help]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `tutorial` | unset | The command line run for the GlobalView Quick Tour (GVWin's ToolBook tutorial): a host program and its arguments, without shell quoting. The help files themselves (`GVWIN.HLP`, `GVSYSMSG.HLP`) are always those in the GVWin directory. |
+
+### `[uefi]` (bare metal)
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `screen` | the firmware's mode | The graphics mode, `"1920x1080"`; GVWIN.LOG lists the modes there are. |
+| `input` | `"auto"` | `"auto"`: USB and PS/2 keyboards and mice directly, the firmware's console otherwise; `"firmware"`: the firmware's console only. |
+| `ps2` | `"auto"` | `"auto"`: the PS/2 controller when the firmware lists a PS/2 device; `"force"`; `"off"`. |
+| `mouse_speed` | `100` | Relative pointer speed in percent, 10–1000. |
+| `rtc_offset_minutes` | `0` | Minutes the PC's clock is ahead of UTC (`60` for a clock on Central European Time). |
+| `on_exit` | `"shutdown"` | When GlobalView ends: `"shutdown"`, `"reboot"`, or `"firmware"` (back to the boot manager or shell). |
 
 ## Example
 
-```ini
-[Disk]
-DiskPath=GVWIN001.DSK
+```toml
+[machine]
+memory_mb = 32
 
-[Window]
-WorkspaceWidth=1280
-WorkspaceHeight=900
-FullScreen=FALSE
+[display]
+width = 1280
+height = 900
+scale = 2
 
-[Display]
-Mode=2
-Scale=1
+[network]
+type = "nethub"
+nethub = "192.168.1.10:3333"
 
-[Print]
-Mode=file
-Paper=A4
+[drives]
+C = "/Users/me/GlobalView files"
+
+[print]
+mode = "file"
+paper = "A4"
 ```
+
+## From GVWIN.INI
+
+Earlier versions used Setup's `GVWIN.INI`. When the GVWin directory has a `GVWIN.INI` but no
+`config.toml`, gvwin writes `config.toml` from it once and leaves `GVWIN.INI` as it was (it is
+not read again).
+
+| GVWIN.INI | config.toml |
+| --- | --- |
+| `[GVWin] nRealPages`, `nVirtualPages` | `machine.memory_mb`, `virtual_memory_mb` (2048 pages per MB) |
+| `[Disk] DiskPath` | `machine.disk` (a DOS path like `C:\GVWIN001.DSK` becomes the file name) |
+| `[Processor] ID` | `machine.processor_id` |
+| `[Display] Mode`, `ColorDepth` | `display.color` (Mode 0 or ColorDepth 1: `false`) |
+| `[Window] WorkspaceWidth`, `WorkspaceHeight` (or `Width`, `Height`) | `display.width`, `height` |
+| `[Display] Scale` | `display.scale` |
+| `[Window] FullScreen` | `window.fullscreen` |
+| `[Window] TitleBar`, `Window` | dropped: the host's window manager decides |
+| `[Floppy] Image` | `floppy.image` |
+| `[Network] Network_Type` | `network.type`: `NetHub` → `"nethub"`; `PCap`, `NDIS`, `ODI`, `XNS`, `SNP` → `"ethernet"` |
+| `[Network] NetHubHost`, `NetHubPort` | `network.nethub = "host:port"` |
+| `[Network] Device` | `network.device` |
+| `[UEFI] IPAddress`, `SubnetMask`, `Gateway` | `network.address = "a.b.c.d/n"`, `network.gateway` |
+| `[Drives] A`–`Z` | `drives.A`–`Z` |
+| `[UEFI] AutoDrives` | `drives.auto` |
+| `[DragDrop] DefaultPath` | `files.drop_dir` |
+| `[AddPackage] Path` | `files.package_dir` |
+| `[Print] Mode` | `print.mode`; `printer:NAME` or a printer name → `mode = "direct"`, `printer = "NAME"` |
+| `[Print] Paper`, `SpoolDir` | `print.paper`, `spool_dir` |
+| `[Tutorial] TutorialCmdLine` | `help.tutorial` |
+| `[Help] HelpFile`, `HelpSystemMessageFile` | dropped: the bundled help files are used |
+| `[UEFI] Screen`, `Input`, `PS2`, `MouseSpeed`, `RtcOffset`, `OnExit` | `uefi.screen`, `input`, `ps2`, `mouse_speed`, `rtc_offset_minutes`, `on_exit` |
+| `[AutoRun]`, `[PCPC]`, `[PSPrint]`, `[TimeZone]`, `[Floppy] BootDrive`, `[GVWin] Path` | dropped: the port never read them (the disk's time zone is set at installation; `gvdisk timezone DISK host\|TZ` changes it) |

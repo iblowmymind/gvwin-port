@@ -1,6 +1,6 @@
 //! DOS paths (as Pilot's PC services send them, e.g. `C:\GVWIN\README.TXT`) to host paths.
 //! On Windows they are used as they are. Elsewhere each drive letter maps to a host directory:
-//! GVWIN.INI `[Drives]` `C=/home/me` (a port-specific section); by default C: is the user's
+//! config.toml `[drives]` `C = "/home/me"`; by default C: is the user's
 //! home directory, Z: the root of the file system (as in Wine), the other letters unmapped.
 //! On UEFI (bare metal) C: is the root of the volume GVWin was started from (the ESP).
 use std::collections::HashMap;
