@@ -306,6 +306,18 @@ pub enum InputPolicy {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum UsbMode {
+    /// asynchronous input reports, with polling on firmware whose callback path is broken
+    #[default]
+    Auto,
+    /// asynchronous input reports everywhere
+    Async,
+    /// synchronous interrupt-transfer polling everywhere
+    Poll,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Ps2 {
     #[default]
     Auto,
@@ -329,6 +341,7 @@ pub struct Uefi {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screen: Option<String>,
     pub input: InputPolicy,
+    pub usb: UsbMode,
     pub ps2: Ps2,
     pub mouse_speed: u32,
     pub rtc_offset_minutes: i64,
@@ -340,6 +353,7 @@ impl Default for Uefi {
         Uefi {
             screen: None,
             input: InputPolicy::Auto,
+            usb: UsbMode::Auto,
             ps2: Ps2::Auto,
             mouse_speed: 100,
             rtc_offset_minutes: 0,
@@ -376,6 +390,7 @@ const KNOWN: &[(&str, &[&str])] = &[
         &[
             "screen",
             "input",
+            "usb",
             "ps2",
             "mouse_speed",
             "rtc_offset_minutes",
@@ -578,6 +593,12 @@ pub fn render(s: &Settings) -> String {
         InputPolicy::Firmware => "firmware",
     };
     o.entry(&format!("input = {}", q(input)), "\"auto\", \"firmware\" (the firmware's console only)");
+    let usb = match u.usb {
+        UsbMode::Auto => "auto",
+        UsbMode::Async => "async",
+        UsbMode::Poll => "poll",
+    };
+    o.entry(&format!("usb = {}", q(usb)), "\"auto\", \"async\", \"poll\" (synchronous transfers)");
     let ps2 = match u.ps2 {
         Ps2::Auto => "auto",
         Ps2::Force => "force",

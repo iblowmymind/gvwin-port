@@ -7,7 +7,7 @@
 use crate::dialog::Dialog;
 use crate::efi;
 use crate::font::Font;
-use crate::input::{Event, Inputs, Policy};
+use crate::input::{usb::UsbMode, Event, Inputs, Policy};
 use crate::keymap::{self, sc};
 use crate::screen::{Cursor, Screen};
 use crate::video::{self, Gop};
@@ -202,6 +202,7 @@ fn agents(m: &mut Machine) -> &mut GuamAgents {
 /// config.toml `[uefi]` (bare metal only), as the rest of this file uses it.
 struct Settings {
     input: Policy,
+    usb: UsbMode,
     force_ps2: bool,
     no_ps2: bool,
     mouse_speed: i32,
@@ -212,12 +213,17 @@ struct Settings {
 
 impl Settings {
     fn from(cfg: &Config) -> Settings {
-        use gvwin::frontend::settings::{InputPolicy, OnExit, Ps2};
+        use gvwin::frontend::settings::{InputPolicy, OnExit, Ps2, UsbMode as ConfigUsbMode};
         let u = &cfg.settings.uefi;
         Settings {
             input: match u.input {
                 InputPolicy::Auto => Policy::Auto,
                 InputPolicy::Firmware => Policy::Firmware,
+            },
+            usb: match u.usb {
+                ConfigUsbMode::Auto => UsbMode::Auto,
+                ConfigUsbMode::Async => UsbMode::Async,
+                ConfigUsbMode::Poll => UsbMode::Poll,
             },
             force_ps2: u.ps2 == Ps2::Force,
             no_ps2: u.ps2 == Ps2::Off,
@@ -649,7 +655,7 @@ fn run() -> Result<String, String> {
     } else {
         None
     };
-    let inputs = Inputs::open(settings.input, ps2);
+    let inputs = Inputs::open(settings.input, ps2, settings.usb);
     let inputs = Rc::new(RefCell::new(inputs));
     {
         let i = inputs.clone();

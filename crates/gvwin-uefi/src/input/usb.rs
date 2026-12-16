@@ -1,7 +1,8 @@
 //! USB keyboards and mice in HID boot protocol, read through the firmware's USB I/O protocol:
 //! the firmware's keyboard and mouse drivers are disconnected from the interface and its
-//! interrupt endpoint is polled by the host controller driver, which hands each report to a
-//! callback. The callback runs in the firmware's timer context and only queues the report.
+//! interrupt endpoint is polled by the host controller driver. Reports normally arrive through
+//! the asynchronous-transfer callback; on firmware whose callback path freezes (Insyde) the
+//! endpoint is polled with short synchronous transfers instead.
 use super::decode::{HidKeyboard, HidMouse};
 use super::Event;
 use crate::efi::{self, UsbDeviceRequest, UsbEndpointDescriptor, UsbInterfaceDescriptor, UsbIo};
@@ -10,7 +11,12 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 const SLOTS: usize = 256;
+/// Ample for boot-protocol input reports; the transfer length is a buffer size, not a
+/// report-format assumption (a 64-byte endpoint does not have 64-byte HID reports).
 const REPORT: usize = 16;
+const POLL_TIMEOUT_MS: usize = 1;
+const USB_ERR_NAK: u32 = 0x10;
+const USB_ERR_TIMEOUT: u32 = 0x40;
 
 /// Reports from the callback to the main loop: single producer (the host controller's
 /// periodic timer, which does not nest), single consumer.
@@ -54,6 +60,23 @@ unsafe extern "efiapi" fn on_report(
     efi::SUCCESS
 }
 
+/// How USB interrupt endpoints are read (`uefi.usb`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbMode {
+    /// asynchronous reports, except where their firmware callback path is known to freeze
+    Auto,
+    /// asynchronous reports everywhere (the original behavior)
+    Async,
+    /// short synchronous interrupt transfers everywhere
+    Poll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Active {
+    Async,
+    Poll,
+}
+
 enum Kind {
     Keyboard(HidKeyboard),
     Mouse(HidMouse),
@@ -64,11 +87,21 @@ struct Device {
     io: *mut UsbIo,
     endpoint: u8,
     interface: u8,
+    report_len: usize,
+    error_reported: bool,
+    input_reported: bool,
+    pending: Option<(usize, [u8; REPORT])>,
     kind: Kind,
 }
 
 pub struct Usb {
     devices: Vec<Device>,
+    active: Active,
+    next: usize,
+}
+
+fn no_report(status: efi::Status, usb_status: u32) -> bool {
+    status == efi::TIMEOUT || matches!(usb_status, USB_ERR_TIMEOUT | USB_ERR_NAK)
 }
 
 fn control(
@@ -91,15 +124,21 @@ fn control(
     } else {
         efi::USB_DATA_OUT
     };
+    let ptr = if data.is_empty() {
+        core::ptr::null_mut()
+    } else {
+        data.as_mut_ptr().cast()
+    };
     let mut status = 0u32;
-    // SAFETY: a class request on our own interface; data outlives the synchronous call.
+    // SAFETY: a class request on our own interface; data outlives the synchronous call. A
+    // no-data transfer gets a null data pointer, not an empty slice's dangling pointer.
     let s = unsafe {
         ((*io).control_transfer)(
             io,
             &mut req,
             dir,
             100,
-            data.as_mut_ptr().cast(),
+            ptr,
             data.len(),
             &mut status,
         )
@@ -111,11 +150,27 @@ impl Usb {
     pub fn empty() -> Usb {
         Usb {
             devices: Vec::new(),
+            active: Active::Async,
+            next: 0,
         }
     }
 
     /// Every boot-protocol keyboard and mouse.
-    pub fn open() -> Usb {
+    pub fn open(mode: UsbMode) -> Usb {
+        let vendor = efi::firmware_vendor();
+        let insyde = vendor.to_ascii_lowercase().contains("insyde");
+        let active = match mode {
+            UsbMode::Async => Active::Async,
+            UsbMode::Poll => Active::Poll,
+            UsbMode::Auto if insyde => Active::Poll,
+            UsbMode::Auto => Active::Async,
+        };
+        if active == Active::Poll {
+            eprintln!(
+                "usb: synchronous interrupt polling{}",
+                if insyde { " (Insyde firmware)" } else { "" }
+            );
+        }
         let mut devices = Vec::new();
         for h in efi::handles(&efi::USB_IO_GUID) {
             let Some(io) = efi::protocol::<UsbIo>(h, &efi::USB_IO_GUID) else {
@@ -155,22 +210,49 @@ impl Usb {
             control(io, 0x21, 0x0a, 0, iface, &mut []);
             let index = devices.len();
             let len = (max_packet as usize).clamp(3, REPORT);
-            // SAFETY: the callback stays valid for the program's life; the transfer is
-            // cancelled in close().
-            let s = unsafe {
-                ((*io).async_interrupt_transfer)(
-                    io,
-                    ep,
-                    true,
-                    interval.max(1) as usize,
-                    len,
-                    Some(on_report),
-                    index as *mut c_void,
-                )
-            };
-            if efi::is_error(s) {
-                efi::reconnect(h);
-                continue;
+            let mut pending = None;
+            if active == Active::Poll {
+                let mut data = [0u8; REPORT];
+                let mut actual = len;
+                let mut usb_status = 0u32;
+                // SAFETY: data is a writable len-byte buffer and outlives the synchronous call.
+                let status = unsafe {
+                    ((*io).sync_interrupt_transfer)(
+                        io,
+                        ep,
+                        data.as_mut_ptr().cast(),
+                        &mut actual,
+                        POLL_TIMEOUT_MS,
+                        &mut usb_status,
+                    )
+                };
+                if (efi::is_error(status) || usb_status != 0) && !no_report(status, usb_status) {
+                    eprintln!("usb: endpoint {ep:#x} cannot be polled ({status:#x}/{usb_status:#x})");
+                    efi::reconnect(h);
+                    continue;
+                }
+                if !efi::is_error(status) && usb_status == 0 && actual > 0 {
+                    pending = Some((actual.min(REPORT), data));
+                }
+            }
+            if active == Active::Async {
+                // SAFETY: the callback stays valid for the program's life; the transfer is
+                // cancelled in close().
+                let s = unsafe {
+                    ((*io).async_interrupt_transfer)(
+                        io,
+                        ep,
+                        true,
+                        interval.max(1) as usize,
+                        len,
+                        Some(on_report),
+                        index as *mut c_void,
+                    )
+                };
+                if efi::is_error(s) {
+                    efi::reconnect(h);
+                    continue;
+                }
             }
             let kind = if ifd.interface_protocol == 1 {
                 Kind::Keyboard(HidKeyboard::default())
@@ -178,7 +260,7 @@ impl Usb {
                 Kind::Mouse(HidMouse::default())
             };
             eprintln!(
-                "usb: {} on endpoint {ep:#x}",
+                "usb: {} on endpoint {ep:#x}, max packet {max_packet}, interval {interval}",
                 if ifd.interface_protocol == 1 {
                     "keyboard"
                 } else {
@@ -190,10 +272,18 @@ impl Usb {
                 io,
                 endpoint: ep,
                 interface: ifd.interface_number,
+                report_len: len,
+                error_reported: false,
+                input_reported: false,
+                pending,
                 kind,
             });
         }
-        Usb { devices }
+        Usb {
+            devices,
+            active,
+            next: 0,
+        }
     }
 
     pub fn has_keyboard(&self) -> bool {
@@ -209,6 +299,10 @@ impl Usb {
     }
 
     pub fn poll(&mut self, out: &mut Vec<Event>) {
+        if self.active == Active::Poll {
+            self.poll_sync(out);
+            return;
+        }
         loop {
             let tail = RING.tail.load(Ordering::Relaxed);
             if tail == RING.head.load(Ordering::Acquire) {
@@ -218,11 +312,80 @@ impl Usb {
             // moves on.
             let (dev, n, data) = unsafe { *RING.slots[tail % SLOTS].get() };
             RING.tail.store(tail.wrapping_add(1), Ordering::Release);
-            match self.devices.get_mut(dev).map(|d| &mut d.kind) {
-                Some(Kind::Keyboard(k)) => k.report(&data[..n], out),
-                Some(Kind::Mouse(m)) => m.report(&data[..n], out),
-                None => {}
+            if let Some(d) = self.devices.get_mut(dev) {
+                if !d.input_reported {
+                    let what = if matches!(d.kind, Kind::Keyboard(_)) {
+                        "keyboard"
+                    } else {
+                        "mouse"
+                    };
+                    eprintln!("usb: {what} endpoint {:#x} report, {n} bytes", d.endpoint);
+                    d.input_reported = true;
+                }
+                match &mut d.kind {
+                    Kind::Keyboard(k) => k.report(&data[..n], out),
+                    Kind::Mouse(m) => m.report(&data[..n], out),
+                }
             }
+        }
+    }
+
+    /// Poll one endpoint per main-loop iteration: a synchronous interrupt transfer blocks for
+    /// up to its timeout, so serially polling every endpoint would make the emulator sluggish.
+    fn poll_sync(&mut self, out: &mut Vec<Event>) {
+        if self.devices.is_empty() {
+            return;
+        }
+        let index = self.next % self.devices.len();
+        self.next = (index + 1) % self.devices.len();
+        let d = &mut self.devices[index];
+        if let Some((n, data)) = d.pending.take() {
+            match &mut d.kind {
+                Kind::Keyboard(k) => k.report(&data[..n], out),
+                Kind::Mouse(m) => m.report(&data[..n], out),
+            }
+            return;
+        }
+        let mut data = [0u8; REPORT];
+        let mut len = d.report_len;
+        let mut usb_status = 0u32;
+        // SAFETY: data is a writable report_len-byte buffer and outlives the synchronous call.
+        let status = unsafe {
+            ((*d.io).sync_interrupt_transfer)(
+                d.io,
+                d.endpoint,
+                data.as_mut_ptr().cast(),
+                &mut len,
+                POLL_TIMEOUT_MS,
+                &mut usb_status,
+            )
+        };
+        if efi::is_error(status) || usb_status != 0 {
+            if !no_report(status, usb_status) && !d.error_reported {
+                eprintln!(
+                    "usb: endpoint {:#x} transfer error {status:#x}/{usb_status:#x}",
+                    d.endpoint
+                );
+                d.error_reported = true;
+            }
+            return;
+        }
+        let n = len.min(REPORT);
+        if n == 0 {
+            return;
+        }
+        if !d.input_reported {
+            let what = if matches!(d.kind, Kind::Keyboard(_)) {
+                "keyboard"
+            } else {
+                "mouse"
+            };
+            eprintln!("usb: {what} endpoint {:#x} report, {n} bytes", d.endpoint);
+            d.input_reported = true;
+        }
+        match &mut d.kind {
+            Kind::Keyboard(k) => k.report(&data[..n], out),
+            Kind::Mouse(m) => m.report(&data[..n], out),
         }
     }
 
@@ -242,17 +405,19 @@ impl Usb {
     /// Stop polling and give the devices back to the firmware's drivers.
     pub fn close(&mut self) {
         for d in self.devices.drain(..) {
-            // SAFETY: cancels the transfer started in open().
-            unsafe {
-                ((*d.io).async_interrupt_transfer)(
-                    d.io,
-                    d.endpoint,
-                    false,
-                    0,
-                    0,
-                    None,
-                    core::ptr::null_mut(),
-                );
+            if self.active == Active::Async {
+                // SAFETY: cancels the transfer started in open().
+                unsafe {
+                    ((*d.io).async_interrupt_transfer)(
+                        d.io,
+                        d.endpoint,
+                        false,
+                        0,
+                        0,
+                        None,
+                        core::ptr::null_mut(),
+                    );
+                }
             }
             efi::reconnect(d.handle);
         }

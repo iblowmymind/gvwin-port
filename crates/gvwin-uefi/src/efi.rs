@@ -463,7 +463,14 @@ pub struct UsbIo {
         Option<UsbCallback>,
         *mut c_void,
     ) -> Status,
-    sync_interrupt_transfer: usize,
+    pub sync_interrupt_transfer: unsafe extern "efiapi" fn(
+        *mut UsbIo,
+        u8,
+        *mut c_void,
+        *mut usize,
+        usize,
+        *mut u32,
+    ) -> Status,
     isochronous_transfer: usize,
     async_isochronous_transfer: usize,
     get_device_descriptor: usize,
@@ -644,6 +651,22 @@ pub fn boot_services() -> &'static BootServices {
 pub fn runtime_services() -> &'static RuntimeServices {
     // SAFETY: as above.
     unsafe { &*(*system_table()).runtime_services }
+}
+
+/// The firmware vendor string from the system table.
+pub fn firmware_vendor() -> String {
+    // SAFETY: firmware_vendor is a NUL-terminated UTF-16 string while boot services are active.
+    unsafe {
+        let p = (*system_table()).firmware_vendor;
+        if p.is_null() {
+            return String::new();
+        }
+        let mut n = 0;
+        while n < 256 && *p.add(n) != 0 {
+            n += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+    }
 }
 
 /// Busy-wait `us` microseconds (the boot services' Stall).

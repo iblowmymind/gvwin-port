@@ -52,10 +52,10 @@ mod devices {
     impl Inputs {
         /// `ps2`: None to use the PS/2 controller when the firmware lists one, Some(true) to
         /// use it regardless, Some(false) never.
-        pub fn open(policy: Policy, ps2: Option<bool>) -> Inputs {
+        pub fn open(policy: Policy, ps2: Option<bool>, usb_mode: usb::UsbMode) -> Inputs {
             let (usb, ps2) = if policy == Policy::Auto {
                 let p = if ps2 == Some(false) { None } else { ps2::Ps2::open(ps2 == Some(true)) };
-                (usb::Usb::open(), p)
+                (usb::Usb::open(usb_mode), p)
             } else {
                 (usb::Usb::empty(), None)
             };
