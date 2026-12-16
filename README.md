@@ -23,13 +23,12 @@ to run from that directory.
 
 ### Bare metal (x86-64 UEFI PCs)
 
-GVWin also runs without an operating system, booted by the PC's UEFI firmware from a FAT32
-EFI system partition holding the GlobalView files:
+GVWin also runs without an operating system:
+
 ```bash
 scripts/build-uefi.sh gvwin-2.2           # target/gvwin-esp.img: a bootable GPT disk image
 scripts/run-qemu.sh                       # try it in QEMU with OVMF, or dd the image to a USB stick
 ```
-See [docs/baremetal.md](docs/baremetal.md).
 
 ## Options and features
 
@@ -85,13 +84,7 @@ The Help menu opens GlobalView's Windows Help documents in a window.
 
 ### Integration features
 
-PC File Access (Use `[drives]` `C = "/home/me"` in config.toml to map DOS drives on non-Windows hosts), host clipboard integration, window control, launcher, DDE (on Windows), floppy drive emulation, networking (via Npcap or `devhawala/dodo` NetHub, see docs/network.md), WfW document conversion, Database Access (via host ODBC data sources), Quick Restart are supported.
-
-## Documentation
-
-`crates/mesa` processor and agents, `crates/pilotfs` volumes and the NATIVINS interpreter,
-`crates/pcl2pdf` LaserJet to PDF, `crates/winhelp` WinHelp files, `src/` front end, host
-services, help viewer and tools. Reverse-engineering notes are in `docs/`.
+PC File Access (Use `[drives]` `C = "/home/me"` in config.toml to map DOS drives on non-Windows hosts), host clipboard integration, window control, launcher, DDE (on Windows), floppy drive emulation, networking (via Npcap or `devhawala/dodo` NetHub), WfW document conversion, Database Access (via host ODBC data sources), Quick Restart are supported.
 
 ## License
 

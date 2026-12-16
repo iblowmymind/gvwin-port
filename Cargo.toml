@@ -4,10 +4,10 @@ resolver = "2"
 
 [package]
 name = "gvwin"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Xerox GlobalView for Windows 2.2 re-implemented in Rust"
-license = "BSD-3-Clause"
+description = "Reimplementation of Xerox GlobalView for Windows on modern platforms"
+license = "MIT"
 
 [dependencies]
 mesa = { path = "crates/mesa" }
