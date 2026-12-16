@@ -907,9 +907,6 @@ pub struct MouseAgent {
     pub host_x: i16,
     pub host_y: i16,
     moved: bool,
-    /// cursor offset the reported position was last computed with
-    offset_x: u16,
-    offset_y: u16,
 }
 /// GVWMAIN 0xa5dc / 0xa268 / 0xa528. FCB words: 0-1 position, 2-3 cursor offset (written by
 /// Pilot), 4-5 new position, 6 command. The position Pilot sees is the host pointer minus the
@@ -931,13 +928,10 @@ impl MouseAgent {
         }
     }
     pub fn update(&mut self, m: &mut Machine, f: u32) {
-        let (ox, oy) = (rd(m, f + 2), rd(m, f + 3));
-        if self.moved || ox != self.offset_x || oy != self.offset_y {
+        if self.moved {
             self.moved = false;
-            self.offset_x = ox;
-            self.offset_y = oy;
-            wr(m, f, (self.host_x as u16).wrapping_sub(ox));
-            wr(m, f + 1, (self.host_y as u16).wrapping_sub(oy));
+            wr(m, f, (self.host_x as u16).wrapping_sub(rd(m, f + 2)));
+            wr(m, f + 1, (self.host_y as u16).wrapping_sub(rd(m, f + 3)));
         }
     }
     pub fn call(&mut self, m: &mut Machine, f: u32, host: &mut dyn Host) {
@@ -945,9 +939,20 @@ impl MouseAgent {
             1 => {
                 let (nx, ny) = (rd(m, f + 4), rd(m, f + 5));
                 if (nx, ny) != (rd(m, f), rd(m, f + 1)) {
-                    wr(m, f, nx);
-                    wr(m, f + 1, ny);
-                    self.warp(m, f, host);
+                    // Pilot nudges the logical position by a few pixels (never more than half
+                    // the 16x16 cursor bitmap) when the cursor shape changes, so that the new
+                    // shape's pointing pixel stays over the same spot. Honouring those nudges
+                    // feeds the position straight back into hit-testing: regions a few pixels
+                    // wide (scroll bars, button edges) flip the shape, the shape flip nudges
+                    // the position again, and the cursor oscillates. Treat small moves as
+                    // what they are - a rendering detail - and keep the pointer where the user
+                    // put it; large ones are genuine setPosition warps.
+                    let small = (nx.wrapping_sub(rd(m, f)) as i16).abs() <= 16 && (ny.wrapping_sub(rd(m, f + 1)) as i16).abs() <= 16;
+                    if !small {
+                        wr(m, f, nx);
+                        wr(m, f + 1, ny);
+                        self.warp(m, f, host);
+                    }
                 }
             }
             2 => self.warp(m, f, host),
@@ -1291,18 +1296,46 @@ mod mouse_tests {
     use super::*;
     use crate::mem::Memory;
 
-    #[test]
-    fn position_follows_cursor_offset_changes() {
-        let f = 0x1000;
+    fn mouse(f: u32) -> (Machine, MouseAgent) {
         let mut m = Machine::new(Memory::new(2048, 65536, 0, 8));
         let mut mouse = MouseAgent::default();
         mouse.init(&mut m, f);
         mouse.pointer(100, 80);
         mouse.update(&mut m, f);
+        (m, mouse)
+    }
+
+    struct NoHost;
+    impl crate::agents::Host for NoHost {}
+
+    #[test]
+    fn position_is_host_pointer_minus_cursor_offset() {
+        let f = 0x1000;
+        let (mut m, mut mouse) = mouse(f);
         assert_eq!((rd(&m, f), rd(&m, f + 1)), (100, 80));
         wr(&mut m, f + 2, 7);
         wr(&mut m, f + 3, 4);
+        mouse.pointer(101, 80);
         mouse.update(&mut m, f);
-        assert_eq!((rd(&m, f), rd(&m, f + 1)), (93, 76));
+        assert_eq!((rd(&m, f), rd(&m, f + 1)), (94, 76));
+    }
+
+    #[test]
+    fn small_setposition_nudges_are_ignored_large_ones_warp() {
+        let f = 0x1000;
+        let (mut m, mut mouse) = mouse(f);
+        // shape-compensation nudge: 8 pixels - position must not change
+        wr(&mut m, f + 4, 92);
+        wr(&mut m, f + 5, 72);
+        wr(&mut m, f + 6, 1);
+        mouse.call(&mut m, f, &mut NoHost);
+        assert_eq!((rd(&m, f), rd(&m, f + 1)), (100, 80));
+        assert_eq!((mouse.host_x, mouse.host_y), (100, 80));
+        // genuine warp: 200 pixels away - position changes and the pointer moves
+        wr(&mut m, f + 4, 300);
+        wr(&mut m, f + 5, 200);
+        mouse.call(&mut m, f, &mut NoHost);
+        assert_eq!((rd(&m, f), rd(&m, f + 1)), (300, 200));
+        assert_eq!((mouse.host_x, mouse.host_y), (300, 200));
     }
 }
