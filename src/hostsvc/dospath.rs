@@ -1,7 +1,7 @@
 //! DOS paths (as Pilot's PC services send them, e.g. `C:\GVWIN\README.TXT`) to host paths.
 //! On Windows they are used as they are. Elsewhere each drive letter maps to a host directory:
-//! config.toml `[drives]` `C = "/home/me"`; by default C: is the user's
-//! home directory, Z: the root of the file system (as in Wine), the other letters unmapped.
+//! config.toml `[drives]` `C = "/home/me"`; by default C: is the root of the file system,
+//! Z: the user's home directory, the other letters unmapped.
 //! On UEFI (bare metal) C: is the root of the volume GVWin was started from (the ESP).
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,14 +22,15 @@ impl Drives {
             map.entry('C').or_insert_with(|| PathBuf::from("\\"));
             return Drives { map };
         }
+        // C: is the whole file system, so any host file has a DOS path
         if !cfg!(windows) && !map.contains_key(&'C') {
-            if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-                map.insert('C', PathBuf::from(h));
-            }
+            map.insert('C', PathBuf::from("/"));
         }
-        // and Z: is the whole file system (as in Wine), so any host file has a DOS path
+        // and Z: the user's home directory (as in Wine)
         if !cfg!(windows) && !map.contains_key(&'Z') {
-            map.insert('Z', PathBuf::from("/"));
+            if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+                map.insert('Z', PathBuf::from(h));
+            }
         }
         Drives { map }
     }
@@ -137,7 +138,7 @@ mod tests {
         );
         assert_eq!(
             d.dos(std::path::Path::new("/elsewhere/Z")).as_deref(),
-            Some(r"Z:\elsewhere\Z")
+            Some(r"C:\elsewhere\Z")
         );
         // ".." never climbs above the mapped directory, as DOS stops at the root
         assert_eq!(

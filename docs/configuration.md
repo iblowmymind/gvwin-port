@@ -84,7 +84,7 @@ C = "/home/me"            # desktop: a host directory
 D = 'C:\Data'             # Windows uses DOS paths as they are, so this is rarely needed there
 ```
 
-On macOS and Linux an unset `C` is your home directory and an unset `Z` is `/`; the other
+On macOS and Linux an unset `C` is `/` and an unset `Z` is your home directory; the other
 letters are unmapped. On bare metal C: is the EFI system partition, and a letter can name a
 FAT volume: `"FS1:"` or `"FS1:\\DOCS"` (by number, as GVWIN.LOG lists them), `"LABEL=DATA"`
 or `"LABEL=DATA\\DOCS"` (by label), or `"\\SHARED"` (a directory on the ESP).
