@@ -1,0 +1,243 @@
+name: Release
+
+# On a vX.Y.Z tag: check that the tag is the version in Cargo.toml, build the GVWin
+# installation from the two CD images on bitsavers (every package and module, no printer
+# fonts) and pack it into one xz archive, build the packages with the archive inside
+# (Linux x86_64 AppImage, macOS universal, Windows x86_64) and the bare-metal x86_64 UEFI
+# zip beside it, and publish them as the tag's GitHub release (docs/packaging.md).
+#
+# Started by hand (workflow_dispatch) it builds the same packages as workflow artifacts
+# without publishing anything.
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+
+jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: version
+        name: Tag against Cargo.toml
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "gvwin"))')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match the version in Cargo.toml ($version): tag v$version or change Cargo.toml"
+              exit 1
+            fi
+            echo "tag $GITHUB_REF_NAME matches Cargo.toml"
+          else
+            echo "not a tag: building $version without publishing"
+          fi
+
+  disk:
+    name: GVWin installation archive
+    needs: version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev libasound2-dev pkg-config xz-utils
+      - name: CD images cache
+        uses: actions/cache@v4
+        with:
+          path: cds
+          key: gvwin-cds-2.1-2.2
+      - name: Fetch the CD images (bitsavers and mirrors)
+        run: scripts/fetch-cds.sh cds
+      - name: Build the disk (every application, no printer fonts)
+        run: scripts/build-disk.sh cds/300E57640_GVWin_2.1.iso.gz cds/301E57641_GVWin_2.2.iso gvwin-2.2
+      - name: Compress the installation
+        run: scripts/make-payload.sh gvwin-2.2 dist/gvwin-data.tar.xz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gvwin-data-${{ github.sha }}
+          path: dist/gvwin-data.tar.xz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  package:
+    name: Package (${{ matrix.artifact }})
+    needs: disk
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            artifact: linux-x86_64
+            command: bash scripts/package-linux.sh
+            path: dist/*.AppImage
+          - os: macos-15
+            artifact: macos-universal
+            command: bash scripts/package-macos.sh
+            path: dist/*.tar.gz
+          - os: windows-2022
+            artifact: windows-x86_64
+            command: pwsh -File scripts/package-windows.ps1
+            path: dist/*.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux package dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev libasound2-dev pkg-config patchelf file
+      - uses: actions/download-artifact@v7
+        with:
+          name: gvwin-data-${{ github.sha }}
+          path: dist
+      - name: Build package
+        run: ${{ matrix.command }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.artifact }}-${{ github.sha }}
+          path: ${{ matrix.path }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      # gvesp (the ESP image builder) for each platform, for the bare-metal zip's make-esp scripts
+      - name: Build gvesp (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --bin gvesp
+          mkdir -p gvesp && cp target/release/gvesp gvesp/gvesp-linux-x86_64
+      - name: Build gvesp (macOS, universal)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --bin gvesp --target aarch64-apple-darwin
+          cargo build --release --bin gvesp --target x86_64-apple-darwin
+          mkdir -p gvesp
+          lipo -create -output gvesp/gvesp-macos target/aarch64-apple-darwin/release/gvesp target/x86_64-apple-darwin/release/gvesp
+      - name: Build gvesp (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --bin gvesp
+          New-Item -ItemType Directory -Force gvesp | Out-Null
+          Copy-Item target/release/gvesp.exe gvesp/gvesp-windows-x86_64.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gvesp-${{ matrix.artifact }}-${{ github.sha }}
+          path: gvesp/*
+          if-no-files-found: error
+          retention-days: 3
+
+  uefi:
+    name: Package (bm-x86_64-uefi)
+    needs: package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # std is built for x86_64-unknown-uefi (-Zbuild-std): nightly with the library sources
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v7
+        with:
+          name: gvwin-data-${{ github.sha }}
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: gvesp-*-${{ github.sha }}
+          path: gvesp
+          merge-multiple: true
+      - name: Build the zip
+        run: bash scripts/package-uefi.sh dist/gvwin-data.tar.xz gvesp
+      - name: Check the zip
+        run: |
+          set -euo pipefail
+          zip=$(ls dist/gvwin-*-bm-x86_64-uefi.zip)
+          unzip -l "$zip"
+          for f in EFI/BOOT/BOOTX64.EFI gvwin-data.tar.xz make-esp.sh make-esp.ps1 README.txt tools/gvesp-linux-x86_64 tools/gvesp-macos tools/gvesp-windows-x86_64.exe; do
+            unzip -l "$zip" "$f" > /dev/null || { echo "::error::$f is missing from the zip"; exit 1; }
+          done
+          # the image builder works from the unpacked zip
+          mkdir t && (cd t && unzip -q "../$zip" && ./make-esp.sh test.img 512)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-bm-x86_64-uefi-${{ github.sha }}
+          path: dist/gvwin-*-bm-x86_64-uefi.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    name: Publish the release
+    needs: [version, package, uefi]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: package-*-${{ github.sha }}
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          if [ -n "$previous" ]; then
+            changes=$(git log --no-merges --format='- %s (%h)' "$previous..$GITHUB_REF_NAME")
+            since="since $previous"
+          else
+            changes=$(git log --no-merges --format='- %s (%h)' -n 50 "$GITHUB_REF_NAME")
+            since="(latest 50)"
+          fi
+          # the backticks are Markdown, not command substitution
+          # shellcheck disable=SC2016
+          notes=$(printf '## Packages\n\n- Linux x86_64: `gvwin-%s-x86_64.AppImage`\n- macOS (Apple silicon and Intel): `gvwin-%s-macos-universal.tar.gz`\n- Windows x86_64: `gvwin-%s-windows-x86_64.exe`\n- Bare-metal x86_64 UEFI PCs: `gvwin-%s-bm-x86_64-uefi.zip` (see its README.txt)\n\n## Changes %s\n\n%s\n' "$VERSION" "$VERSION" "$VERSION" "$VERSION" "$since" "${changes:-- (none)}")
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # a re-run: replace the files
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "GVWin Port $VERSION" --notes "$notes"
+          fi

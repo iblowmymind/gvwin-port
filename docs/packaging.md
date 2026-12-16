@@ -1,9 +1,20 @@
-# Desktop packages
+# Packages and CI
 
-The **Package** workflow (`.github/workflows/package.yml`) builds ready-to-run GlobalView
-packages for Linux, macOS and Windows. It runs when started by hand, on every `v*` tag, and on
-branch pushes that change the packaging. Its jobs:
+Two workflows:
 
+- **CI** (`.github/workflows/ci.yml`) runs on every push and pull request: the test suite on
+  Linux x86_64 (tests that need the GVWin CDs, a germ or a disk skip themselves), and a build
+  of the bare-metal UEFI program with nightly Rust.
+- **Release** (`.github/workflows/release.yml`) runs on tags `vX.Y.Z`. It builds ready-to-run
+  GlobalView packages for Linux, macOS and Windows and the bare-metal UEFI zip, and publishes
+  them as the tag's GitHub release. Started by hand it builds the same packages as workflow
+  artifacts and publishes nothing.
+
+To release, set `version` in Cargo.toml, commit, then tag and push: `git tag v0.2.0 && git
+push origin v0.2.0`. The release workflow's jobs:
+
+0. **Check the version**: the tag must be `v` followed by Cargo.toml's version, otherwise the
+   release fails before anything is built.
 1. **GVWin installation archive** (Ubuntu):
    - `scripts/fetch-cds.sh` downloads the GVWin 2.1 and 2.2 CD images. It tries bitsavers.org,
      then its mirrors (trailing-edge.com, mirrorservice.org, uni-stuttgart.de,
@@ -30,9 +41,16 @@ branch pushes that change the packaging. Its jobs:
    - **Windows:** `scripts/package-windows.ps1` builds one standalone x86_64 `.exe` with an
      icon, version information and a statically linked MSVC runtime. The archive is appended to
      the program, followed by its length (u64 little-endian) and `GVWPAYL1`.
-3. **Publish** runs only when the workflow is started by hand with *publish* set. It replaces
-   the rolling `nightly` pre-release with the three packages. Otherwise the packages are kept
-   only as workflow artifacts.
+   Each job also builds `gvesp` (the ESP image builder) for its platform, as a universal
+   binary on macOS.
+3. **Package (bm-x86_64-uefi)** (Ubuntu, nightly Rust with `rust-src`):
+   `scripts/package-uefi.sh` builds the UEFI program and makes
+   `gvwin-VERSION-bm-x86_64-uefi.zip` with `EFI/BOOT/BOOTX64.EFI`, the installation archive
+   (unpacked into `\GVWIN` on the first boot), `README.txt`, `make-esp.sh` / `make-esp.ps1`
+   and the three `gvesp` binaries. The job checks the zip and makes an image from it with
+   `make-esp.sh` (docs/baremetal.md).
+4. **Publish** (tags only) creates the GitHub release for the tag with the four packages and
+   the commits since the previous `vX.Y.Z` tag as its notes; re-running it replaces the files.
 
 The packages contain Xerox's software, which CI downloads from bitsavers. None of it is in this
 repository.

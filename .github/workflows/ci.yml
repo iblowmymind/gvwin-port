@@ -1,0 +1,51 @@
+name: CI
+
+# Every push and pull request: the test suite on Linux x86_64, and a build of the bare-metal
+# UEFI program (it needs nightly and is easy to break from the shared crates).
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (Linux x86_64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev libasound2-dev pkg-config
+      # tests that need the GVWin CDs, a germ or a disk skip themselves without them
+      - name: Test
+        run: cargo test --workspace --locked
+
+  uefi:
+    name: Build (bare-metal x86_64 UEFI)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: bash scripts/build-uefi.sh
