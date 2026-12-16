@@ -1107,6 +1107,29 @@ fn client_mouse_pos(win: &minifb::Window, _host: Option<&gvwin::frontend::hostwi
     win.get_mouse_pos(mode)
 }
 
+/// MiniFB's macOS backend does not report otherMouseDown/Up, so middle button state comes
+/// from AppKit there. The press must start inside the window; once held, leaving the window
+/// still reports the drag and release.
+fn mouse_button_down(
+    win: &minifb::Window,
+    host: Option<&gvwin::frontend::hostwin::HostWin>,
+    button: minifb::MouseButton,
+    inside: bool,
+    was_down: bool,
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if button == minifb::MouseButton::Middle {
+            if let Some(mask) = host.map(|h| h.pressed_mouse_buttons()) {
+                return (inside || was_down) && (mask & (1 << 2)) != 0;
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (host, inside, was_down);
+    win.get_mouse_down(button)
+}
+
 fn run_window(
     cfg: &Config,
     m: &mut Machine,
@@ -1483,7 +1506,7 @@ fn run_window(
         .into_iter()
         .enumerate()
         {
-            let down = win.get_mouse_down(b);
+            let down = mouse_button_down(&win, host_win.as_ref(), b, pointer.is_some(), buttons[i]);
             if ignore_help_buttons[i] {
                 ignore_help_buttons[i] = down;
                 continue;

@@ -729,7 +729,7 @@ mod imp {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool, NSObject};
     use objc2::{class, define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
-    use objc2_app_kit::{NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace, NSImage};
+    use objc2_app_kit::{NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace, NSEvent, NSImage};
     use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize};
     use std::cell::Cell;
 
@@ -898,6 +898,10 @@ mod imp {
                 let point: NSPoint = msg_send![self.win, mouseLocationOutsideOfEventStream];
                 window_to_client(&*self.win, point).map(|p| (p.x as f32, p.y as f32))
             }
+        }
+        /// Currently pressed mouse buttons as AppKit bit indices (0 left, 1 right, 2 middle).
+        pub fn pressed_mouse_buttons(&self) -> usize {
+            NSEvent::pressedMouseButtons() as usize
         }
         /// An always-visible (legacy style) NSScroller's width.
         pub fn bar_room(&self) -> Option<usize> {
