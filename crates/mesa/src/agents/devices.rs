@@ -907,6 +907,9 @@ pub struct MouseAgent {
     pub host_x: i16,
     pub host_y: i16,
     moved: bool,
+    /// cursor offset the reported position was last computed with
+    offset_x: u16,
+    offset_y: u16,
 }
 /// GVWMAIN 0xa5dc / 0xa268 / 0xa528. FCB words: 0-1 position, 2-3 cursor offset (written by
 /// Pilot), 4-5 new position, 6 command. The position Pilot sees is the host pointer minus the
@@ -928,10 +931,13 @@ impl MouseAgent {
         }
     }
     pub fn update(&mut self, m: &mut Machine, f: u32) {
-        if self.moved {
+        let (ox, oy) = (rd(m, f + 2), rd(m, f + 3));
+        if self.moved || ox != self.offset_x || oy != self.offset_y {
             self.moved = false;
-            wr(m, f, (self.host_x as u16).wrapping_sub(rd(m, f + 2)));
-            wr(m, f + 1, (self.host_y as u16).wrapping_sub(rd(m, f + 3)));
+            self.offset_x = ox;
+            self.offset_y = oy;
+            wr(m, f, (self.host_x as u16).wrapping_sub(ox));
+            wr(m, f + 1, (self.host_y as u16).wrapping_sub(oy));
         }
     }
     pub fn call(&mut self, m: &mut Machine, f: u32, host: &mut dyn Host) {
@@ -1277,5 +1283,26 @@ mod floppy_tests {
             assert_eq!(run(&mut m, &mut fl, 0, 0, 0, 0, 1), fstatus::WRITE_FAULT);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod mouse_tests {
+    use super::*;
+    use crate::mem::Memory;
+
+    #[test]
+    fn position_follows_cursor_offset_changes() {
+        let f = 0x1000;
+        let mut m = Machine::new(Memory::new(2048, 65536, 0, 8));
+        let mut mouse = MouseAgent::default();
+        mouse.init(&mut m, f);
+        mouse.pointer(100, 80);
+        mouse.update(&mut m, f);
+        assert_eq!((rd(&m, f), rd(&m, f + 1)), (100, 80));
+        wr(&mut m, f + 2, 7);
+        wr(&mut m, f + 3, 4);
+        mouse.update(&mut m, f);
+        assert_eq!((rd(&m, f), rd(&m, f + 1)), (93, 76));
     }
 }

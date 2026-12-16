@@ -136,6 +136,13 @@ impl Viewport {
         (x < vw && y < vh).then(|| ((x + self.sx).min(cw.saturating_sub(1)), (y + self.sy).min(ch.saturating_sub(1))))
     }
 
+    /// Whether a window point is over either scroll bar's strip.
+    pub fn on_bar(&self, x: f32, y: f32, ww: usize, wh: usize, cw: usize, ch: usize) -> bool {
+        let (vw, vh, hb, vb) = self.layout(ww, wh, cw, ch);
+        let (x, y) = (x.max(0.0) as usize, y.max(0.0) as usize);
+        (vb && x >= vw && x < vw + self.bar && y < wh) || (hb && y >= vh && y < vh + self.bar && x < ww)
+    }
+
     /// Content point -> window point (for pointer warps).
     pub fn to_window(&self, x: usize, y: usize) -> (i32, i32) {
         (x as i32 - self.sx as i32, y as i32 - self.sy as i32)
@@ -257,5 +264,8 @@ mod tests {
         let mut v = Viewport::native(15);
         assert_eq!(v.bars(ww, wh, cw, ch), (45, 35, true, true));
         assert_eq!(v.to_content(50.0, 10.0, ww, wh, cw, ch), None);
+        assert!(v.on_bar(50.0, 10.0, ww, wh, cw, ch));
+        assert!(v.on_bar(10.0, 40.0, ww, wh, cw, ch));
+        assert!(!v.on_bar(10.0, 10.0, ww, wh, cw, ch));
     }
 }

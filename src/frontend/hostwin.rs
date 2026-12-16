@@ -726,12 +726,14 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{cursor_image, Bar, Locks, MenuCommand, PilotCursor, WinState};
+    use objc2::ffi::class_addMethod;
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, Bool, NSObject};
-    use objc2::{class, define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, NSObject, Sel};
+    use objc2::{class, define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace, NSEvent, NSImage};
     use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize};
     use std::cell::Cell;
+    use std::sync::Mutex;
 
     define_class!(
         #[unsafe(super = NSObject)]
@@ -747,6 +749,18 @@ mod imp {
             }
         }
     );
+
+    /// NSScroller actions since the last poll: (vertical, hit part, value).
+    static SCROLLS: Mutex<Vec<(bool, usize, f64)>> = Mutex::new(Vec::new());
+
+    extern "C-unwind" fn scroller_action(_this: &AnyObject, _cmd: Sel, sender: &AnyObject) {
+        unsafe {
+            let frame: NSRect = msg_send![sender, frame];
+            let part: usize = msg_send![sender, hitPart];
+            let value: f64 = msg_send![sender, doubleValue];
+            SCROLLS.lock().unwrap().push((frame.size.height > frame.size.width, part, value));
+        }
+    }
 
     fn client_point(point: NSPoint, bounds: NSRect, flipped: bool) -> NSPoint {
         NSPoint::new(
@@ -796,7 +810,9 @@ mod imp {
         /// the bars as last shown and the scroller values set for them
         bars: [Option<Bar>; 2],
         values: [f64; 2],
+        scroller_frames: [Option<NSRect>; 2],
         pilot_cursor: Option<(PilotCursor, Retained<NSCursor>)>,
+        cursor_applied: bool,
     }
 
     impl HostWin {
@@ -808,9 +824,26 @@ mod imp {
             let delegate = CloseDelegate::alloc(MainThreadMarker::new()?).set_ivars(Cell::new(false));
             let close_delegate: Retained<CloseDelegate> = unsafe { msg_send![super(delegate), init] };
             unsafe {
+                let cls: *const AnyClass = msg_send![win, class];
+                let types = std::ffi::CString::new("v@:@").unwrap();
+                class_addMethod(
+                    cls as *mut _,
+                    sel!(gvwinScroller:),
+                    std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel, &AnyObject), Imp>(scroller_action),
+                    types.as_ptr(),
+                );
                 let _: () = msg_send![win, setDelegate: &*close_delegate];
             }
-            Some(HostWin { win, close_delegate, scrollers: [std::ptr::null_mut(); 2], bars: [None; 2], values: [0.0; 2], pilot_cursor: None })
+            Some(HostWin {
+                win,
+                close_delegate,
+                scrollers: [std::ptr::null_mut(); 2],
+                bars: [None; 2],
+                values: [0.0; 2],
+                scroller_frames: [None; 2],
+                pilot_cursor: None,
+                cursor_applied: false,
+            })
         }
 
         fn make_cursor(key: PilotCursor) -> Option<Retained<NSCursor>> {
@@ -852,9 +885,13 @@ mod imp {
                     return false;
                 };
                 self.pilot_cursor = Some((key, cursor));
+                self.cursor_applied = false;
             }
             let Some((_, cursor)) = &self.pilot_cursor else { return false };
-            cursor.set();
+            if !self.cursor_applied {
+                cursor.set();
+                self.cursor_applied = true;
+            }
             true
         }
 
@@ -862,6 +899,7 @@ mod imp {
             if self.pilot_cursor.take().is_some() {
                 NSCursor::arrowCursor().set();
             }
+            self.cursor_applied = false;
         }
 
         pub fn take_close_request(&self) -> bool {
@@ -908,14 +946,31 @@ mod imp {
             let w: f64 = unsafe { msg_send![class!(NSScroller), scrollerWidthForControlSize: 0usize, scrollerStyle: 0isize] };
             Some(w.round().max(1.0) as usize)
         }
-        /// The positions the user dragged the scrollers' knobs to.
+        /// The positions the user asked for with the scrollers: arrows a line (32 pixels),
+        /// the track a page, the knob where it is dragged.
         pub fn scroll_requests(&mut self, h: Option<Bar>, v: Option<Bar>) -> (Option<usize>, Option<usize>) {
             let mut out = [None, None];
+            let mut acted = [false, false];
+            for (vertical, part, value) in std::mem::take(&mut *SCROLLS.lock().unwrap()) {
+                let (Some(b), slot) = (if vertical { v } else { h }, if vertical { &mut out[1] } else { &mut out[0] }) else { continue };
+                let cur = slot.unwrap_or(b.pos) as i64;
+                let (line, page, max) = (32i64, b.page.max(1) as i64, b.max() as i64);
+                let to = match part {
+                    1 => cur - page,  // NSScrollerDecrementPage
+                    2 | 6 => (value.clamp(0.0, 1.0) * max as f64).round() as i64, // knob/slot
+                    3 => cur + page,  // NSScrollerIncrementPage
+                    4 => cur - line,  // NSScrollerDecrementLine
+                    5 => cur + line,  // NSScrollerIncrementLine
+                    _ => continue,
+                };
+                *slot = Some(to.clamp(0, max) as usize);
+                acted[vertical as usize] = true;
+            }
             for (i, b) in [h, v].into_iter().enumerate() {
                 let s = self.scrollers[i];
                 let (Some(b), false) = (b, s.is_null()) else { continue };
                 let value: f64 = unsafe { msg_send![s, doubleValue] };
-                if (value - self.values[i]).abs() > 1e-9 {
+                if !acted[i] && (value - self.values[i]).abs() > 1e-9 {
                     self.values[i] = value;
                     out[i] = Some((value.clamp(0.0, 1.0) * b.max() as f64).round() as usize);
                 }
@@ -953,24 +1008,36 @@ mod imp {
                         let s: *mut AnyObject = msg_send![class!(NSScroller), alloc];
                         let s: *mut AnyObject = msg_send![s, initWithFrame: rect];
                         let _: () = msg_send![s, setScrollerStyle: 0isize];
+                        let _: () = msg_send![s, setContinuous: Bool::YES];
+                        let _: () = msg_send![s, setTarget: self.win];
+                        let _: () = msg_send![s, setAction: sel!(gvwinScroller:)];
                         let _: () = msg_send![view, addSubview: s];
                         self.scrollers[i] = s;
+                        self.scroller_frames[i] = Some(rect);
                     }
                     let s = self.scrollers[i];
-                    let _: () = msg_send![s, setFrame: rect];
+                    if self.scroller_frames[i] != Some(rect) {
+                        let _: () = msg_send![s, setFrame: rect];
+                        self.scroller_frames[i] = Some(rect);
+                    }
+                    let was = self.bars[i];
                     match b {
                         Some(b) => {
                             let value = if b.max() == 0 { 0.0 } else { b.pos as f64 / b.max() as f64 };
-                            if self.bars[i] != Some(b) {
+                            if was != Some(b) {
                                 let _: () = msg_send![s, setKnobProportion: (b.page as f64 / b.total.max(1) as f64).min(1.0)];
                                 let _: () = msg_send![s, setDoubleValue: value];
                                 self.values[i] = value;
                             }
-                            let _: () = msg_send![s, setEnabled: Bool::YES];
-                            let _: () = msg_send![s, setHidden: Bool::NO];
+                            if was.is_none() {
+                                let _: () = msg_send![s, setEnabled: Bool::YES];
+                                let _: () = msg_send![s, setHidden: Bool::NO];
+                            }
                         }
                         None => {
-                            let _: () = msg_send![s, setHidden: Bool::YES];
+                            if was.is_some() {
+                                let _: () = msg_send![s, setHidden: Bool::YES];
+                            }
                         }
                     }
                     self.bars[i] = b;

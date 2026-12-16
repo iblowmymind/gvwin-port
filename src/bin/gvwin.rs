@@ -1180,7 +1180,7 @@ fn run_window(
         let (vw, vh, ..) = view.bars(ww, wh, cfg.width * scale, cfg.height * scale);
         update_ime_view(shared, &view, vw, vh, scale);
     }
-    // the host cursor is shown only outside the workspace (like a VM with pointer integration)
+    // whether MiniFB's own cursor is visible; a native Pilot cursor replaces it in the client
     let mut host_cursor: Option<bool> = None;
     let mut frame_buf: Vec<u32> = Vec::new();
     let mut toggled = std::collections::HashSet::new();
@@ -1464,9 +1464,12 @@ fn run_window(
         let (vw, vh, ..) = view.bars(ww, wh, cw, ch);
         update_ime_view(shared, &view, vw, vh, scale);
         // the pointer belongs to GlobalView only over the workspace: outside it (title bar,
-        // scroll bars, other windows) the host cursor shows and Pilot's stays where it was
+        // scroll bars, other windows) Pilot's logical position stays where it was. The native
+        // cursor still covers the whole client area: switching cursor shapes inside the window
+        // makes the same physical pointer appear to move.
         let pointer = client_mouse_pos(&win, host_win.as_ref(), MouseMode::Discard);
         let over = pointer.and_then(|(x, y)| view.to_content(x, y, ww, wh, cw, ch));
+        let over_bar = pointer.is_some_and(|(x, y)| view.on_bar(x, y, ww, wh, cw, ch));
         if let Some((x, y)) = over {
             agents(m).mouse.pointer((x / scale) as i16, (y / scale) as i16);
         }
@@ -1482,7 +1485,7 @@ fn run_window(
         };
         // GVWMAIN used a real host cursor, so its pointer motion was not coupled to emulation
         // or framebuffer presentation. Use one where the backend permits it; otherwise draw it.
-        let native_cursor = if over.is_some() {
+        let native_cursor = if pointer.is_some() {
             host_win.as_mut().is_some_and(|h| h.set_pilot_cursor(pilot_cursor))
         } else {
             if let Some(h) = host_win.as_mut() {
@@ -1511,7 +1514,7 @@ fn run_window(
                 ignore_help_buttons[i] = down;
                 continue;
             }
-            if i == 0 && on_bar {
+            if i == 0 && (on_bar || over_bar) {
                 continue;
             }
             if down != buttons[i] {
