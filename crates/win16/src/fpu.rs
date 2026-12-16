@@ -9,6 +9,24 @@ const C1: u16 = 0x200;
 const C2: u16 = 0x400;
 const C3: u16 = 0x4000;
 
+fn scale2(mut v: f64, mut n: i64) -> f64 {
+    if v == 0.0 || !v.is_finite() {
+        return v;
+    }
+    n = n.clamp(-4096, 4096);
+    while n > 0 {
+        let step = n.min(1023);
+        v *= f64::from_bits(((step + 1023) as u64) << 52);
+        n -= step;
+    }
+    while n < 0 {
+        let step = (-n).min(1022);
+        v *= f64::from_bits(((1023 - step) as u64) << 52);
+        n += step;
+    }
+    v
+}
+
 #[derive(Clone)]
 pub struct Fpu {
     regs: [f64; 8],
@@ -36,7 +54,7 @@ fn f80_to_f64(b: &[u8]) -> f64 {
     } else if exp == 0x7fff {
         if mant << 1 == 0 { f64::INFINITY } else { f64::NAN }
     } else {
-        (mant as f64) * 2f64.powi(exp - 16383 - 63)
+        scale2(mant as f64, (exp - 16383 - 63) as i64)
     };
     if neg {
         -v
@@ -141,7 +159,7 @@ impl Fpu {
 
     fn to_int(&self, v: f64, bits: u32) -> i64 {
         let r = self.round(v);
-        let (lo, hi) = (-(2f64.powi(bits as i32 - 1)), 2f64.powi(bits as i32 - 1));
+        let (lo, hi) = (-scale2(1.0, bits as i64 - 1), scale2(1.0, bits as i64 - 1));
         if r.is_nan() || r < lo || r >= hi {
             i64::MIN >> (64 - bits)
         } else {
@@ -242,7 +260,7 @@ impl Fpu {
                     let v = self.st(0);
                     let (e, m) = if v == 0.0 { (f64::NEG_INFINITY, v) } else {
                         let e = v.abs().log2().floor();
-                        (e, v / 2f64.powf(e))
+                        (e, scale2(v, -(e as i64)))
                     };
                     self.set_st(0, e);
                     self.push(m);
@@ -285,7 +303,12 @@ impl Fpu {
                     self.set_st(0, v);
                 }
                 0xfd => {
-                    let v = self.st(0) * 2f64.powf(self.st(1).trunc());
+                    let scale = self.st(1).trunc();
+                    let v = if scale.is_nan() {
+                        f64::NAN
+                    } else {
+                        scale2(self.st(0), scale.clamp(i32::MIN as f64, i32::MAX as f64) as i64)
+                    };
                     self.set_st(0, v);
                 }
                 0xfe => {

@@ -1052,7 +1052,7 @@ impl Machine {
                 self.need(3, 0)?;
                 let n = self.top(0) as i16 as i32;
                 let a = real(self, 1);
-                let exact = a as f64 * 2f64.powi(n);
+                let exact = scale2(a as f64, n as i64);
                 let r = exact as f32;
                 let st = classify(exact, r, &[a]);
                 trap_if(self, st)?;
@@ -1063,6 +1063,24 @@ impl Machine {
             _ => Err(self.esc_trap(e)),
         }
     }
+}
+
+fn scale2(mut v: f64, mut n: i64) -> f64 {
+    if v == 0.0 || !v.is_finite() {
+        return v;
+    }
+    n = n.clamp(-4096, 4096);
+    while n > 0 {
+        let step = n.min(1023);
+        v *= f64::from_bits(((step + 1023) as u64) << 52);
+        n -= step;
+    }
+    while n < 0 {
+        let step = (-n).min(1022);
+        v *= f64::from_bits(((1023 - step) as u64) << 52);
+        n += step;
+    }
+    v
 }
 
 fn read_field_esc(w: u16, spec: u8) -> u16 {
