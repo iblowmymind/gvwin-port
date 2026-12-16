@@ -195,9 +195,9 @@ impl Config {
             settings::Scale::Fixed(n) => n as usize,
             settings::Scale::Auto => 1,
         };
-        let virtual_pages = (s.machine.virtual_memory_mb * PAGES_PER_MB).min(1 << 22);
+        let virtual_pages = s.machine.virtual_memory_mb * PAGES_PER_MB;
         let real_pages = (s.machine.memory_mb * PAGES_PER_MB)
-            .clamp(256, 65536)
+            .max(256)
             .min(virtual_pages);
         Ok(Config {
             real_pages,

@@ -126,6 +126,20 @@ COLORBLT of GVWMAIN is not ported, and Pilot runs the same in either mode.
   process, procedure, address and stack), most likely GlobalView's own far-east bug.
   build-disk.sh leaves the `CHIN*` and `JPN*` printer fonts out.
 
+## Memory limits
+Measured with GlobalView's VM Stats (the menu at the top right of the screen, also at the logon
+sheet) and the emulator's page map, booting a full 2.2 disk:
+* **Virtual memory**: Pilot uses at most 65536 pages (32 MB) of the virtual memory the
+  processor agent reports. With 64, 128 or 256 MB offered, VM Stats shows the same total of
+  65536 pages (about 58600 allocated, 6900 free at the logon sheet), and no page above
+  0x10000 is ever mapped. Pilot reads `virtualMemoryPageCount` as a long and keeps it, so
+  the limit is in its VM allocator, not in the agent; lifting it would mean changing Pilot.
+  Below 32 MB GlobalView does not finish starting (it allocates almost 60000 pages).
+* **Real memory**: up to 31 MB (63488 pages). With 32 MB (65536 pages) Pilot stops at MP 915
+  (it counts real pages in 16 bits). The germ maps pages just above real memory, so virtual
+  memory must be larger than real memory (equal sizes fail in the germ with SM at
+  vp = nRealPages). With 31 MB every page of the 32 MB VM can stay resident.
+
 ## Verified in GlobalView
 * LaserJet desktop printing: LP LJ4 Printing loaded, Classic and graphics-heavy sample
   documents printed on the Local (LJ4 Mode) printer to PDF, on Letter and A4. A Blank

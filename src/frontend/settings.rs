@@ -15,6 +15,10 @@ pub const FILE_NAME: &str = "config.toml";
 pub const LEGACY_FILE_NAME: &str = "GVWIN.INI";
 /// Mesa pages (512 bytes) per megabyte.
 pub const PAGES_PER_MB: u32 = 2048;
+/// The most real memory GlobalView runs with (31 MB: Pilot stops at MP 915 with 32 MB).
+pub const MAX_MEMORY_MB: u32 = 31;
+/// The least virtual memory GlobalView starts with. Pilot uses at most 32 MB of it.
+pub const MIN_VIRTUAL_MB: u32 = 32;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -411,14 +415,15 @@ pub fn parse(text: &str) -> Result<(Settings, Vec<String>), String> {
 impl Settings {
     fn validate(&self) -> Result<(), String> {
         let m = &self.machine;
-        if !(1..=32).contains(&m.memory_mb) {
-            return Err(format!("machine.memory_mb = {}: from 1 to 32", m.memory_mb));
+        // Pilot counts real pages in 16 bits: 32 MB (65536 pages) stops it at MP 915
+        if !(1..=MAX_MEMORY_MB).contains(&m.memory_mb) {
+            return Err(format!("machine.memory_mb = {}: from 1 to {MAX_MEMORY_MB} (GlobalView cannot use 32 MB or more)", m.memory_mb));
         }
-        if !(16..=2048).contains(&m.virtual_memory_mb) {
-            return Err(format!(
-                "machine.virtual_memory_mb = {}: from 16 to 2048",
-                m.virtual_memory_mb
-            ));
+        // GlobalView allocates almost 60000 pages while starting: with less than 32 MB it
+        // stalls; Pilot uses at most 65536 pages (32 MB) of whatever is offered, but the germ
+        // maps pages just above real memory, so more than real memory is needed
+        if !(MIN_VIRTUAL_MB..=2048).contains(&m.virtual_memory_mb) {
+            return Err(format!("machine.virtual_memory_mb = {}: from {MIN_VIRTUAL_MB} to 2048", m.virtual_memory_mb));
         }
         for (what, v) in [
             ("width", self.display.width),
@@ -498,8 +503,8 @@ pub fn render(s: &Settings) -> String {
     o.raw("[machine]");
     o.entry(&format!("disk = {}", q(&m.disk)), "in this directory, or a path");
     o.raw("# memory in megabytes: 1 MB = 2048 pages of 512 bytes (GVWin's nRealPages, nVirtualPages)");
-    o.entry(&format!("memory_mb = {}", m.memory_mb), "1 to 32");
-    o.entry(&format!("virtual_memory_mb = {}", m.virtual_memory_mb), "16 to 2048");
+    o.entry(&format!("memory_mb = {}", m.memory_mb), "1 to 31; 31 keeps all of GlobalView's VM in memory");
+    o.entry(&format!("virtual_memory_mb = {}", m.virtual_memory_mb), "32 or more (GlobalView uses at most 32 MB)");
     o.opt("processor_id", &m.processor_id, "\"0200AA001234\"", "the 48-bit XNS host ID, unique on a network");
     o.raw("");
     o.raw("[display]");
@@ -611,10 +616,10 @@ pub fn from_ini(ini: &Ini) -> Settings {
         };
     }
     if let Some(p) = int("GVWin", "nRealPages").filter(|&p| p > 0) {
-        s.machine.memory_mb = mb(p).clamp(1, 32);
+        s.machine.memory_mb = mb(p).clamp(1, MAX_MEMORY_MB);
     }
     if let Some(p) = int("GVWin", "nVirtualPages").filter(|&p| p > 0) {
-        s.machine.virtual_memory_mb = mb(p).clamp(16, 2048);
+        s.machine.virtual_memory_mb = mb(p).clamp(MIN_VIRTUAL_MB, 2048);
     }
     s.machine.processor_id = get("Processor", "ID");
     s.display.color = match get("Display", "ColorDepth") {
@@ -883,7 +888,9 @@ mod tests {
         let e = parse("[machine]\nmemory_mb = \"lots\"\n").unwrap_err();
         assert!(e.contains("line 2"), "{e}");
         assert!(parse("[network]\ntype = \"pcap\"\n").is_err());
-        assert!(parse("[machine]\nmemory_mb = 64\n").is_err());
+        assert!(parse("[machine]\nmemory_mb = 32\n").is_err());
+        assert!(parse("[machine]\nmemory_mb = 31\n").is_ok());
+        assert!(parse("[machine]\nvirtual_memory_mb = 24\n").is_err());
         assert!(parse("[display]\nscale = 0\n").is_err());
         assert_eq!(
             Network {

@@ -510,7 +510,7 @@ fn run(o: Opts) -> Result<(), String> {
         if settings::load(&run_dir)?.missing {
             let mut s = settings::Settings::default();
             s.machine.disk = o.out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or("GVWIN001.DSK".into());
-            s.machine.memory_mb = (o.real_pages / PAGES_PER_MB).clamp(1, 32);
+            s.machine.memory_mb = (o.real_pages / PAGES_PER_MB).clamp(1, settings::MAX_MEMORY_MB);
             let path = run_dir.join(settings::FILE_NAME);
             std::fs::write(&path, settings::render(&s)).map_err(|e| format!("{}: {e}", path.display()))?;
         }
