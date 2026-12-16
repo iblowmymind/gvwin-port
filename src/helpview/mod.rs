@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use winhelp::{HlpFile, Item, Link, Paragraph, Picture, Topic};
 
+pub mod about;
 pub mod viewer;
 
 /// Pixels per help unit (half a point) at 96 dpi.

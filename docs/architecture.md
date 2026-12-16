@@ -120,7 +120,8 @@ COLORBLT of GVWMAIN is not ported, and Pilot runs the same in either mode.
   nothing runnable and traps with RescheduleError in a process that is on no ready queue; its
   next fault loops in `dequeue`. GVWMAIN's DI, BLT and Reschedule (0x19986: WDC != 0 ->
   RescheduleError) behave the same, so this is Pilot's behaviour under memory pressure.
-  gvbuild writes `nRealPages=32768` (16 MB, a value Setup's Advanced Config offered).
+  The port's default is 31 MB (`machine.memory_mb`, the most Pilot runs with; see "Memory
+  limits"), which keeps all of the VM resident.
 * The Chinese and Japanese printer fonts then stop at logoff with a cycling MP error report
   (Pilot's alternative to MP 0915 when no debugger is attached: the codes encode the failing
   process, procedure, address and stack), most likely GlobalView's own far-east bug.

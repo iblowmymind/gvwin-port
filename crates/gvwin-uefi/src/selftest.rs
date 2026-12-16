@@ -100,7 +100,7 @@ fn help(dir: &Path) -> Result<String, String> {
         .map(|e| e.path())
         .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("GVWIN.HLP")))
         .ok_or("GVWIN.HLP not found")?;
-    let mut panel = Panel::new(Viewer::open(&hlp, None, false)?);
+    let mut panel = Panel::new(Viewer::open(&hlp, None)?);
     let (w, h) = (1024, 768);
     let mut buf = vec![0x123456u32; w * h];
     panel.draw_over(&mut buf, w, (w, h));
@@ -123,10 +123,35 @@ fn help(dir: &Path) -> Result<String, String> {
     Ok(format!("{} drawn: {drawn} pixels, {} colours; the wheel {}", hlp.display(), colours.len(), if scrolled { "scrolls" } else { "did not scroll (a short page)" }))
 }
 
+/// The About box, drawn over a grey workspace.
+fn about(dir: &Path) -> Result<String, String> {
+    use gvwin::helpview::about::{About, AboutInfo};
+    let info = AboutInfo {
+        platform: "bare metal, x86-64 UEFI".into(),
+        memory_mb: 31,
+        virtual_memory_mb: 64,
+        workspace: (1280, 800),
+        color: true,
+        network: "Dodo NetHub at 10.0.2.2:3333".into(),
+        directory: dir.display().to_string(),
+    };
+    let mut a = About::open(&info, dir)?;
+    let (w, h) = (1024, 768);
+    let mut buf = vec![0x808080u32; w * h];
+    a.draw_over(&mut buf, w, (w, h));
+    let _ = std::fs::create_dir_all(dir.join("SPOOL"));
+    let _ = std::fs::write(dir.join("SPOOL").join("ABOUT.PNG"), gvwin::frontend::png::encode(&buf, w, h));
+    let drawn = buf.iter().filter(|&&p| p != 0x808080).count();
+    if drawn < 50_000 {
+        return Err(format!("the About box drew {drawn} pixels"));
+    }
+    Ok(format!("{drawn} pixels"))
+}
+
 /// Run the checks; true when all passed.
 pub fn run(dir: &Path, spool: &Path) -> bool {
     let mut ok = true;
-    for (name, r) in [("conversion", conversion(dir)), ("printing", printing(spool)), ("help", help(dir))] {
+    for (name, r) in [("conversion", conversion(dir)), ("printing", printing(spool)), ("help", help(dir)), ("about", about(dir))] {
         match r {
             Ok(m) => eprintln!("selftest {name}: ok: {m}"),
             Err(e) => {

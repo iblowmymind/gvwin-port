@@ -51,7 +51,7 @@ impl Default for Machine {
     fn default() -> Self {
         Machine {
             disk: "GVWIN001.DSK".into(),
-            memory_mb: 16,
+            memory_mb: MAX_MEMORY_MB,
             virtual_memory_mb: 64,
             processor_id: None,
         }

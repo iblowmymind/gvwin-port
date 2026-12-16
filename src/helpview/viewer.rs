@@ -18,6 +18,7 @@ pub enum Key {
     Backspace,
     C,
     S,
+    Enter,
     /// any other key
     Other,
 }
@@ -251,7 +252,6 @@ enum BarHit {
 enum Page_ {
     Topic(usize),
     Index,
-    About,
 }
 
 pub struct Viewer {
@@ -290,31 +290,12 @@ fn index_topic(help: &HlpFile) -> Topic {
     t
 }
 
-fn about_topic() -> Topic {
-    let mut t = Topic { title: "About".into(), ..Default::default() };
-    for (s, sz) in [
-        ("GlobalView for Windows", 3u16),
-        ("Help viewer of the GVWin-RS port (replaces the Windows WinHelp engine).", 0),
-        ("GlobalView is a trademark of Xerox Corporation.", 0),
-    ] {
-        let mut p = Paragraph { space_below: 10, ..Default::default() };
-        p.items.push(Item::Font(sz));
-        p.items.push(Item::Text(s.into()));
-        t.paragraphs.push(p);
-    }
-    t
-}
-
 impl Viewer {
-    pub fn open(path: &Path, context: Option<u32>, about: bool) -> Result<Self, String> {
+    pub fn open(path: &Path, context: Option<u32>) -> Result<Self, String> {
         let help = Rc::new(HlpFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?);
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let fonts = FontSet::load(&font_dirs(dir)).map_err(|e| e.to_string())?;
-        let current = if about {
-            Page_::About
-        } else {
-            Page_::Topic(context.and_then(|n| help.topic_by_number(n)).unwrap_or_else(|| help.contents_topic()))
-        };
+        let current = Page_::Topic(context.and_then(|n| help.topic_by_number(n)).unwrap_or_else(|| help.contents_topic()));
         Ok(Self {
             help, dir: dir.into(), fonts, current, pictures: HashMap::new(), history: Vec::new(),
             page: Page::default(), scroll: 0, popup: None, width: 0, height: 0,
@@ -342,7 +323,6 @@ impl Viewer {
         let topic = match self.current {
             Page_::Topic(i) => self.help.topics.get(i).cloned().unwrap_or_default(),
             Page_::Index => index_topic(&self.help),
-            Page_::About => about_topic(),
         };
         let width = self.content_width();
         let mut l = Layouter { help: &self.help, fonts: &mut self.fonts, pictures: &mut self.pictures };
@@ -371,7 +351,6 @@ impl Viewer {
         let t = match self.current {
             Page_::Topic(i) => self.help.topics.get(i).map(|t| t.title.clone()).unwrap_or_default(),
             Page_::Index => "Search".into(),
-            Page_::About => "About".into(),
         };
         format!("{} - {}", if self.help.title.is_empty() { "Help" } else { &self.help.title }, t)
     }

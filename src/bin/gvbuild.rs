@@ -32,8 +32,8 @@ struct Opts {
     /// only print the names of the printer font files the CD has
     list_fonts: bool,
     dynamic: bool,
-    /// machine.memory_mb in pages (Setup's Advanced Config "real pages"; 2048 per MB)
-    real_pages: u32,
+    /// config.toml machine.memory_mb (Setup's Advanced Config "real pages", in MB)
+    memory_mb: u32,
     /// Pilot's time zone (Setup's SetMesaTimeParameters): a POSIX TZ rule, "host" or "none"
     timezone: String,
 }
@@ -45,7 +45,7 @@ fn usage() -> ! {
          \t[--out GVWIN001.DSK] [--work DIR] [--printer-fonts on|off|FILE,FILE,...]\n\
          \t[--add-fonts FILE,FILE,... (add printer fonts to the existing disk --out)] [--list-printer-fonts]\n\
          \t[--format dynamic|raw (default dynamic: space is allocated as the disk fills)]\n\
-         \t[--real-pages N (config.toml machine.memory_mb in 512-byte pages, 2048 per MB; default 32768 = 16 MB)]\n\
+         \t[--memory-mb N (config.toml machine.memory_mb, 1-31; default 31)]\n\
          \t[--timezone host|none|TZ (Pilot's time zone, as Setup set it; a POSIX TZ rule like EST5EDT,M3.2.0,M11.1.0; default host)]",
         makevol::max_megabytes()
     );
@@ -76,7 +76,7 @@ fn parse_args() -> Opts {
         add_fonts: None,
         list_fonts: false,
         dynamic: true,
-        real_pages: 32768,
+        memory_mb: gvwin::frontend::settings::MAX_MEMORY_MB,
         timezone: "host".into(),
     };
     let mut i = 0;
@@ -102,7 +102,7 @@ fn parse_args() -> Opts {
                 _ => usage(),
             },
             "--timezone" => o.timezone = v,
-            "--real-pages" => o.real_pages = v.parse().unwrap_or_else(|_| usage()),
+            "--memory-mb" => o.memory_mb = v.parse().unwrap_or_else(|_| usage()),
             "--add-fonts" => o.add_fonts = Some(v.split(',').map(|n| n.trim().to_ascii_uppercase()).filter(|n| !n.is_empty()).collect()),
             "--printer-fonts" => match v.to_ascii_lowercase().as_str() {
                 "0" | "false" | "no" | "off" => o.printer_fonts = false,
@@ -506,11 +506,11 @@ fn run(o: Opts) -> Result<(), String> {
     }
     // the port's settings (config.toml); Setup's GVWIN.INI template is not used
     {
-        use gvwin::frontend::settings::{self, PAGES_PER_MB};
+        use gvwin::frontend::settings;
         if settings::load(&run_dir)?.missing {
             let mut s = settings::Settings::default();
             s.machine.disk = o.out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or("GVWIN001.DSK".into());
-            s.machine.memory_mb = (o.real_pages / PAGES_PER_MB).clamp(1, settings::MAX_MEMORY_MB);
+            s.machine.memory_mb = o.memory_mb.clamp(1, settings::MAX_MEMORY_MB);
             let path = run_dir.join(settings::FILE_NAME);
             std::fs::write(&path, settings::render(&s)).map_err(|e| format!("{}: {e}", path.display()))?;
         }

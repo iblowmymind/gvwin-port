@@ -43,6 +43,8 @@ struct Shared {
     /// latest visible workspace rectangle/scroll position for IME positioning
     ime_view: gvwin::frontend::hostwin::ImeView,
     help: Option<Viewer>,
+    /// the About box GlobalView asked for (Help menu > About GV Win)
+    about: Option<gvwin::helpview::about::About>,
 }
 
 /// GV Admin task: boot the NS Installer from the boot stream and feed it the task's script
@@ -167,14 +169,32 @@ struct HelpConfig {
     headless: bool,
     /// the GVWin directory (the document filters are there)
     gvwin_dir: std::path::PathBuf,
+    /// what the About box shows
+    about: gvwin::helpview::about::AboutInfo,
 }
 
-fn run_help(shared: &RefCell<Shared>, req: HelpRequest, headless: bool) -> bool {
+fn run_help(shared: &RefCell<Shared>, req: HelpRequest, cfg: &HelpConfig) -> bool {
     eprintln!("help: {req:?}");
-    let (path, context, about) = match req {
-        HelpRequest::Index(path) => (path, None, false),
-        HelpRequest::Context(path, ctx) => (path, Some(ctx), false),
-        HelpRequest::About(path) => (path, None, true),
+    let headless = cfg.headless;
+    let (path, context) = match req {
+        HelpRequest::Index(path) => (path, None),
+        HelpRequest::Context(path, ctx) => (path, Some(ctx)),
+        // GVWHELP's "GuamAboutBox" dialog: this port's About box
+        HelpRequest::About(_) => {
+            if headless {
+                return false;
+            }
+            return match gvwin::helpview::about::About::open(&cfg.about, &cfg.gvwin_dir) {
+                Ok(a) => {
+                    shared.borrow_mut().about = Some(a);
+                    true
+                }
+                Err(e) => {
+                    eprintln!("gvwin about: {e}");
+                    false
+                }
+            };
+        }
         HelpRequest::Tutorial(line) => {
             let mut parts = line.split_whitespace();
             let Some(prog) = parts.next() else { return false };
@@ -184,7 +204,7 @@ fn run_help(shared: &RefCell<Shared>, req: HelpRequest, headless: bool) -> bool 
     if headless {
         return false;
     }
-    match Viewer::open(&path, context, about) {
+    match Viewer::open(&path, context) {
         Ok(viewer) => {
             shared.borrow_mut().help = Some(viewer);
             true
@@ -197,12 +217,12 @@ fn run_help(shared: &RefCell<Shared>, req: HelpRequest, headless: bool) -> bool 
 }
 
 fn help_service(shared: Rc<RefCell<Shared>>, cfg: &HelpConfig) -> HelpService {
-    let headless = cfg.headless;
+    let c = cfg.clone();
     HelpService::new(
         cfg.help_file.clone(),
         cfg.sysmsg_file.clone(),
         cfg.tutorial.clone(),
-        Box::new(move |req| run_help(&shared, req, headless)),
+        Box::new(move |req| run_help(&shared, req, &c)),
     )
 }
 
@@ -216,6 +236,7 @@ fn missing_help_file_does_not_open_a_pane() {
         tutorial: String::new(),
         headless: false,
         gvwin_dir: Default::default(),
+        about: Default::default(),
     });
     let request: Vec<u8> = [4u32, 12, 0].into_iter().flat_map(u32::to_le_bytes).collect();
     let response: Vec<u8> = [5u32, 12, 1].into_iter().flat_map(u32::to_le_bytes).collect();
@@ -638,6 +659,7 @@ fn run(cfg: Config) -> Result<(), String> {
         tutorial: gvwin::frontend::settings::nonempty(&cfg.settings.help.tutorial).unwrap_or_default().to_string(),
         headless: cfg.headless,
         gvwin_dir: cfg.gvwin_dir.clone(),
+        about: gvwin::helpview::about::AboutInfo::from_config(&cfg, &gvwin::helpview::about::host_platform()),
     }, drives(&cfg), InstallConfig {
         // GVWADMIN / the installer path start INSTALAG with /p=<GVWin directory>
         dir: if admin_task.is_some() || cfg.boot_from == "stream" {
@@ -1150,6 +1172,7 @@ fn run_window(
     let mut close_sent: Option<Instant> = None;
     let mut dlg_down = false;
     let mut help: Option<Panel> = None;
+    let mut about_box: Option<gvwin::helpview::about::About> = None;
     let mut help_down = false;
     let mut ignore_help_buttons = [false; 3];
     loop {
@@ -1236,7 +1259,14 @@ fn run_window(
         }
         match host_win.as_mut().and_then(|h| h.menu_command()) {
             Some(gvwin::frontend::hostwin::MenuCommand::Help) if dialog.is_none() => {
-                run_help(shared, HelpRequest::Index(cfg.help_file.clone()), false);
+                run_help(shared, HelpRequest::Index(cfg.help_file.clone()), &HelpConfig {
+                    help_file: cfg.help_file.clone(),
+                    sysmsg_file: cfg.help_sysmsg_file.clone(),
+                    tutorial: String::new(),
+                    headless: false,
+                    gvwin_dir: cfg.gvwin_dir.clone(),
+                    about: Default::default(),
+                });
             }
             Some(gvwin::frontend::hostwin::MenuCommand::Terminate) if dialog.is_none() => {
                 dialog = Dialog::from_action(&WinAction::Terminate);
@@ -1288,6 +1318,39 @@ fn run_window(
             }
             dlg_down = down;
             show_host_cursor(&mut win, &mut host_cursor, true);
+            continue;
+        }
+        if let Some(a) = shared.borrow_mut().about.take() {
+            agents(m).keyboard.release_all();
+            buttons = [false; 3];
+            was_active = false;
+            about_box = Some(a);
+        }
+        if let Some(a) = &mut about_box {
+            if let Some(host) = host_win.as_mut() {
+                host.clear_pilot_cursor();
+            }
+            let (ww, wh) = client_size(&win, host_win.as_ref());
+            let (cw, ch) = (screen.width * scale, screen.height * scale);
+            let (vw, vh, ..) = view.bars(ww, wh, cw, ch);
+            let down = win.get_mouse_down(MouseButton::Left);
+            let mut close = client_mouse_pos(&win, host_win.as_ref(), MouseMode::Pass).is_some_and(|p| a.mouse((vw, vh), p, down));
+            for key in win.get_keys_pressed(KeyRepeat::No) {
+                close |= a.key(key);
+            }
+            shared.borrow_mut().warp = None;
+            win.set_cursor_style(minifb::CursorStyle::Arrow);
+            show_host_cursor(&mut win, &mut host_cursor, true);
+            screen.render(m);
+            display::upscale(&screen.pixels, screen.width, screen.height, scale, &mut scaled);
+            view.compose(&scaled, cw, ch, &mut frame_buf, ww, wh);
+            a.draw_over(&mut frame_buf, ww, (vw, vh));
+            win.update_with_buffer(&frame_buf, ww, wh).map_err(|e| e.to_string())?;
+            if close {
+                ignore_help_buttons = [MouseButton::Left, MouseButton::Right, MouseButton::Middle]
+                    .map(|button| win.get_mouse_down(button));
+                about_box = None;
+            }
             continue;
         }
         if let Some(viewer) = shared.borrow_mut().help.take() {

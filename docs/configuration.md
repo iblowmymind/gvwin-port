@@ -40,7 +40,7 @@ still works. The command-line options (`--size`, `--disk`, `--mono`, `--scale`,
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `disk` | `"GVWIN001.DSK"` | The virtual disk: a file in the GVWin directory, or a path. `--disk` overrides it. |
-| `memory_mb` | `16` | Real memory, 1–31 MB. 1 MB = 2048 of GVWin's 512-byte pages (`nRealPages`). 31 MB holds all of GlobalView's virtual memory, so nothing is paged to the disk; 32 MB and more stop Pilot at MP 915. With less than 16 MB, processing printer fonts can deadlock Pilot's paging ([Architecture](architecture.md)). |
+| `memory_mb` | `31` | Real memory, 1–31 MB. 1 MB = 2048 of GVWin's 512-byte pages (`nRealPages`). 31 MB holds all of GlobalView's virtual memory, so nothing is paged to the disk; 32 MB and more stop Pilot at MP 915. With less than 16 MB, processing printer fonts can deadlock Pilot's paging ([Architecture](architecture.md)). |
 | `virtual_memory_mb` | `64` | Virtual memory, 32–2048 MB (`nVirtualPages`). Pilot uses at most 32 MB (65536 pages) of it, whatever is offered (GlobalView's VM Stats shows 65536 pages in all); with less than 32 MB GlobalView does not finish starting. It must be more than `memory_mb`. |
 | `processor_id` | `"0200AA001234"` | The 48-bit processor ID: the workstation's XNS host and Ethernet address, 12 hex digits. Give every workstation on a network its own. On bare metal with the Ethernet network and no ID, the card's own address is used, as GVWin did. |
 

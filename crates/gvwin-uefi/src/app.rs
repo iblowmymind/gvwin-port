@@ -40,6 +40,8 @@ struct Shared {
     boot_file: Option<Vec<u8>>,
     /// a help file the help service opened, for the front end to show
     help: Option<gvwin::helpview::viewer::Viewer>,
+    /// the About box (Help menu > About GV Win)
+    about: Option<gvwin::helpview::about::About>,
 }
 
 /// The clipboard of CUTPASTE: there is no other program to exchange with, but GlobalView
@@ -81,21 +83,35 @@ struct UefiHost {
     clipboard: Rc<RefCell<MemoryClipboard>>,
     /// the GVWin directory: the Word-for-Word filter DLLs, and TEMP for their scratch files
     gvwin_dir: PathBuf,
-    /// [Help] HelpFile and HelpSystemMessageFile
+    /// GVWIN.HLP and GVSYSMSG.HLP
     help_files: (PathBuf, PathBuf),
+    /// what the About box shows
+    about: gvwin::helpview::about::AboutInfo,
 }
 
 /// GVWHELP's WinHelp calls: the help file opens in a panel over the workspace.
-fn open_help(shared: &Rc<RefCell<Shared>>, req: hostsvc::help::HelpRequest) -> bool {
+fn open_help(shared: &Rc<RefCell<Shared>>, req: hostsvc::help::HelpRequest, about: &gvwin::helpview::about::AboutInfo, dir: &Path) -> bool {
     use hostsvc::help::HelpRequest;
-    let (path, context, about) = match req {
-        HelpRequest::Index(p) => (p, None, false),
-        HelpRequest::Context(p, c) => (p, Some(c), false),
-        HelpRequest::About(p) => (p, None, true),
+    let (path, context) = match req {
+        HelpRequest::Index(p) => (p, None),
+        HelpRequest::Context(p, c) => (p, Some(c)),
+        // GVWHELP's "GuamAboutBox" dialog: this port's About box
+        HelpRequest::About(_) => {
+            return match gvwin::helpview::about::About::open(about, dir) {
+                Ok(a) => {
+                    shared.borrow_mut().about = Some(a);
+                    true
+                }
+                Err(e) => {
+                    eprintln!("about: {e}");
+                    false
+                }
+            };
+        }
         // the tutorial was a Windows program (ToolBook)
         HelpRequest::Tutorial(_) => return false,
     };
-    match gvwin::helpview::viewer::Viewer::open(&path, context, about) {
+    match gvwin::helpview::viewer::Viewer::open(&path, context) {
         Ok(v) => {
             shared.borrow_mut().help = Some(v);
             true
@@ -126,11 +142,12 @@ impl Host for UefiHost {
             ))),
             hostsvc::server::HELP => {
                 let shared = self.shared.clone();
+                let (about, dir) = (self.about.clone(), self.gvwin_dir.clone());
                 Some(Box::new(hostsvc::help::HelpService::new(
                     self.help_files.0.clone(),
                     self.help_files.1.clone(),
                     String::new(),
-                    Box::new(move |req| open_help(&shared, req)),
+                    Box::new(move |req| open_help(&shared, req, &about, &dir)),
                 )))
             }
             hostsvc::mslink::SERVER => Some(Box::new(hostsvc::mslink::MsLink::with_scratch(self.gvwin_dir.clone(), self.gvwin_dir.join("TEMP")))),
@@ -578,6 +595,11 @@ fn run() -> Result<String, String> {
         clipboard: Default::default(),
         gvwin_dir: cfg.gvwin_dir.clone(),
         help_files: (cfg.help_file.clone(), cfg.help_sysmsg_file.clone()),
+        about: {
+            let mut a = gvwin::helpview::about::AboutInfo::from_config(&cfg, "bare metal, x86-64 UEFI");
+            a.workspace = (ww, wh);
+            a
+        },
     };
     let mut ga = GuamAgents::new(&mut m, &acfg, Box::new(host))
         .map_err(|e| format!("{}: {e}", cfg.disk_path.display()))?;
@@ -650,6 +672,7 @@ fn run() -> Result<String, String> {
         dialog: None,
         dialog_opened: false,
         help: None,
+        about: None,
         left_down: false,
     };
     let result = ui.run(&cfg, &mut m, &gop, &mut inputs.borrow_mut());
@@ -691,6 +714,7 @@ struct Ui {
     dialog_opened: bool,
     /// the help viewer, over the workspace
     help: Option<gvwin::helpview::viewer::Panel>,
+    about: Option<gvwin::helpview::about::About>,
     left_down: bool,
 }
 
@@ -775,6 +799,10 @@ impl Ui {
                 }
             }
             open_notifications(m, &self.shared);
+            if let Some(a) = self.shared.borrow_mut().about.take() {
+                self.about = Some(a);
+                self.dialog_opened = true;
+            }
             if let Some(v) = self.shared.borrow_mut().help.take() {
                 self.help = Some(gvwin::helpview::viewer::Panel::new(v));
                 self.dialog_opened = true;
@@ -810,12 +838,16 @@ impl Ui {
                     let (stride, lut, invert) = (a.display.words_per_line(), a.display.clt, a.display.complemented);
                     changed = self.screen.convert(self.kind, stride, &lut, invert);
                 }
-                let overlaid = self.dialog.is_some() || self.help.is_some();
+                let overlaid = self.dialog.is_some() || self.help.is_some() || self.about.is_some();
+                let mut about = self.about.as_mut();
                 let dialog = self.dialog.as_ref().map(|d| &d.0);
                 let help = self.help.as_mut();
                 let font = &self.font;
                 let mut help = help;
                 let mut draw = |buf: &mut [u32], w: usize, h: usize| {
+                    if let Some(a) = about.as_mut() {
+                        a.draw_over(buf, w, (w, h));
+                    }
                     if let Some(p) = help.as_mut() {
                         p.draw_over(buf, w, (w, h));
                     }
@@ -856,7 +888,7 @@ impl Ui {
 
     fn cursor(&self, m: &mut Machine) -> (Cursor, i32, i32) {
         let (x, y) = self.pointer;
-        if self.dialog.is_some() || self.help.is_some() {
+        if self.dialog.is_some() || self.help.is_some() || self.about.is_some() {
             return (Cursor::Arrow, x, y);
         }
         let a = agents(m);
@@ -891,6 +923,9 @@ impl Ui {
                     (self.pointer.0 + mx).clamp(0, w - 1),
                     (self.pointer.1 + my).clamp(0, h - 1),
                 );
+                if self.about.is_some() {
+                    return self.about_mouse();
+                }
                 if self.help.is_some() {
                     return self.help_mouse(false);
                 }
@@ -903,6 +938,9 @@ impl Ui {
                 let (sx, sy) = ((x as i64 * sw as i64) >> 16, (y as i64 * sh as i64) >> 16);
                 let p = self.screen.to_workspace(sx, sy);
                 self.pointer = p;
+                if self.about.is_some() {
+                    return self.about_mouse();
+                }
                 if self.help.is_some() {
                     return self.help_mouse(false);
                 }
@@ -922,6 +960,9 @@ impl Ui {
                 let pressed = index == 0 && down && !self.left_down;
                 if index == 0 {
                     self.left_down = down;
+                }
+                if self.about.is_some() && self.dialog.is_none() {
+                    return self.about_mouse();
                 }
                 if self.help.is_some() && self.dialog.is_none() {
                     return self.help_mouse(pressed);
@@ -966,6 +1007,20 @@ impl Ui {
                 }
                 if self.dialog.is_some() {
                     return if down { self.dialog_key(scan) } else { None };
+                }
+                if let Some(a) = self.about.as_mut() {
+                    use gvwin::helpview::viewer::Key;
+                    let key = match scan {
+                        0x01 => Key::Escape,
+                        0x1c => Key::Enter,
+                        0x39 => Key::Space,
+                        _ => Key::Other,
+                    };
+                    if down && a.key(key) {
+                        self.about = None;
+                        self.screen.invalidate();
+                    }
+                    return None;
                 }
                 if let Some(p) = self.help.as_mut() {
                     use gvwin::helpview::viewer::Key;
@@ -1029,6 +1084,17 @@ impl Ui {
                     }
                 }
             }
+        }
+        None
+    }
+
+    /// The pointer over the About box: OK released over its button closes it.
+    fn about_mouse(&mut self) -> Option<Action> {
+        let (w, h) = (self.screen.width, self.screen.height);
+        let point = (self.pointer.0 as f32, self.pointer.1 as f32);
+        if self.about.as_mut()?.mouse((w, h), point, self.left_down) {
+            self.about = None;
+            self.screen.invalidate();
         }
         None
     }
