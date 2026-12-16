@@ -161,7 +161,7 @@ impl Machine {
 
     /// The processor agent's 20 ms Windows timer raises WP bit 15 (timeout tick).
     pub fn tick_timer(&mut self) {
-        let now = std::time::Instant::now();
+        let now = crate::clock::Instant::now();
         if now.duration_since(self.last_tick).as_millis() >= 20 {
             self.last_tick = now;
             self.wp |= 0x8000;

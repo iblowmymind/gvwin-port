@@ -116,8 +116,8 @@ pub struct Machine {
     pub display_flush_mode: u8,
     pub insns: u64,
     pub agents: Option<Box<dyn AgentBus>>,
-    pub it_base: std::time::Instant,
-    pub last_tick: std::time::Instant,
+    pub it_base: crate::clock::Instant,
+    pub last_tick: crate::clock::Instant,
 }
 
 pub const TRANSFER_BUDGET: i32 = 2000;
@@ -154,8 +154,8 @@ impl Machine {
             display_flush_mode: 0,
             insns: 0,
             agents: Some(Box::new(NullAgents)),
-            it_base: std::time::Instant::now(),
-            last_tick: std::time::Instant::now(),
+            it_base: crate::clock::Instant::now(),
+            last_tick: crate::clock::Instant::now(),
         }
     }
 

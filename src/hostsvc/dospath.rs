@@ -2,6 +2,7 @@
 //! On Windows they are used as they are. Elsewhere each drive letter maps to a host directory:
 //! GVWIN.INI `[Drives]` `C=/home/me` (a port-specific section); by default C: is the user's
 //! home directory, Z: the root of the file system (as in Wine), the other letters unmapped.
+//! On UEFI (bare metal) C: is the root of the volume GVWin was started from (the ESP).
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -12,7 +13,15 @@ pub struct Drives {
 
 impl Drives {
     pub fn new(entries: impl IntoIterator<Item = (char, PathBuf)>) -> Drives {
-        let mut map: HashMap<char, PathBuf> = entries.into_iter().map(|(c, p)| (c.to_ascii_uppercase(), p)).collect();
+        let mut map: HashMap<char, PathBuf> = entries
+            .into_iter()
+            .map(|(c, p)| (c.to_ascii_uppercase(), p))
+            .collect();
+        if cfg!(target_os = "uefi") {
+            // a path starting with \ is on the volume the program was loaded from
+            map.entry('C').or_insert_with(|| PathBuf::from("\\"));
+            return Drives { map };
+        }
         if !cfg!(windows) && !map.contains_key(&'C') {
             if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
                 map.insert('C', PathBuf::from(h));
@@ -31,11 +40,18 @@ impl Drives {
             return Some(PathBuf::from(dos));
         }
         let b = dos.as_bytes();
-        let (drive, rest) = if b.len() >= 2 && b[1] == b':' { ((b[0] as char).to_ascii_uppercase(), &dos[2..]) } else { ('C', dos) };
+        let (drive, rest) = if b.len() >= 2 && b[1] == b':' {
+            ((b[0] as char).to_ascii_uppercase(), &dos[2..])
+        } else {
+            ('C', dos)
+        };
         let mut p = self.map.get(&drive)?.clone();
         // as on DOS, ".." at the root of a drive stays there: never above the mapped directory
         let mut depth = 0usize;
-        for part in rest.split(['\\', '/']).filter(|s| !s.is_empty() && *s != ".") {
+        for part in rest
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty() && *s != ".")
+        {
             if part == ".." {
                 if depth > 0 {
                     p.pop();
@@ -65,7 +81,10 @@ impl Drives {
             }
         }
         let (_, c, rel) = best?;
-        let parts: Vec<String> = rel.components().map(|p| p.as_os_str().to_string_lossy().to_string()).collect();
+        let parts: Vec<String> = rel
+            .components()
+            .map(|p| p.as_os_str().to_string_lossy().to_string())
+            .collect();
         Some(format!("{c}:\\{}", parts.join("\\")))
     }
 
@@ -107,12 +126,24 @@ mod tests {
             return;
         }
         let d = Drives::new([('d', PathBuf::from("/data"))]);
-        assert_eq!(d.host(r"D:\X\..\Y\Z.TXT"), Some(PathBuf::from("/data/Y/Z.TXT")));
+        assert_eq!(
+            d.host(r"D:\X\..\Y\Z.TXT"),
+            Some(PathBuf::from("/data/Y/Z.TXT"))
+        );
         assert_eq!(d.host(r"Q:\A"), None);
-        assert_eq!(d.dos(std::path::Path::new("/data/Y/Z.TXT")).as_deref(), Some(r"D:\Y\Z.TXT"));
-        assert_eq!(d.dos(std::path::Path::new("/elsewhere/Z")).as_deref(), Some(r"Z:\elsewhere\Z"));
+        assert_eq!(
+            d.dos(std::path::Path::new("/data/Y/Z.TXT")).as_deref(),
+            Some(r"D:\Y\Z.TXT")
+        );
+        assert_eq!(
+            d.dos(std::path::Path::new("/elsewhere/Z")).as_deref(),
+            Some(r"Z:\elsewhere\Z")
+        );
         // ".." never climbs above the mapped directory, as DOS stops at the root
-        assert_eq!(d.host(r"D:\..\..\etc\X"), Some(PathBuf::from("/data/etc/X")));
+        assert_eq!(
+            d.host(r"D:\..\..\etc\X"),
+            Some(PathBuf::from("/data/etc/X"))
+        );
         assert_eq!(d.host(r"D:\A\..\..\B"), Some(PathBuf::from("/data/B")));
     }
 }

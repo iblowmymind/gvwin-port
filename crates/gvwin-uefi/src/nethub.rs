@@ -1,0 +1,81 @@
+//! Dodo's NetHub (github.com/devhawala/dodo): a TCP connection to the hub carrying each
+//! Ethernet frame as a 2-byte big-endian length and the frame, as the desktop builds'
+//! `[Network] Network_Type=NetHub` (src/frontend/net.rs). TCP/IP is the program's own small
+//! stack (netstack.rs) on the network card.
+//!
+//! The address comes from DHCP, or from GVWIN.INI `[UEFI] IPAddress`, `SubnetMask` and
+//! `Gateway`. `[Network] NetHubHost` must be an IPv4 address here (there is no name lookup).
+use crate::netstack::{ip_text, Ipv4Config, Stack};
+use mesa::agents::NetDevice;
+use std::time::Duration;
+
+pub fn parse_ip(s: &str) -> Option<[u8; 4]> {
+    let v: Vec<u8> = s.trim().split('.').map(|p| p.trim().parse().ok()).collect::<Option<_>>()?;
+    v.try_into().ok()
+}
+
+pub struct NetHub {
+    stack: Stack,
+    input: Vec<u8>,
+    lost: bool,
+}
+
+/// Connect to the hub at `host`:`port` through `link` (whose address is `mac`).
+pub fn connect(link: Box<dyn NetDevice>, mac: [u8; 6], ip: Option<Ipv4Config>, host: [u8; 4], port: u16) -> Result<NetHub, String> {
+    let seed = (mesa::clock::Instant::now().elapsed().as_nanos() as u32) ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]);
+    let mut stack = Stack::new(link, mac, ip, seed);
+    let cfg = stack.configure(Duration::from_secs(20)).map_err(|e| format!("{e} (set [UEFI] IPAddress for a static address)"))?;
+    eprintln!(
+        "net: IPv4 {} mask {}{} ({})",
+        ip_text(cfg.address),
+        ip_text(cfg.mask),
+        cfg.gateway.map(|g| format!(" gateway {}", ip_text(g))).unwrap_or_default(),
+        if ip.is_some() { "static" } else { "DHCP" }
+    );
+    stack.connect(host, port, Duration::from_secs(15)).map_err(|e| format!("NetHub {}:{port}: {e}", ip_text(host)))?;
+    eprintln!("net: connected to NetHub {}:{port}", ip_text(host));
+    Ok(NetHub { stack, input: Vec::new(), lost: false })
+}
+
+impl NetHub {
+    fn pump(&mut self) {
+        self.stack.poll();
+        self.input.extend(self.stack.read());
+        if !self.lost {
+            if let Some(why) = self.stack.closed() {
+                eprintln!("net: NetHub connection {why}");
+                self.lost = true;
+            }
+        }
+    }
+}
+
+impl NetDevice for NetHub {
+    fn send(&mut self, frame: &[u8]) -> bool {
+        self.pump();
+        let mut b = Vec::with_capacity(frame.len() + 2);
+        b.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+        b.extend_from_slice(frame);
+        self.stack.write(&b)
+    }
+
+    fn recv(&mut self) -> Option<Vec<u8>> {
+        self.pump();
+        if self.input.len() < 2 {
+            return None;
+        }
+        let n = u16::from_be_bytes([self.input[0], self.input[1]]) as usize;
+        if self.input.len() < 2 + n {
+            return None;
+        }
+        let f = self.input[2..2 + n].to_vec();
+        self.input.drain(..2 + n);
+        Some(f)
+    }
+}
+
+impl Drop for NetHub {
+    fn drop(&mut self) {
+        self.stack.abort();
+    }
+}

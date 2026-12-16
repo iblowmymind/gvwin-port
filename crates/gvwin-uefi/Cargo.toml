@@ -1,0 +1,23 @@
+[package]
+name = "gvwin-uefi"
+version = "0.1.0"
+edition = "2021"
+description = "GVWin on bare-metal x86-64 UEFI PCs"
+license = "MIT"
+
+[dependencies]
+gvwin = { path = "../.." }
+mesa = { path = "../mesa" }
+pilotfs = { path = "../pilotfs" }
+
+# std's io traits for lzma-rust2 do not build for UEFI (raw OS errors are usize there): the
+# crate's own Read trait is used on UEFI
+[target.'cfg(not(target_os = "uefi"))'.dependencies]
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
+
+[target.'cfg(target_os = "uefi")'.dependencies]
+lzma-rust2 = { version = "0.26", default-features = false, features = ["xz"] }
+
+[dev-dependencies]
+tar = { version = "0.4", default-features = false }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "encoder"] }

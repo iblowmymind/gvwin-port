@@ -26,7 +26,12 @@ impl RawDisk {
     /// Create (or truncate) a disk of `pages` zero pages. The file is extended with set_len, so
     /// on file systems with sparse files the zero pages take no space.
     pub fn create(path: &Path, pages: u64) -> io::Result<RawDisk> {
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
         file.set_len(pages * PAGE as u64)?;
         Ok(RawDisk { file, pages })
     }
@@ -47,13 +52,18 @@ impl PageStore for RawDisk {
     }
     fn write_page(&mut self, n: u64, buf: &[u8; PAGE]) -> io::Result<()> {
         if n >= self.pages {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "page beyond the end of the disk"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "page beyond the end of the disk",
+            ));
         }
         self.file.seek(SeekFrom::Start(n * PAGE as u64))?;
         self.file.write_all(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.file.flush()?;
+        // to the medium: on UEFI the firmware's FAT driver caches writes until then
+        self.file.sync_data()
     }
 }
 
@@ -99,7 +109,12 @@ const BLOCK_PAGES: u64 = 64;
 
 impl DynamicDisk {
     pub fn create(path: &Path, pages: u64) -> io::Result<DynamicDisk> {
-        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
         let nblocks = pages.div_ceil(BLOCK_PAGES);
         let table_off = 4096u64;
         let mut hdr = vec![0u8; 4096];
@@ -111,14 +126,24 @@ impl DynamicDisk {
         file.write_all(&vec![0u8; nblocks as usize * 8])?;
         let end = (table_off + nblocks * 8).div_ceil(4096) * 4096;
         file.set_len(end)?;
-        Ok(DynamicDisk { file, pages, block_pages: BLOCK_PAGES, table_off, table: vec![0; nblocks as usize], end })
+        Ok(DynamicDisk {
+            file,
+            pages,
+            block_pages: BLOCK_PAGES,
+            table_off,
+            table: vec![0; nblocks as usize],
+            end,
+        })
     }
     pub fn open(path: &Path) -> io::Result<DynamicDisk> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         let mut hdr = [0u8; 32];
         file.read_exact(&mut hdr)?;
         if &hdr[..8] != DYNAMIC_MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a GVWDSK container"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a GVWDSK container",
+            ));
         }
         let block_pages = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as u64;
         let pages = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
@@ -127,9 +152,19 @@ impl DynamicDisk {
         let mut raw = vec![0u8; nblocks * 8];
         file.seek(SeekFrom::Start(table_off))?;
         file.read_exact(&mut raw)?;
-        let table: Vec<u64> = raw.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let table: Vec<u64> = raw
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
         let end = file.metadata()?.len().div_ceil(4096) * 4096;
-        Ok(DynamicDisk { file, pages, block_pages, table_off, table, end })
+        Ok(DynamicDisk {
+            file,
+            pages,
+            block_pages,
+            table_off,
+            table,
+            end,
+        })
     }
     /// Bytes of storage in use.
     pub fn allocated_bytes(&self) -> u64 {
@@ -143,19 +178,26 @@ impl PageStore for DynamicDisk {
     }
     fn read_page(&mut self, n: u64, buf: &mut [u8; PAGE]) -> io::Result<()> {
         if n >= self.pages {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "page beyond the disk"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "page beyond the disk",
+            ));
         }
         let off = self.table[(n / self.block_pages) as usize];
         if off == 0 {
             buf.fill(0);
             return Ok(());
         }
-        self.file.seek(SeekFrom::Start(off + (n % self.block_pages) * PAGE as u64))?;
+        self.file
+            .seek(SeekFrom::Start(off + (n % self.block_pages) * PAGE as u64))?;
         self.file.read_exact(buf)
     }
     fn write_page(&mut self, n: u64, buf: &[u8; PAGE]) -> io::Result<()> {
         if n >= self.pages {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "page beyond the disk"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "page beyond the disk",
+            ));
         }
         let b = (n / self.block_pages) as usize;
         if self.table[b] == 0 {
@@ -166,10 +208,13 @@ impl PageStore for DynamicDisk {
             self.end += self.block_pages * PAGE as u64;
             self.file.set_len(self.end)?;
             self.table[b] = off;
-            self.file.seek(SeekFrom::Start(self.table_off + b as u64 * 8))?;
+            self.file
+                .seek(SeekFrom::Start(self.table_off + b as u64 * 8))?;
             self.file.write_all(&off.to_le_bytes())?;
         }
-        self.file.seek(SeekFrom::Start(self.table[b] + (n % self.block_pages) * PAGE as u64))?;
+        self.file.seek(SeekFrom::Start(
+            self.table[b] + (n % self.block_pages) * PAGE as u64,
+        ))?;
         self.file.write_all(buf)
     }
     fn flush(&mut self) -> io::Result<()> {

@@ -22,12 +22,12 @@ pub struct LauncherService {
     child: Option<Child>,
     reply: Option<u16>,
     done: bool,
-    last_check: std::time::Instant,
+    last_check: mesa::clock::Instant,
 }
 
 impl LauncherService {
     pub fn new(drives: Drives) -> Self {
-        LauncherService { drives, child: None, reply: None, done: false, last_check: std::time::Instant::now() }
+        LauncherService { drives, child: None, reply: None, done: false, last_check: mesa::clock::Instant::now() }
     }
 }
 
@@ -161,7 +161,7 @@ impl StreamService for LauncherService {
             return vec![[0u8, 2, (code >> 8) as u8, code as u8].to_vec()];
         }
         if self.child.is_some() && self.last_check.elapsed().as_millis() >= 1000 {
-            self.last_check = std::time::Instant::now();
+            self.last_check = mesa::clock::Instant::now();
             if let Some(Ok(Some(_))) = self.child.as_mut().map(|c| c.try_wait()) {
                 self.child = None;
                 self.done = true;

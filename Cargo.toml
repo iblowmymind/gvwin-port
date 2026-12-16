@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/mesa", "crates/pilotfs", "crates/pcl2pdf", "crates/winhelp", "crates/win16"]
+members = [".", "crates/mesa", "crates/pilotfs", "crates/pcl2pdf", "crates/winhelp", "crates/win16", "crates/gvwin-uefi"]
 resolver = "2"
 
 [package]
@@ -13,16 +13,24 @@ license = "BSD-3-Clause"
 mesa = { path = "crates/mesa" }
 pilotfs = { path = "crates/pilotfs" }
 pcl2pdf = { path = "crates/pcl2pdf" }
-minifb = { version = "0.28", default-features = false, features = ["x11"] }
-arboard = "3.7.0"
 miniz_oxide = "0.9.1"
-fontdue = "0.9"
 winhelp = { path = "crates/winhelp" }
 win16 = { path = "crates/win16" }
-tar = { version = "0.4", default-features = false }
-lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "optimization"] }
+
+# the hosted front end (window, clipboard, sound, shared libraries); the UEFI build
+# (crates/gvwin-uefi) uses the library without them
+[target.'cfg(not(target_os = "uefi"))'.dependencies]
+minifb = { version = "0.28", default-features = false, features = ["x11"] }
+arboard = "3.7.0"
 cpal = "0.15"
 libloading = "0.8"
+fontdue = "0.9"
+tar = { version = "0.4", default-features = false }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "optimization"] }
+
+# fontdue's SIMD code does not build for the soft-float UEFI target
+[target.'cfg(target_os = "uefi")'.dependencies]
+fontdue = { version = "0.9", default-features = false, features = ["hashbrown"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

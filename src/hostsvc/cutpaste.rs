@@ -28,8 +28,10 @@ pub trait Clipboard {
 
 /// The host clipboard (arboard): Unicode text and RGBA images, converted to and from the
 /// Windows formats CUTPASTE exchanged.
+#[cfg(not(target_os = "uefi"))]
 pub struct HostClipboard;
 
+#[cfg(not(target_os = "uefi"))]
 thread_local! {
     /// One clipboard connection for the life of the program: on X11 and Wayland the data put
     /// on the clipboard is served by this object, so it must outlive the request.
@@ -37,6 +39,7 @@ thread_local! {
 }
 
 /// Run `f` on the host clipboard; 7 (cannot open the clipboard) if there is none.
+#[cfg(not(target_os = "uefi"))]
 fn with<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, u32>) -> Result<T, u32> {
     CLIPBOARD.with(|c| {
         let mut c = c.borrow_mut();
@@ -47,6 +50,7 @@ fn with<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, u32>) -> Result<
     })
 }
 
+#[cfg(not(target_os = "uefi"))]
 impl Clipboard for HostClipboard {
     fn get_text(&mut self) -> Result<Vec<u8>, u32> {
         let t = with(|c| c.get_text().map_err(|_| 6u32))?;
@@ -77,7 +81,14 @@ impl Clipboard for HostClipboard {
         for &c in &p.pixels {
             bytes.extend_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]);
         }
-        with(|c| c.set_image(arboard::ImageData { width: p.width, height: p.height, bytes: bytes.into() }).map_err(|_| 1u32))
+        with(|c| {
+            c.set_image(arboard::ImageData {
+                width: p.width,
+                height: p.height,
+                bytes: bytes.into(),
+            })
+            .map_err(|_| 1u32)
+        })
     }
 }
 
@@ -116,7 +127,10 @@ impl CutPasteService {
 }
 
 fn short(code: u32, status: u32) -> Vec<u8> {
-    [code, 0xc, status].iter().flat_map(|v| v.to_le_bytes()).collect()
+    [code, 0xc, status]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect()
 }
 
 impl StreamService for CutPasteService {
@@ -126,7 +140,10 @@ impl StreamService for CutPasteService {
             return vec![short(cmd, 1)];
         }
         let out = match cmd {
-            2 => [3u32, 0x10, 0, 0x10000].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            2 => [3u32, 0x10, 0, 0x10000]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
             4 => {
                 if r.len() < 0x14 {
                     return vec![short(5, 1)];
@@ -141,7 +158,11 @@ impl StreamService for CutPasteService {
                 match data {
                     Ok(d) if max != 0 && d.len() > max => short(5, 4),
                     Ok(d) => {
-                        let mut v: Vec<u8> = [5u32, 0x14 + d.len() as u32, 0, format, d.len() as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+                        let mut v: Vec<u8> =
+                            [5u32, 0x14 + d.len() as u32, 0, format, d.len() as u32]
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes())
+                                .collect();
                         v.extend_from_slice(&d);
                         v
                     }
@@ -182,7 +203,11 @@ mod tests {
     struct Mem(Vec<u8>);
     impl Clipboard for Mem {
         fn get_text(&mut self) -> Result<Vec<u8>, u32> {
-            if self.0.is_empty() { Err(6) } else { Ok(self.0.clone()) }
+            if self.0.is_empty() {
+                Err(6)
+            } else {
+                Ok(self.0.clone())
+            }
         }
         fn set_text(&mut self, a: &[u8]) -> Result<(), u32> {
             self.0 = a.to_vec();
@@ -203,11 +228,20 @@ mod tests {
     #[test]
     fn put_then_get() {
         let mut s = CutPasteService::new(Box::new(Mem::default()));
-        assert_eq!(s.receive(&req(&[4, 0x14, 0, 1, 0], &[]), None), vec![short(5, 6)]);
-        assert_eq!(s.receive(&req(&[6, 0x17, 0, 1, 3], b"abc"), None), vec![short(7, 0)]);
+        assert_eq!(
+            s.receive(&req(&[4, 0x14, 0, 1, 0], &[]), None),
+            vec![short(5, 6)]
+        );
+        assert_eq!(
+            s.receive(&req(&[6, 0x17, 0, 1, 3], b"abc"), None),
+            vec![short(7, 0)]
+        );
         let r = s.receive(&req(&[4, 0x14, 0, 1, 0], &[]), None);
         assert_eq!(r[0], req(&[5, 0x17, 0, 1, 3], b"abc"));
-        assert_eq!(s.receive(&req(&[4, 0x14, 0, 1, 2], &[]), None), vec![short(5, 4)]);
+        assert_eq!(
+            s.receive(&req(&[4, 0x14, 0, 1, 2], &[]), None),
+            vec![short(5, 4)]
+        );
     }
     #[test]
     fn dib_roundtrip() {

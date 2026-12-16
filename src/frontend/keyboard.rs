@@ -127,6 +127,7 @@ const BUILTIN: &str = "1 13 13 0 0\n2 14 14 0 0\n4 15 15 0 0\n12 85 85 0 0\n13 6
 
 /// Translate a minifb key into the Windows (VK, scan code, extended) triple GVWMAIN would
 /// have received from Windows for the same physical key on a US 102-key keyboard.
+#[cfg(not(target_os = "uefi"))]
 pub fn pc_key(k: minifb::Key) -> Option<PcKey> {
     use minifb::Key::*;
     let (vk, scan, ext) = match k {

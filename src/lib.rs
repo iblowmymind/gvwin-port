@@ -7,6 +7,11 @@
 //!                      NATIVINS.DLL did during Setup), used by `gvmkdisk`.
 //! * `crates/pcl2pdf` – LaserJet (PCL, Xerox printer fonts) output -> PDF.
 //! * this crate      – host integration, window/UI, binaries.
+//!
+//! Built for UEFI (`crates/gvwin-uefi`, bare-metal PCs) the library leaves out what needs a
+//! hosted operating system: the window, sound, help viewer, host clipboard, ODBC, networking
+//! and the packaged-build data directory.
+pub mod fat32;
 pub mod frontend;
 pub mod helpview;
 pub mod hostsvc;

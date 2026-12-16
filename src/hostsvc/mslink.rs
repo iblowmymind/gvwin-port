@@ -35,6 +35,8 @@ pub struct MsLink {
     /// the conversion's string lengths
     lens: [usize; 4],
     work: Option<PathBuf>,
+    /// where scratch directories go (default: the system's temporary directory)
+    scratch: Option<PathBuf>,
 }
 
 fn le16(b: &[u8], o: usize) -> u16 {
@@ -55,7 +57,15 @@ fn slot16(v: u16) -> Vec<u8> {
 
 impl MsLink {
     pub fn new(dll_dir: PathBuf) -> MsLink {
-        MsLink { dll_dir, input: Vec::new(), want: Want::Request, lens: [0; 4], work: None }
+        MsLink { dll_dir, input: Vec::new(), want: Want::Request, lens: [0; 4], work: None, scratch: None }
+    }
+
+    /// Scratch directories under `scratch` instead of the system's temporary directory (UEFI
+    /// has none).
+    pub fn with_scratch(dll_dir: PathBuf, scratch: PathBuf) -> MsLink {
+        let mut m = MsLink::new(dll_dir);
+        m.scratch = Some(scratch);
+        m
     }
 
     /// The scratch directory standing for drive C: (MSLINK used %TEMP% or C:\TEMP).
@@ -63,7 +73,11 @@ impl MsLink {
         if let Some(w) = &self.work {
             return w.clone();
         }
-        let d = std::env::temp_dir().join(format!("gvwin-mslink-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        let root = self.scratch.clone().unwrap_or_else(std::env::temp_dir);
+        // no process ids on UEFI
+        let pid = if cfg!(target_os = "uefi") { 0 } else { std::process::id() };
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let d = root.join(format!("gvwin-mslink-{pid}-{nanos}"));
         let _ = std::fs::create_dir_all(&d);
         self.work = Some(d.clone());
         d

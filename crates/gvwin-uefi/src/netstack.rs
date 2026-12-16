@@ -1,0 +1,758 @@
+//! A small IPv4 stack over an Ethernet link, enough for one TCP connection to Dodo's NetHub:
+//! ARP, DHCP (or a static address), ICMP echo replies and a TCP client. The firmware's own
+//! TCP/IP is often absent (OVMF builds without it, PCs whose "network stack" setup option is
+//! off), while the network card's Simple Network Protocol is there.
+//!
+//! Everything runs when the stack is polled; there are no threads or interrupts.
+use mesa::agents::NetDevice;
+use mesa::clock::Instant;
+use std::time::Duration;
+
+const ETH_IP: u16 = 0x0800;
+const ETH_ARP: u16 = 0x0806;
+const BROADCAST: [u8; 6] = [0xff; 6];
+const MSS: usize = 1460;
+const WINDOW: u16 = 65535;
+
+const FIN: u8 = 0x01;
+const SYN: u8 = 0x02;
+const RST: u8 = 0x04;
+const PSH: u8 = 0x08;
+const ACK: u8 = 0x10;
+
+pub fn checksum(chunks: &[&[u8]]) -> u16 {
+    let mut sum = 0u32;
+    let mut odd: Option<u8> = None;
+    for c in chunks {
+        for &b in c.iter() {
+            match odd.take() {
+                Some(h) => sum += u16::from_be_bytes([h, b]) as u32,
+                None => odd = Some(b),
+            }
+        }
+    }
+    if let Some(h) = odd {
+        sum += (h as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn be16(b: &[u8], o: usize) -> u16 {
+    u16::from_be_bytes([b[o], b[o + 1]])
+}
+fn be32(b: &[u8], o: usize) -> u32 {
+    u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+fn ip4(b: &[u8], o: usize) -> [u8; 4] {
+    [b[o], b[o + 1], b[o + 2], b[o + 3]]
+}
+
+pub fn ip_text(a: [u8; 4]) -> String {
+    format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv4Config {
+    pub address: [u8; 4],
+    pub mask: [u8; 4],
+    pub gateway: Option<[u8; 4]>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum TcpState {
+    /// waiting for the next hop's Ethernet address
+    Resolving,
+    SynSent,
+    Established,
+    Closed,
+}
+
+struct Tcp {
+    remote: [u8; 4],
+    hop: [u8; 4],
+    remote_mac: [u8; 6],
+    lport: u16,
+    rport: u16,
+    state: TcpState,
+    iss: u32,
+    snd_una: u32,
+    snd_nxt: u32,
+    rcv_nxt: u32,
+    peer_window: u32,
+    peer_mss: usize,
+    /// data from snd_una on; the first snd_nxt - snd_una bytes have been sent
+    out: Vec<u8>,
+    rx: Vec<u8>,
+    last_tx: Instant,
+    rto: Duration,
+    why: String,
+}
+
+pub struct Stack {
+    link: Box<dyn NetDevice>,
+    mac: [u8; 6],
+    pub config: Option<Ipv4Config>,
+    arp: Vec<([u8; 4], [u8; 6])>,
+    dhcp: Option<Dhcp>,
+    tcp: Option<Tcp>,
+    ip_id: u16,
+    seed: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DhcpState {
+    Discovering,
+    Requesting { offered: [u8; 4], server: [u8; 4] },
+}
+
+struct Dhcp {
+    xid: u32,
+    state: DhcpState,
+    mask: [u8; 4],
+    router: Option<[u8; 4]>,
+    sent: Option<Instant>,
+}
+
+impl Stack {
+    pub fn new(
+        link: Box<dyn NetDevice>,
+        mac: [u8; 6],
+        config: Option<Ipv4Config>,
+        seed: u32,
+    ) -> Stack {
+        Stack {
+            link,
+            mac,
+            config,
+            arp: Vec::new(),
+            dhcp: None,
+            tcp: None,
+            ip_id: seed as u16,
+            seed: seed | 1,
+        }
+    }
+
+    fn random(&mut self) -> u32 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 17;
+        self.seed ^= self.seed << 5;
+        self.seed
+    }
+
+    fn eth(&mut self, dst: [u8; 6], kind: u16, payload: &[u8]) {
+        let mut f = Vec::with_capacity(14 + payload.len().max(46));
+        f.extend_from_slice(&dst);
+        f.extend_from_slice(&self.mac);
+        f.extend_from_slice(&kind.to_be_bytes());
+        f.extend_from_slice(payload);
+        if f.len() < 60 {
+            f.resize(60, 0);
+        }
+        self.link.send(&f);
+    }
+
+    fn my_ip(&self) -> [u8; 4] {
+        self.config.map_or([0; 4], |c| c.address)
+    }
+
+    fn ipv4(&mut self, dst_mac: [u8; 6], dst: [u8; 4], proto: u8, payload: &[u8]) {
+        self.ip_id = self.ip_id.wrapping_add(1);
+        let mut h = [0u8; 20];
+        h[0] = 0x45;
+        h[2..4].copy_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
+        h[4..6].copy_from_slice(&self.ip_id.to_be_bytes());
+        h[6] = 0x40;
+        h[8] = 64;
+        h[9] = proto;
+        h[12..16].copy_from_slice(&self.my_ip());
+        h[16..20].copy_from_slice(&dst);
+        let c = checksum(&[&h]);
+        h[10..12].copy_from_slice(&c.to_be_bytes());
+        let mut p = h.to_vec();
+        p.extend_from_slice(payload);
+        self.eth(dst_mac, ETH_IP, &p);
+    }
+
+    fn arp(&mut self, oper: u16, tha: [u8; 6], tpa: [u8; 4], dst: [u8; 6]) {
+        let mut a = Vec::with_capacity(28);
+        a.extend_from_slice(&[0, 1, 8, 0, 6, 4]);
+        a.extend_from_slice(&oper.to_be_bytes());
+        a.extend_from_slice(&self.mac);
+        a.extend_from_slice(&self.my_ip());
+        a.extend_from_slice(&tha);
+        a.extend_from_slice(&tpa);
+        self.eth(dst, ETH_ARP, &a);
+    }
+
+    /// The next hop for `dst`: itself on the local network, else the gateway.
+    fn next_hop(&self, dst: [u8; 4]) -> Option<[u8; 4]> {
+        let c = self.config?;
+        let local = (0..4).all(|i| dst[i] & c.mask[i] == c.address[i] & c.mask[i]);
+        if local {
+            Some(dst)
+        } else {
+            c.gateway
+        }
+    }
+
+    fn arp_lookup(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
+        self.arp.iter().find(|e| e.0 == ip).map(|e| e.1)
+    }
+
+    /// Process what arrived and run the timers.
+    pub fn poll(&mut self) {
+        for _ in 0..64 {
+            let Some(f) = self.link.recv() else { break };
+            self.frame(&f);
+        }
+        self.timers();
+    }
+
+    fn frame(&mut self, f: &[u8]) {
+        if f.len() < 14 {
+            return;
+        }
+        let src_mac: [u8; 6] = f[6..12].try_into().unwrap();
+        let p = &f[14..];
+        match be16(f, 12) {
+            ETH_ARP if p.len() >= 28 => {
+                let (oper, spa, tpa) = (be16(p, 6), ip4(p, 14), ip4(p, 24));
+                let sha: [u8; 6] = p[8..14].try_into().unwrap();
+                if spa != [0; 4] {
+                    self.arp.retain(|e| e.0 != spa);
+                    self.arp.push((spa, sha));
+                    if let Some(t) = self.tcp.as_mut().filter(|t| t.state == TcpState::Resolving && t.hop == spa) {
+                        t.last_tx = Instant::now() - Duration::from_secs(10);
+                    }
+                }
+                if oper == 1 && self.config.is_some() && tpa == self.my_ip() {
+                    self.arp(2, sha, spa, sha);
+                }
+            }
+            ETH_IP if p.len() >= 20 && p[0] >> 4 == 4 => {
+                let ihl = ((p[0] & 15) as usize) * 4;
+                let total = (be16(p, 2) as usize).min(p.len());
+                if total < ihl || be16(p, 6) & 0x3fff != 0 {
+                    return; // malformed or a fragment
+                }
+                let (src, dst, proto) = (ip4(p, 12), ip4(p, 16), p[9]);
+                let body = &p[ihl..total];
+                let for_us = self.config.is_some_and(|c| c.address == dst);
+                match proto {
+                    17 if body.len() >= 8 && be16(body, 2) == 68 => self.dhcp_reply(&body[8..]),
+                    1 if for_us && body.len() >= 8 && body[0] == 8 => {
+                        // echo request -> echo reply
+                        let mut r = body.to_vec();
+                        r[0] = 0;
+                        r[2..4].fill(0);
+                        let c = checksum(&[&r]);
+                        r[2..4].copy_from_slice(&c.to_be_bytes());
+                        self.ipv4(src_mac, src, 1, &r);
+                    }
+                    6 if for_us && body.len() >= 20 => self.tcp_segment(src, body),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------------------- DHCP
+
+    fn dhcp_send(&mut self) {
+        let Some(d) = self.dhcp.as_mut() else { return };
+        let mut m = vec![0u8; 240];
+        m[0] = 1;
+        m[1] = 1;
+        m[2] = 6;
+        m[4..8].copy_from_slice(&d.xid.to_be_bytes());
+        m[10] = 0x80; // replies broadcast: there is no address yet
+        m[28..34].copy_from_slice(&self.mac);
+        m[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        match d.state {
+            DhcpState::Discovering => m.extend_from_slice(&[53, 1, 1]),
+            DhcpState::Requesting { offered, server } => {
+                m.extend_from_slice(&[53, 1, 3, 50, 4]);
+                m.extend_from_slice(&offered);
+                m.extend_from_slice(&[54, 4]);
+                m.extend_from_slice(&server);
+            }
+        }
+        m.extend_from_slice(&[55, 3, 1, 3, 6, 255]);
+        d.sent = Some(Instant::now());
+        let mut udp = Vec::with_capacity(8 + m.len());
+        udp.extend_from_slice(&68u16.to_be_bytes());
+        udp.extend_from_slice(&67u16.to_be_bytes());
+        udp.extend_from_slice(&((8 + m.len()) as u16).to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(&m);
+        // from 0.0.0.0 to everyone
+        let saved = self.config.take();
+        self.ipv4(BROADCAST, [255; 4], 17, &udp);
+        self.config = saved;
+    }
+
+    fn dhcp_reply(&mut self, m: &[u8]) {
+        let Some(d) = self.dhcp.as_ref() else { return };
+        if m.len() < 240 || m[0] != 2 || be32(m, 4) != d.xid || m[236..240] != [99, 130, 83, 99] {
+            return;
+        }
+        let yiaddr = ip4(m, 16);
+        let (mut kind, mut server, mut mask, mut router) = (0u8, None, None, None);
+        let mut i = 240;
+        while i + 1 < m.len() && m[i] != 255 {
+            if m[i] == 0 {
+                i += 1;
+                continue;
+            }
+            let (code, len) = (m[i], m[i + 1] as usize);
+            let v = &m[(i + 2).min(m.len())..(i + 2 + len).min(m.len())];
+            match code {
+                53 if !v.is_empty() => kind = v[0],
+                54 if v.len() >= 4 => server = Some(ip4(v, 0)),
+                1 if v.len() >= 4 => mask = Some(ip4(v, 0)),
+                3 if v.len() >= 4 => router = Some(ip4(v, 0)),
+                _ => {}
+            }
+            i += 2 + len;
+        }
+        let d = self.dhcp.as_mut().unwrap();
+        match (d.state, kind) {
+            (DhcpState::Discovering, 2) => {
+                d.state = DhcpState::Requesting {
+                    offered: yiaddr,
+                    server: server.unwrap_or([0; 4]),
+                };
+                d.mask = mask.unwrap_or([255, 255, 255, 0]);
+                d.router = router;
+                self.dhcp_send();
+            }
+            (DhcpState::Requesting { offered, .. }, 5) if offered == yiaddr => {
+                let (m, r) = (mask.unwrap_or(d.mask), router.or(d.router));
+                self.config = Some(Ipv4Config {
+                    address: yiaddr,
+                    mask: m,
+                    gateway: r,
+                });
+                self.dhcp = None;
+            }
+            (DhcpState::Requesting { .. }, 6) => {
+                d.state = DhcpState::Discovering;
+                self.dhcp_send();
+            }
+            _ => {}
+        }
+    }
+
+    /// An address: the static one, or one by DHCP (waiting up to `timeout`).
+    pub fn configure(&mut self, timeout: Duration) -> Result<Ipv4Config, String> {
+        if let Some(c) = self.config {
+            // announce it (gratuitous ARP)
+            self.arp(1, [0; 6], c.address, BROADCAST);
+            return Ok(c);
+        }
+        let xid = self.random();
+        self.dhcp = Some(Dhcp {
+            xid,
+            state: DhcpState::Discovering,
+            mask: [255, 255, 255, 0],
+            router: None,
+            sent: None,
+        });
+        self.dhcp_send();
+        let t = Instant::now();
+        while t.elapsed() < timeout {
+            self.poll();
+            if let Some(c) = self.config {
+                return Ok(c);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.dhcp = None;
+        Err("no answer from a DHCP server".into())
+    }
+
+    // -------------------------------------------------------------------------------- TCP
+
+    fn tcp_send(&mut self, flags: u8, seq: u32, data: &[u8], mss_option: bool) {
+        let Some(t) = self.tcp.as_ref() else { return };
+        let (remote, rmac, lport, rport, ack) =
+            (t.remote, t.remote_mac, t.lport, t.rport, t.rcv_nxt);
+        let hl = if mss_option { 24 } else { 20 };
+        let mut s = vec![0u8; hl];
+        s[0..2].copy_from_slice(&lport.to_be_bytes());
+        s[2..4].copy_from_slice(&rport.to_be_bytes());
+        s[4..8].copy_from_slice(&seq.to_be_bytes());
+        s[8..12].copy_from_slice(&(if flags & ACK != 0 { ack } else { 0 }).to_be_bytes());
+        s[12] = ((hl / 4) as u8) << 4;
+        s[13] = flags;
+        s[14..16].copy_from_slice(&WINDOW.to_be_bytes());
+        if mss_option {
+            s[20..24].copy_from_slice(&[2, 4, (MSS >> 8) as u8, MSS as u8]);
+        }
+        s.extend_from_slice(data);
+        let me = self.my_ip();
+        let len = (s.len() as u16).to_be_bytes();
+        let c = checksum(&[&me, &remote, &[0, 6], &len, &s]);
+        s[16..18].copy_from_slice(&c.to_be_bytes());
+        self.ipv4(rmac, remote, 6, &s);
+    }
+
+    /// Start opening a TCP connection (ARP, then SYN, as the stack is polled).
+    pub fn open(&mut self, remote: [u8; 4], port: u16) -> Result<(), String> {
+        let hop = self.next_hop(remote).ok_or("no route (no gateway for that address)")?;
+        let iss = self.random();
+        let lport = 49152 + (self.random() % 16000) as u16;
+        self.tcp = Some(Tcp {
+            remote,
+            hop,
+            remote_mac: [0; 6],
+            lport,
+            rport: port,
+            state: TcpState::Resolving,
+            iss,
+            snd_una: iss,
+            snd_nxt: iss.wrapping_add(1),
+            rcv_nxt: 0,
+            peer_window: 0,
+            peer_mss: 536,
+            out: Vec::new(),
+            rx: Vec::new(),
+            last_tx: Instant::now() - Duration::from_secs(10),
+            rto: Duration::from_secs(1),
+            why: String::new(),
+        });
+        self.timers();
+        Ok(())
+    }
+
+    /// Open a TCP connection, waiting up to `timeout`.
+    pub fn connect(&mut self, remote: [u8; 4], port: u16, timeout: Duration) -> Result<(), String> {
+        self.open(remote, port)?;
+        let t = Instant::now();
+        while t.elapsed() < timeout {
+            self.poll();
+            match self.tcp.as_ref().map(|t| t.state) {
+                Some(TcpState::Established) => return Ok(()),
+                Some(TcpState::Closed) => return Err(format!("connection refused ({})", self.tcp.as_ref().unwrap().why)),
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let what = match self.tcp.as_ref().map(|t| t.state) {
+            Some(TcpState::Resolving) => format!("{} does not answer ARP", ip_text(self.tcp.as_ref().unwrap().hop)),
+            _ => "no answer to the connection request".to_string(),
+        };
+        self.tcp = None;
+        Err(what)
+    }
+
+    fn tcp_segment(&mut self, src: [u8; 4], s: &[u8]) {
+        let Some(t) = self.tcp.as_mut() else { return };
+        if src != t.remote || be16(s, 0) != t.rport || be16(s, 2) != t.lport {
+            return;
+        }
+        let (seq, ack, flags) = (be32(s, 4), be32(s, 8), s[13]);
+        let off = ((s[12] >> 4) as usize * 4).min(s.len());
+        let data = &s[off..];
+        if flags & RST != 0 {
+            t.state = TcpState::Closed;
+            t.why = "reset by the peer".into();
+            return;
+        }
+        match t.state {
+            TcpState::SynSent => {
+                if flags & (SYN | ACK) == SYN | ACK && ack == t.iss.wrapping_add(1) {
+                    t.rcv_nxt = seq.wrapping_add(1);
+                    t.snd_una = ack;
+                    t.snd_nxt = ack;
+                    t.peer_window = be16(s, 14) as u32;
+                    // the MSS option
+                    let mut i = 20;
+                    while i + 1 < off {
+                        match s[i] {
+                            0 => break,
+                            1 => i += 1,
+                            2 if i + 3 < off => {
+                                t.peer_mss = (be16(s, i + 2) as usize).clamp(64, MSS);
+                                i += 4;
+                            }
+                            _ => i += (s[i + 1] as usize).max(2),
+                        }
+                    }
+                    t.state = TcpState::Established;
+                    let n = t.snd_nxt;
+                    self.tcp_send(ACK, n, &[], false);
+                }
+            }
+            TcpState::Established => {
+                if flags & ACK != 0 {
+                    let acked = ack.wrapping_sub(t.snd_una);
+                    let in_flight = t.snd_nxt.wrapping_sub(t.snd_una);
+                    if acked > 0 && acked <= in_flight {
+                        t.out.drain(..acked as usize);
+                        t.snd_una = ack;
+                        t.rto = Duration::from_secs(1);
+                        t.last_tx = Instant::now();
+                    }
+                    t.peer_window = be16(s, 14) as u32;
+                }
+                let mut reply = false;
+                if !data.is_empty() {
+                    if seq == t.rcv_nxt {
+                        t.rx.extend_from_slice(data);
+                        t.rcv_nxt = t.rcv_nxt.wrapping_add(data.len() as u32);
+                    }
+                    reply = true;
+                }
+                if flags & FIN != 0 && seq.wrapping_add(data.len() as u32) == t.rcv_nxt {
+                    t.rcv_nxt = t.rcv_nxt.wrapping_add(1);
+                    t.state = TcpState::Closed;
+                    t.why = "closed by the peer".into();
+                    reply = true;
+                }
+                if reply {
+                    let n = t.snd_nxt;
+                    self.tcp_send(ACK, n, &[], false);
+                }
+                self.tcp_output();
+            }
+            TcpState::Resolving | TcpState::Closed => {}
+        }
+    }
+
+    /// Send what the peer's window allows.
+    fn tcp_output(&mut self) {
+        loop {
+            let Some(t) = self.tcp.as_mut() else { return };
+            if t.state != TcpState::Established {
+                return;
+            }
+            let sent = t.snd_nxt.wrapping_sub(t.snd_una) as usize;
+            let window = (t.peer_window as usize).max(1).min(64 * 1024);
+            if sent >= t.out.len() || sent >= window {
+                return;
+            }
+            let n = (t.out.len() - sent).min(t.peer_mss).min(window - sent);
+            let chunk = t.out[sent..sent + n].to_vec();
+            let seq = t.snd_nxt;
+            if sent == 0 {
+                t.last_tx = Instant::now();
+            }
+            t.snd_nxt = t.snd_nxt.wrapping_add(n as u32);
+            self.tcp_send(ACK | PSH, seq, &chunk, false);
+        }
+    }
+
+    fn timers(&mut self) {
+        if self
+            .dhcp
+            .as_ref()
+            .is_some_and(|d| d.sent.is_some_and(|s| s.elapsed() > Duration::from_secs(2)))
+        {
+            self.dhcp_send();
+        }
+        let Some(t) = self.tcp.as_mut() else { return };
+        if t.last_tx.elapsed() < t.rto {
+            return;
+        }
+        match t.state {
+            TcpState::Resolving => {
+                t.last_tx = Instant::now();
+                t.rto = Duration::from_secs(1);
+                let hop = t.hop;
+                match self.arp_lookup(hop) {
+                    Some(mac) => {
+                        let t = self.tcp.as_mut().unwrap();
+                        t.remote_mac = mac;
+                        t.state = TcpState::SynSent;
+                        let iss = t.iss;
+                        self.tcp_send(SYN, iss, &[], true);
+                    }
+                    None => self.arp(1, [0; 6], hop, BROADCAST),
+                }
+            }
+            TcpState::SynSent => {
+                t.last_tx = Instant::now();
+                t.rto = (t.rto * 2).min(Duration::from_secs(8));
+                let iss = t.iss;
+                self.tcp_send(SYN, iss, &[], true);
+            }
+            TcpState::Established if t.snd_nxt != t.snd_una => {
+                // go back to the first unacknowledged byte
+                t.snd_nxt = t.snd_una;
+                t.rto = (t.rto * 2).min(Duration::from_secs(8));
+                self.tcp_output();
+            }
+            _ => {}
+        }
+    }
+
+    /// Queue data on the connection; false when it is closed.
+    pub fn write(&mut self, data: &[u8]) -> bool {
+        match self.tcp.as_mut() {
+            Some(t) if t.state == TcpState::Established => {
+                t.out.extend_from_slice(data);
+                self.tcp_output();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Data that arrived on the connection.
+    pub fn read(&mut self) -> Vec<u8> {
+        self.tcp
+            .as_mut()
+            .map(|t| std::mem::take(&mut t.rx))
+            .unwrap_or_default()
+    }
+
+    /// Why the connection is closed, if it is.
+    pub fn closed(&self) -> Option<String> {
+        match &self.tcp {
+            Some(t) if t.state == TcpState::Closed => Some(t.why.clone()),
+            None => Some("not connected".into()),
+            _ => None,
+        }
+    }
+
+    /// Reset the connection (when GlobalView ends).
+    pub fn abort(&mut self) {
+        if self
+            .tcp
+            .as_ref()
+            .is_some_and(|t| t.state == TcpState::Established)
+        {
+            let n = self.tcp.as_ref().unwrap().snd_nxt;
+            self.tcp_send(RST | ACK, n, &[], false);
+        }
+        self.tcp = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Two stacks joined by a wire.
+    #[derive(Clone, Default)]
+    struct Wire(Rc<RefCell<(Vec<Vec<u8>>, Vec<Vec<u8>>)>>, bool);
+    impl NetDevice for Wire {
+        fn send(&mut self, f: &[u8]) -> bool {
+            let mut w = self.0.borrow_mut();
+            if self.1 {
+                w.0.push(f.to_vec())
+            } else {
+                w.1.push(f.to_vec())
+            }
+            true
+        }
+        fn recv(&mut self) -> Option<Vec<u8>> {
+            let mut w = self.0.borrow_mut();
+            let q = if self.1 { &mut w.1 } else { &mut w.0 };
+            (!q.is_empty()).then(|| q.remove(0))
+        }
+    }
+
+    #[test]
+    fn checksums() {
+        // RFC 1071 example
+        assert_eq!(
+            checksum(&[&[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]]),
+            !0xddf2
+        );
+    }
+
+    /// A tiny peer: answers ARP, accepts one connection on port 3333 and echoes data.
+    fn peer(stack_ip: [u8; 4], wire: &mut Wire, rx: &mut Vec<u8>, state: &mut (u32, u32)) {
+        let me_mac = [2, 0, 0, 0, 0, 2];
+        let me_ip = [10, 0, 0, 2];
+        while let Some(f) = wire.recv() {
+            let src_mac: [u8; 6] = f[6..12].try_into().unwrap();
+            let mut out = Vec::new();
+            out.extend_from_slice(&src_mac);
+            out.extend_from_slice(&me_mac);
+            match be16(&f, 12) {
+                ETH_ARP if f[14 + 7] == 1 && ip4(&f, 14 + 24) == me_ip => {
+                    out.extend_from_slice(&ETH_ARP.to_be_bytes());
+                    out.extend_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
+                    out.extend_from_slice(&me_mac);
+                    out.extend_from_slice(&me_ip);
+                    out.extend_from_slice(&src_mac);
+                    out.extend_from_slice(&stack_ip);
+                    wire.send(&out);
+                }
+                ETH_IP if f[14 + 9] == 6 => {
+                    let s = &f[34..14 + be16(&f, 16) as usize];
+                    let (seq, flags) = (be32(s, 4), s[13]);
+                    let data = &s[((s[12] >> 4) as usize * 4)..];
+                    let (my_seq, their) = state;
+                    let mut reply = |fl: u8, seq: u32, ack: u32, payload: &[u8]| {
+                        let mut t = vec![0u8; 20];
+                        t[0..2].copy_from_slice(&3333u16.to_be_bytes());
+                        t[2..4].copy_from_slice(&be16(s, 0).to_be_bytes());
+                        t[4..8].copy_from_slice(&seq.to_be_bytes());
+                        t[8..12].copy_from_slice(&ack.to_be_bytes());
+                        t[12] = 5 << 4;
+                        t[13] = fl;
+                        t[14..16].copy_from_slice(&1000u16.to_be_bytes());
+                        t.extend_from_slice(payload);
+                        let mut ip = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, 6, 0, 0];
+                        ip[2..4].copy_from_slice(&((20 + t.len()) as u16).to_be_bytes());
+                        ip.extend_from_slice(&me_ip);
+                        ip.extend_from_slice(&stack_ip);
+                        let mut fr = out.clone();
+                        fr.extend_from_slice(&ETH_IP.to_be_bytes());
+                        fr.extend_from_slice(&ip);
+                        fr.extend_from_slice(&t);
+                        wire.send(&fr);
+                    };
+                    if flags & SYN != 0 {
+                        *their = seq.wrapping_add(1);
+                        *my_seq = 5000;
+                        reply(SYN | ACK, 4999, *their, &[]);
+                    } else if !data.is_empty() && seq == *their {
+                        *their = their.wrapping_add(data.len() as u32);
+                        rx.extend_from_slice(data);
+                        // acknowledge and echo
+                        let echo = data.to_vec();
+                        reply(ACK | PSH, *my_seq, *their, &echo);
+                        *my_seq = my_seq.wrapping_add(echo.len() as u32);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn connect_send_receive() {
+        let w = Wire::default();
+        let mut far = Wire(w.0.clone(), true);
+        let cfg = Ipv4Config { address: [10, 0, 0, 1], mask: [255, 255, 255, 0], gateway: None };
+        let mut s = Stack::new(Box::new(w.clone()), [2, 0, 0, 0, 0, 1], Some(cfg), 12345);
+        s.configure(Duration::from_millis(10)).unwrap();
+        let (mut got, mut st) = (Vec::new(), (0, 0));
+        s.open([10, 0, 0, 2], 3333).unwrap();
+        for _ in 0..20 {
+            peer(cfg.address, &mut far, &mut got, &mut st);
+            s.poll();
+        }
+        assert_eq!(s.closed(), None);
+        assert!(s.write(b"\x00\x03abc"));
+        for _ in 0..10 {
+            peer(cfg.address, &mut far, &mut got, &mut st);
+            s.poll();
+        }
+        assert_eq!(got, b"\x00\x03abc");
+        assert_eq!(s.read(), b"\x00\x03abc");
+        // no route off the local network without a gateway
+        assert!(s.open([192, 168, 1, 1], 1).is_err());
+    }
+}

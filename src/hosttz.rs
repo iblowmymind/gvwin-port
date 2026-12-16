@@ -53,6 +53,12 @@ pub fn host() -> Option<TimeParams> {
     Some(p)
 }
 
+/// No host time zone (UEFI: the firmware clock's zone is usually unspecified).
+#[cfg(not(any(unix, windows)))]
+pub fn host() -> Option<TimeParams> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

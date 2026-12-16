@@ -40,6 +40,10 @@ and the Launcher are further companions started from the `[AutoRun]` section of 
                      that runs the Word-For-Word document filter DLLs for the MSLINK service.
 * `crates/winhelp` – WinHelp 3.x reader (topics, phrases, links, contexts, keywords, fonts,
                      bitmaps, metafile screen shots).
+* `crates/gvwin-uefi` – GVWin on bare-metal x86-64 UEFI PCs: the files on the EFI system
+                     partition, the screen through GOP, USB / PS/2 input driven directly, SNP
+                     Ethernet (docs/baremetal.md). It uses the root crate's library, which leaves
+                     out its hosted-only modules on the UEFI target.
 * root crate:
   * `src/hostsvc`  – the companion programs' stream services (docs/hostsvc-re.md) and GV Admin's
                      boot stream and script feeder (docs/gvadmin-re.md);

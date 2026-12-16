@@ -4,7 +4,6 @@
 use super::Host;
 use crate::machine::Machine;
 
-
 fn rd(m: &Machine, a: u32) -> u16 {
     m.mem.peek(a).unwrap_or(0)
 }
@@ -69,6 +68,12 @@ impl ProcessorAgent {
     }
 }
 
+/// A debugging switch, read once (per-call lookups are slow where the environment belongs to
+/// the UEFI shell).
+fn trace_flag(cell: &'static std::sync::OnceLock<bool>, name: &str) -> bool {
+    *cell.get_or_init(|| std::env::var_os(name).is_some())
+}
+
 // ------------------------------------------------------------------ disk (1)
 pub struct DiskAgent {
     file: Option<Box<dyn pilotfs::PageStore>>,
@@ -81,10 +86,20 @@ impl DiskAgent {
         // a plain GVWIN001.DSK or a dynamically allocated GVWDSK container
         let file = pilotfs::open_disk(path)?;
         let pages = file.pages();
-        Ok(DiskAgent { file: Some(file), cylinders: (pages >> 5).min(65535) as u16, reads: 0, writes: 0 })
+        Ok(DiskAgent {
+            file: Some(file),
+            cylinders: (pages >> 5).min(65535) as u16,
+            reads: 0,
+            writes: 0,
+        })
     }
     pub fn none() -> DiskAgent {
-        DiskAgent { file: None, cylinders: 0, reads: 0, writes: 0 }
+        DiskAgent {
+            file: None,
+            cylinders: 0,
+            reads: 0,
+            writes: 0,
+        }
     }
     pub fn init(&mut self, m: &mut Machine, f: u32) {
         wrl(m, f, 0); // nextIOCB
@@ -114,11 +129,21 @@ impl DiskAgent {
         while iocb != 0 && guard < 10000 {
             guard += 1;
             if rd(m, iocb + 21) == 0 {
-                let trace = std::env::var_os("GVWIN_TRACE_DISK").is_some();
-                let before = (rd(m, iocb + 14), rd(m, iocb + 15), rd(m, iocb + 19), rd(m, iocb + 20), rdl(m, iocb + 16));
+                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let trace = trace_flag(&TRACE, "GVWIN_TRACE_DISK");
+                let before = (
+                    rd(m, iocb + 14),
+                    rd(m, iocb + 15),
+                    rd(m, iocb + 19),
+                    rd(m, iocb + 20),
+                    rdl(m, iocb + 16),
+                );
                 let status = self.execute(m, iocb);
                 if trace {
-                    eprintln!("disk: cyl={} hs={:#06x} cmd={} count={} data={:#x} -> status {}", before.0, before.1, before.2, before.3, before.4, status);
+                    eprintln!(
+                        "disk: cyl={} hs={:#06x} cmd={} count={} data={:#x} -> status {}",
+                        before.0, before.1, before.2, before.3, before.4, status
+                    );
                 }
                 wr(m, iocb + 21, status);
                 let sel = rd(m, f + 2);
@@ -147,7 +172,9 @@ impl DiskAgent {
         let lba = ((cyl * 2 + head) << 4) + sector;
         let incr = rd(m, iocb + 18) != 0;
         let mut data = rdl(m, iocb + 16);
-        let Some(file) = self.file.as_mut() else { return 2 };
+        let Some(file) = self.file.as_mut() else {
+            return 2;
+        };
         // GVWMAIN 0x12af0 / 0x12c04: a transfer that runs past the end of the disk file fails
         // as a whole before any page moves
         if (lba + count) as u64 > file.pages() {
@@ -179,7 +206,8 @@ impl DiskAgent {
                         // GVWMAIN 0x494c: the verify loop stops at the first page whose memory
                         // contents are identical (memcmp == 0) and then reports status 8.
                         let equal = (0..256u32).all(|i| {
-                            let w = buf[(i * 2) as usize] as u16 | ((buf[(i * 2 + 1) as usize] as u16) << 8);
+                            let w = buf[(i * 2) as usize] as u16
+                                | ((buf[(i * 2 + 1) as usize] as u16) << 8);
                             m.mem.peek(data + i) == Some(w)
                         });
                         if equal {
@@ -187,7 +215,8 @@ impl DiskAgent {
                         }
                     }
                     for i in 0..256u32 {
-                        let w = buf[(i * 2) as usize] as u16 | ((buf[(i * 2 + 1) as usize] as u16) << 8);
+                        let w = buf[(i * 2) as usize] as u16
+                            | ((buf[(i * 2 + 1) as usize] as u16) << 8);
                         if cmd == 1 && !m.mem.poke(data + i, w) {
                             return 14;
                         }
@@ -201,7 +230,11 @@ impl DiskAgent {
         // advance the IOCB like GVWMAIN 0x56b8
         let n = lba + count;
         wr(m, iocb + 14, (n >> 5) as u16);
-        wr(m, iocb + 15, ((((n >> 4) & 1) as u16) << 8) | (n & 15) as u16);
+        wr(
+            m,
+            iocb + 15,
+            ((((n >> 4) & 1) as u16) << 8) | (n & 15) as u16,
+        );
         wrl(m, iocb + 16, data);
         wr(m, iocb + 20, 0);
         1
@@ -243,14 +276,27 @@ impl FloppyImage {
 
     /// Open an image; read-only files are write-protected diskettes.
     pub fn open(path: &std::path::Path) -> Result<FloppyImage, String> {
-        let (file, writable) = match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+        let (file, writable) = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+        {
             Ok(f) => (f, true),
-            Err(_) => (std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?, false),
+            Err(_) => (
+                std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?,
+                false,
+            ),
         };
         let len = file.metadata().map_err(|e| e.to_string())?.len();
-        let (cylinders, heads, sectors) =
-            Self::geometry(len).ok_or_else(|| format!("{}: {len} bytes is not a floppy image size", path.display()))?;
-        Ok(FloppyImage { file, writable, cylinders, heads, sectors })
+        let (cylinders, heads, sectors) = Self::geometry(len)
+            .ok_or_else(|| format!("{}: {len} bytes is not a floppy image size", path.display()))?;
+        Ok(FloppyImage {
+            file,
+            writable,
+            cylinders,
+            heads,
+            sectors,
+        })
     }
 
     /// Byte offset of (cylinder, head, sector 1-based), if on the diskette.
@@ -319,7 +365,11 @@ impl FloppyAgent {
     /// cylinders 0x13; 80 cylinders with 15 / 18 / 36 sectors 0x15 / 0x17 / 0x16; else 0x13),
     /// ready, not changed, two sided, one try. Without a diskette it is a 1.44 MB drive.
     fn set_dcb(&self, m: &mut Machine) {
-        let (c, h, s) = self.image.as_ref().map(|i| (i.cylinders, i.heads, i.sectors)).unwrap_or((80, 2, 18));
+        let (c, h, s) = self
+            .image
+            .as_ref()
+            .map(|i| (i.cylinders, i.heads, i.sectors))
+            .unwrap_or((80, 2, 18));
         let kind = match (c, s) {
             (80, 15) => 0x15,
             (80, 18) => 0x17,
@@ -327,7 +377,10 @@ impl FloppyAgent {
             _ => 0x13,
         };
         let d = self.fcb + 6;
-        for (i, v) in [kind, c as u16, h as u16, s as u16, 1, 0, 1, 1].iter().enumerate() {
+        for (i, v) in [kind, c as u16, h as u16, s as u16, 1, 0, 1, 1]
+            .iter()
+            .enumerate()
+        {
             wr(m, d + i as u32, *v);
         }
     }
@@ -382,7 +435,9 @@ impl FloppyAgent {
             return GOOD;
         }
         // drives B: and C: are not there (BIOS time-out)
-        let Some(img) = self.image.as_mut().filter(|_| device == 0) else { return NOT_READY };
+        let Some(img) = self.image.as_mut().filter(|_| device == 0) else {
+            return NOT_READY;
+        };
         if std::mem::take(&mut self.changed) {
             return DISK_CHANGE;
         }
@@ -398,7 +453,11 @@ impl FloppyAgent {
                 if !img.writable {
                     return WRITE_FAULT;
                 }
-                if img.write(at, &buf) { GOOD } else { WRITE_FAULT }
+                if img.write(at, &buf) {
+                    GOOD
+                } else {
+                    WRITE_FAULT
+                }
             }
             1 | 2 => {
                 if function == 2 && !img.writable {
@@ -412,7 +471,9 @@ impl FloppyAgent {
                     let cyl = rd(m, iocb + 2) as u32;
                     let hs = rd(m, iocb + 3);
                     let (head, sector) = ((hs >> 8) as u32, (hs & 0xff) as u32);
-                    let Some(at) = img.offset(cyl, head, sector) else { return RECORD_NOT_FOUND };
+                    let Some(at) = img.offset(cyl, head, sector) else {
+                        return RECORD_NOT_FOUND;
+                    };
                     let mut buf = [0u8; 512];
                     // the sector's bytes are big-endian words in Pilot's memory (0xd005 swaps)
                     if function == 1 {
@@ -420,7 +481,8 @@ impl FloppyAgent {
                             return RECORD_NOT_FOUND;
                         }
                         for i in 0..words {
-                            let w = u16::from_be_bytes([buf[2 * i as usize], buf[2 * i as usize + 1]]);
+                            let w =
+                                u16::from_be_bytes([buf[2 * i as usize], buf[2 * i as usize + 1]]);
                             if !m.mem.poke(data + i, w) {
                                 return MEMORY_ERROR;
                             }
@@ -430,8 +492,11 @@ impl FloppyAgent {
                             return RECORD_NOT_FOUND;
                         }
                         for i in 0..words {
-                            let Some(w) = m.mem.peek(data + i) else { return MEMORY_ERROR };
-                            buf[2 * i as usize..2 * i as usize + 2].copy_from_slice(&w.to_be_bytes());
+                            let Some(w) = m.mem.peek(data + i) else {
+                                return MEMORY_ERROR;
+                            };
+                            buf[2 * i as usize..2 * i as usize + 2]
+                                .copy_from_slice(&w.to_be_bytes());
                         }
                         if !img.write(at, &buf) {
                             return WRITE_FAULT;
@@ -465,7 +530,11 @@ impl FloppyAgent {
                     }
                 }
                 let sector = rd(m, iocb + 3) & 0xff;
-                wr(m, iocb + 3, (((count as u32 % img.heads) as u16) << 8) | sector);
+                wr(
+                    m,
+                    iocb + 3,
+                    (((count as u32 % img.heads) as u16) << 8) | sector,
+                );
                 wr(m, iocb + 2, (count as u32 / img.heads) as u16);
                 wr(m, iocb + 7, 0);
                 GOOD
@@ -510,7 +579,14 @@ const S_TOO_LONG: u16 = 0x20;
 
 impl NetworkAgent {
     pub fn new(id: [u16; 3]) -> Self {
-        NetworkAgent { id, device: None, receive: Default::default(), stopped: true, sent: 0, received: 0 }
+        NetworkAgent {
+            id,
+            device: None,
+            receive: Default::default(),
+            stopped: true,
+            sent: 0,
+            received: 0,
+        }
     }
     pub fn init(&mut self, m: &mut Machine, f: u32) {
         for i in 0..15 {
@@ -612,7 +688,15 @@ impl NetworkAgent {
             wr(m, buf + i as u32, w);
         }
         wr(m, iocb + 3, n as u16);
-        Self::status(m, iocb, if n == frame.len() { S_COMPLETED } else { S_TOO_LONG });
+        Self::status(
+            m,
+            iocb,
+            if n == frame.len() {
+                S_COMPLETED
+            } else {
+                S_TOO_LONG
+            },
+        );
         self.received += 1;
         true
     }
@@ -628,7 +712,9 @@ impl NetworkAgent {
         let me: Vec<u8> = self.id.iter().flat_map(|w| w.to_be_bytes()).collect();
         let mut any = false;
         while !self.receive.is_empty() {
-            let Some(frame) = self.device.as_mut().and_then(|d| d.recv()) else { break };
+            let Some(frame) = self.device.as_mut().and_then(|d| d.recv()) else {
+                break;
+            };
             if frame.len() < 14 || frame.len() > MAX_FRAME {
                 continue;
             }
@@ -725,11 +811,15 @@ impl ParallelAgent {
 pub struct KeyboardAgent {
     pub keys: [u16; 7],
     queue: std::collections::VecDeque<(u8, bool)>,
-    last_apply: Option<std::time::Instant>,
+    last_apply: Option<crate::clock::Instant>,
 }
 impl Default for KeyboardAgent {
     fn default() -> Self {
-        KeyboardAgent { keys: [0xFFFF; 7], queue: Default::default(), last_apply: None }
+        KeyboardAgent {
+            keys: [0xFFFF; 7],
+            queue: Default::default(),
+            last_apply: None,
+        }
     }
 }
 /// Level-V key numbers of the two shift keys: GVWMAIN releases both when either goes up.
@@ -755,8 +845,11 @@ impl KeyboardAgent {
         true
     }
     pub fn update(&mut self, m: &mut Machine, f: u32) {
-        let now = std::time::Instant::now();
-        if self.last_apply.map_or(true, |t| now.duration_since(t) >= KEY_EVENT_SPACING) {
+        let now = crate::clock::Instant::now();
+        if self
+            .last_apply
+            .map_or(true, |t| now.duration_since(t) >= KEY_EVENT_SPACING)
+        {
             if let Some((key, down)) = self.queue.pop_front() {
                 self.set_key(key, down);
                 if !down && key == KEY_LEFT_SHIFT {
@@ -940,7 +1033,16 @@ impl DisplayAgent {
         } else {
             clt[0] = 0xFFFFFF;
         }
-        DisplayAgent { display_type, width, height, first_real_page, clt, complemented: false, cursor: [0; 16], mp_cursor: None }
+        DisplayAgent {
+            display_type,
+            width,
+            height,
+            first_real_page,
+            clt,
+            complemented: false,
+            cursor: [0; 16],
+            mp_cursor: None,
+        }
     }
     /// Words per scan line in display memory (byte colour lines are padded to 512 pixels).
     pub fn words_per_line(&self) -> usize {
@@ -973,8 +1075,19 @@ impl DisplayAgent {
     /// host window from display memory; Pilot has already changed the bitmap itself.
     pub fn call(&mut self, m: &mut Machine, f: u32, host: &mut dyn Host) {
         let rect_ok = |m: &mut Machine, me: &DisplayAgent| {
-            let (x, y, w, h) = (rd(m, f + 8) as i16 as i32, rd(m, f + 9) as i16 as i32, rd(m, f + 10) as i16 as i32, rd(m, f + 11) as i16 as i32);
-            if x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > me.width as i32 || y + h > me.height as i32 {
+            let (x, y, w, h) = (
+                rd(m, f + 8) as i16 as i32,
+                rd(m, f + 9) as i16 as i32,
+                rd(m, f + 10) as i16 as i32,
+                rd(m, f + 11) as i16 as i32,
+            );
+            if x < 0
+                || y < 0
+                || w <= 0
+                || h <= 0
+                || x + w > me.width as i32
+                || y + h > me.height as i32
+            {
                 None
             } else {
                 Some((x as u16, y as u16, w as u16, h as u16))
@@ -989,7 +1102,8 @@ impl DisplayAgent {
                 } else if i > 255 {
                     2
                 } else {
-                    if std::env::var_os("GVWIN_TRACE_CLT").is_some() {
+                    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if trace_flag(&TRACE, "GVWIN_TRACE_CLT") {
                         eprintln!("setCLT {i} {:04x} {:04x}", rd(m, f + 4), rd(m, f + 5));
                     }
                     self.clt[i] = clt_from_words(rd(m, f + 4), rd(m, f + 5));
@@ -1008,7 +1122,11 @@ impl DisplayAgent {
                     2
                 } else {
                     let c = self.clt[i];
-                    wr(m, f + 4, (((c >> 8) & 0xFF) << 8) as u16 | ((c >> 16) & 0xFF) as u16);
+                    wr(
+                        m,
+                        f + 4,
+                        (((c >> 8) & 0xFF) << 8) as u16 | ((c >> 16) & 0xFF) as u16,
+                    );
                     wr(m, f + 5, (c & 0xFF) as u16);
                     0
                 }
@@ -1069,8 +1187,31 @@ mod floppy_tests {
     const DATA: u32 = 0x2000;
 
     /// Run one IOCB: function, cylinder, head, sector, count; returns its status.
-    fn run(m: &mut Machine, fl: &mut FloppyAgent, function: u16, c: u16, h: u16, s: u16, count: u16) -> u16 {
-        let fields = [0, function, c, (h << 8) | s, DATA as u16, (DATA >> 16) as u16, 0x8000, count, 1, 256, 18, 0, 0, 0];
+    fn run(
+        m: &mut Machine,
+        fl: &mut FloppyAgent,
+        function: u16,
+        c: u16,
+        h: u16,
+        s: u16,
+        count: u16,
+    ) -> u16 {
+        let fields = [
+            0,
+            function,
+            c,
+            (h << 8) | s,
+            DATA as u16,
+            (DATA >> 16) as u16,
+            0x8000,
+            count,
+            1,
+            256,
+            18,
+            0,
+            0,
+            0,
+        ];
         for (i, v) in fields.iter().enumerate() {
             wr(m, IOCB + i as u32, *v);
         }
@@ -1093,7 +1234,10 @@ mod floppy_tests {
         let mut m = Machine::new(Memory::new(2048, 65536, 0, 8));
         let mut fl = FloppyAgent::default();
         fl.init(&mut m, FCB);
-        assert_eq!((rd(&m, FCB + 5), rd(&m, FCB + 6), rd(&m, FCB + 9)), (1, 0x17, 18));
+        assert_eq!(
+            (rd(&m, FCB + 5), rd(&m, FCB + 6), rd(&m, FCB + 9)),
+            (1, 0x17, 18)
+        );
         // no diskette: not ready
         assert_eq!(run(&mut m, &mut fl, 1, 0, 0, 1, 1), fstatus::NOT_READY);
         // a diskette put in: the change is reported once
@@ -1103,7 +1247,10 @@ mod floppy_tests {
         // two sectors across the head: big-endian words, the address and count move on
         assert_eq!(run(&mut m, &mut fl, 1, 0, 1, 18, 2), fstatus::GOOD);
         assert_eq!(m.mem.peek(DATA), Some(0x1234));
-        assert_eq!((rd(&m, IOCB + 2), rd(&m, IOCB + 3), rd(&m, IOCB + 7)), (1, 0x0002, 0));
+        assert_eq!(
+            (rd(&m, IOCB + 2), rd(&m, IOCB + 3), rd(&m, IOCB + 7)),
+            (1, 0x0002, 0)
+        );
         assert_eq!(rdl(&m, IOCB + 4), DATA + 512);
         // a write lands in the file
         m.mem.poke(DATA, 0xabcd);
@@ -1115,7 +1262,10 @@ mod floppy_tests {
         let mut fl = FloppyAgent::default();
         fl.init(&mut m, FCB);
         fl.load(&mut m, FloppyImage::open(&path).unwrap());
-        assert_eq!(run(&mut m, &mut fl, 1, 80, 0, 1, 1), fstatus::RECORD_NOT_FOUND);
+        assert_eq!(
+            run(&mut m, &mut fl, 1, 80, 0, 1, 1),
+            fstatus::RECORD_NOT_FOUND
+        );
         // a read-only image is a write-protected diskette
         let mut perm = std::fs::metadata(&path).unwrap().permissions();
         perm.set_readonly(true);

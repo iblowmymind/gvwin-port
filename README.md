@@ -21,6 +21,16 @@ target/release/gvwin --dir gvwin-2.2
 
 to run from that directory.
 
+### Bare metal (x86-64 UEFI PCs)
+
+GVWin also runs without an operating system, booted by the PC's UEFI firmware from a FAT32
+EFI system partition holding the GlobalView files:
+```bash
+scripts/build-uefi.sh gvwin-2.2           # target/gvwin-esp.img: a bootable GPT disk image
+scripts/run-qemu.sh                       # try it in QEMU with OVMF, or dd the image to a USB stick
+```
+See [docs/baremetal.md](docs/baremetal.md).
+
 ## Options and features
 
 Use `gvwin --help` to list all the command-line options. See the

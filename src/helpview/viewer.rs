@@ -1,6 +1,36 @@
 //! GlobalView's in-window online help.
 use super::{font_dirs, render, Canvas, FontSet, Layouter, Page, Style};
+#[cfg(not(target_os = "uefi"))]
 use minifb::{CursorStyle, Key};
+
+/// The keys the viewer handles (the window's minifb keys elsewhere).
+#[cfg(target_os = "uefi")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Escape,
+    Down,
+    Up,
+    PageDown,
+    PageUp,
+    Space,
+    Home,
+    End,
+    Backspace,
+    C,
+    S,
+    /// any other key
+    Other,
+}
+
+/// The pointer shapes the viewer asks for (bare metal draws an arrow for all of them).
+#[cfg(target_os = "uefi")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorStyle {
+    Arrow,
+    OpenHand,
+    ClosedHand,
+    ResizeAll,
+}
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
