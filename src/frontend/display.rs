@@ -148,17 +148,13 @@ pub fn draw_mp_cursor(out: &mut [u32], width: usize, height: usize, mp: u16, x: 
             out[py as usize * width + px as usize] = c;
         }
     };
-    for dy in 0..32 {
-        for dx in 0..32 {
-            put(x + dx, y + dy, 0xffffff);
-        }
-    }
+    // transparent background, the digits centred in the 32x32 square (glyphs are 15 rows)
     for (i, ch) in text.bytes().enumerate() {
         let g = &MP_DIGITS[(ch - b'0') as usize];
         for (row, bits) in g.iter().enumerate() {
             for col in 0..8 {
                 if bits >> (7 - col) & 1 != 0 {
-                    put(x + i as i32 * 8 + col, y + row as i32, 0x000000);
+                    put(x + i as i32 * 8 + col, y + 8 + row as i32, 0x000000);
                 }
             }
         }
@@ -248,9 +244,11 @@ mod mp_cursor_tests {
         let mut px = vec![0x808080u32; 40 * 40];
         super::draw_mp_cursor(&mut px, 40, 40, 8000, 20, 20);
         let row = |y: usize| -> String { (4..36).map(|x| if px[y * 40 + x] == 0 { '#' } else { '.' }).collect() };
-        // the square covers (4,4)..(36,36); "8000" top row of ink is cell row 3
-        assert_eq!(px[4 * 40 + 4], 0xffffff);
-        assert_eq!(row(4 + 3), "..####....####....####....####..");
-        assert_eq!(px[3 * 40 + 4], 0x808080);
+        // the background stays transparent: the square's corner keeps the desktop colour
+        assert_eq!(px[4 * 40 + 4], 0x808080);
+        // the digits are vertically centred: 8 rows of padding, then "8000" whose first
+        // row of ink is glyph row 3
+        assert_eq!(row(4 + 8 + 3), "..####....####....####....####..");
+        assert_eq!(row(4 + 7), "................................");
     }
 }

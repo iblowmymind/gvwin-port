@@ -215,7 +215,8 @@ fn cursor_image(cursor: PilotCursor) -> CursorImage {
             CursorImage { width: 16, height: 16, hot_x: hot_x as u32, hot_y: hot_y as u32, rgba }
         }
         PilotCursor::MaintenancePanel(mp) => {
-            let mut rgba = vec![255; 32 * 32 * 4];
+            // transparent background, the digits centred in the 32x32 square (glyphs are 15 rows)
+            let mut rgba = vec![0; 32 * 32 * 4];
             let text = format!("{:04}", mp % 10000);
             for (i, ch) in text.bytes().enumerate() {
                 let glyph = &crate::frontend::display::MP_DIGITS[(ch - b'0') as usize];
@@ -224,7 +225,7 @@ fn cursor_image(cursor: PilotCursor) -> CursorImage {
                         if bits >> (7 - col) & 1 == 0 {
                             continue;
                         }
-                        let (x, y) = (i * 8 + col, row);
+                        let (x, y) = (i * 8 + col, 8 + row);
                         if x < 32 && y < 32 {
                             let p = (y * 32 + x) * 4;
                             rgba[p..p + 4].copy_from_slice(&[0, 0, 0, 255]);
@@ -253,10 +254,13 @@ mod cursor_image_tests {
     }
 
     #[test]
-    fn mp_cursor_is_an_opaque_white_square_with_black_digits() {
+    fn mp_cursor_is_transparent_with_black_digits_centred() {
         let image = cursor_image(PilotCursor::MaintenancePanel(8000));
         assert_eq!((image.width, image.height, image.hot_x, image.hot_y), (32, 32, 16, 16));
-        assert_eq!(&image.rgba[0..4], &[255, 255, 255, 255]);
+        // transparent background: the corners are fully transparent
+        assert_eq!(&image.rgba[0..4], &[0, 0, 0, 0]);
+        // digits are opaque black, vertically centred: nothing in the first rows
+        assert!(image.rgba[..8 * 32 * 4].chunks_exact(4).all(|p| p[3] == 0));
         assert!(image.rgba.chunks_exact(4).any(|p| p == [0, 0, 0, 255]));
     }
 }
@@ -551,30 +555,32 @@ mod imp {
                     (16, 16, hot_x as i32, hot_y as i32, and, xor)
                 }
                 PilotCursor::MaintenancePanel(mp) => {
+                    // transparent background (AND 1) with black digits (AND 0, XOR 0),
+                    // centred vertically in the 32x32 square (glyphs are 15 rows)
                     let (mut and, mut xor) = (Vec::new(), Vec::new());
                     let text = format!("{:04}", mp % 10000);
                     for y in 0..32 {
-                        let (mut x0, mut x1) = (0xffffu16, 0xffffu16);
-                        if y < 15 {
+                        let (mut a0, mut a1) = (0xffffu16, 0xffffu16);
+                        if (8..23).contains(&y) {
                             for (i, ch) in text.bytes().enumerate() {
-                                let glyph = crate::frontend::display::MP_DIGITS[(ch - b'0') as usize][y];
+                                let glyph = crate::frontend::display::MP_DIGITS[(ch - b'0') as usize][y - 8];
                                 for col in 0..8 {
                                     if glyph >> (7 - col) & 1 == 0 {
                                         continue;
                                     }
                                     let x = i * 8 + col;
                                     if x < 16 {
-                                        x0 &= !(1 << (15 - x));
+                                        a0 &= !(1 << (15 - x));
                                     } else {
-                                        x1 &= !(1 << (31 - x));
+                                        a1 &= !(1 << (31 - x));
                                     }
                                 }
                             }
                         }
-                        Self::mask_word(&mut and, 0);
-                        Self::mask_word(&mut and, 0);
-                        Self::mask_word(&mut xor, x0);
-                        Self::mask_word(&mut xor, x1);
+                        Self::mask_word(&mut and, a0);
+                        Self::mask_word(&mut and, a1);
+                        Self::mask_word(&mut xor, 0);
+                        Self::mask_word(&mut xor, 0);
                     }
                     (32, 32, 16, 16, and, xor)
                 }
