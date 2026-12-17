@@ -459,7 +459,10 @@ impl Screen {
         let a = agents(m);
         let stride = a.display.words_per_line();
         let (lut, invert, cursor, mp_cursor) = (a.display.clt, a.display.complemented, a.display.cursor, a.display.mp_cursor);
-        let (cx, cy) = (a.mouse.host_x as i32, a.mouse.host_y as i32);
+        let (cx, cy) = (
+            a.mouse.host_x as i32 - a.mouse.hot_x as i32,
+            a.mouse.host_y as i32 - a.mouse.hot_y as i32,
+        );
         display::convert(
             self.kind,
             self.width,
@@ -474,7 +477,7 @@ impl Screen {
             return;
         }
         if let Some(mp) = mp_cursor {
-            display::draw_mp_cursor(&mut self.pixels, self.width, self.height, mp, cx, cy);
+            display::draw_mp_cursor(&mut self.pixels, self.width, self.height, mp, cx + a.mouse.hot_x as i32, cy + a.mouse.hot_y as i32);
             return;
         }
         let ink = if invert { 0xFFFFFF } else { 0x000000 };
@@ -1480,6 +1483,8 @@ fn run_window(
                 None => gvwin::frontend::hostwin::PilotCursor::Pattern {
                     pattern: a.display.cursor,
                     inverted: a.display.complemented,
+                    hot_x: a.mouse.hot_x,
+                    hot_y: a.mouse.hot_y,
                 },
             }
         };

@@ -906,11 +906,29 @@ pub struct MouseAgent {
     /// host pointer position in display pixels (window client coordinates)
     pub host_x: i16,
     pub host_y: i16,
+    /// hot spot of the current cursor shape inside its 16x16 bitmap. Pilot never tells the
+    /// agent directly; it is learned from the position compensation that comes with every
+    /// shape change (see `call`).
+    pub hot_x: u16,
+    pub hot_y: u16,
+    /// the display agent just loaded a new cursor shape: the next setPosition is the shape's
+    /// hot-spot compensation, not a genuine pointer warp
+    shape_pending: bool,
     moved: bool,
 }
-/// GVWMAIN 0xa5dc / 0xa268 / 0xa528. FCB words: 0-1 position, 2-3 cursor offset (written by
-/// Pilot), 4-5 new position, 6 command. The position Pilot sees is the host pointer minus the
-/// cursor offset (the host cursor's hot spot is its top-left corner).
+/// GVWMAIN 0xa5dc / 0xa268 / 0xa528, as devhawala/dwarf's MouseAgent reads it. FCB words:
+/// 0-1 position, 2-3 cursor offset (written by Pilot), 4-5 new position, 6 command. The
+/// position Pilot sees is the host pointer minus the cursor hot spot - equivalently the
+/// cursor bitmap's top-left corner, since the bitmap is drawn with its hot spot at the host
+/// pointer. When Pilot changes the cursor shape it issues setPosition with the position the
+/// new bitmap's top-left corner must have for the hot spot to stay over the same display
+/// pixel. Moving the host pointer there is wrong twice over: the user is not pointing anywhere
+/// new, and the synthetic motion re-triggers hit-testing, which flips the shape back, which
+/// nudges the position again - the cursor oscillates. Instead the difference between the old
+/// and the requested position is exactly the change in the shape's hot spot: absorb it into
+/// `hot_x`/`hot_y`, leave the host pointer alone and recompute the logical position. A
+/// setPosition that does not follow a shape change is a genuine warp and still moves the
+/// host pointer.
 impl MouseAgent {
     pub fn init(&mut self, m: &mut Machine, f: u32) {
         for i in 0..7 {
@@ -918,6 +936,10 @@ impl MouseAgent {
         }
         self.moved = true;
         self.update(m, f);
+    }
+    /// The display agent loaded a new cursor bitmap.
+    pub fn shape_loaded(&mut self) {
+        self.shape_pending = true;
     }
     /// The host pointer moved (WM_MOUSEMOVE).
     pub fn pointer(&mut self, x: i16, y: i16) {
@@ -930,29 +952,25 @@ impl MouseAgent {
     pub fn update(&mut self, m: &mut Machine, f: u32) {
         if self.moved {
             self.moved = false;
-            wr(m, f, (self.host_x as u16).wrapping_sub(rd(m, f + 2)));
-            wr(m, f + 1, (self.host_y as u16).wrapping_sub(rd(m, f + 3)));
+            wr(m, f, (self.host_x as u16).wrapping_sub(self.hot_x));
+            wr(m, f + 1, (self.host_y as u16).wrapping_sub(self.hot_y));
         }
     }
     pub fn call(&mut self, m: &mut Machine, f: u32, host: &mut dyn Host) {
         match rd(m, f + 6) {
             1 => {
                 let (nx, ny) = (rd(m, f + 4), rd(m, f + 5));
-                if (nx, ny) != (rd(m, f), rd(m, f + 1)) {
-                    // Pilot nudges the logical position by a few pixels (never more than half
-                    // the 16x16 cursor bitmap) when the cursor shape changes, so that the new
-                    // shape's pointing pixel stays over the same spot. Honouring those nudges
-                    // feeds the position straight back into hit-testing: regions a few pixels
-                    // wide (scroll bars, button edges) flip the shape, the shape flip nudges
-                    // the position again, and the cursor oscillates. Treat small moves as
-                    // what they are - a rendering detail - and keep the pointer where the user
-                    // put it; large ones are genuine setPosition warps.
-                    let small = (nx.wrapping_sub(rd(m, f)) as i16).abs() <= 16 && (ny.wrapping_sub(rd(m, f + 1)) as i16).abs() <= 16;
-                    if !small {
-                        wr(m, f, nx);
-                        wr(m, f + 1, ny);
-                        self.warp(m, f, host);
-                    }
+                let (px, py) = (rd(m, f), rd(m, f + 1));
+                if self.shape_pending {
+                    self.shape_pending = false;
+                    self.hot_x = (self.hot_x as i32 + (px as i32 - nx as i32)).clamp(0, 15) as u16;
+                    self.hot_y = (self.hot_y as i32 + (py as i32 - ny as i32)).clamp(0, 15) as u16;
+                    wr(m, f, (self.host_x as u16).wrapping_sub(self.hot_x));
+                    wr(m, f + 1, (self.host_y as u16).wrapping_sub(self.hot_y));
+                } else if (nx, ny) != (px, py) {
+                    wr(m, f, nx);
+                    wr(m, f + 1, ny);
+                    self.warp(m, f, host);
                 }
             }
             2 => self.warp(m, f, host),
@@ -1309,33 +1327,53 @@ mod mouse_tests {
     impl crate::agents::Host for NoHost {}
 
     #[test]
-    fn position_is_host_pointer_minus_cursor_offset() {
+    fn position_is_host_pointer_minus_hotspot() {
         let f = 0x1000;
         let (mut m, mut mouse) = mouse(f);
         assert_eq!((rd(&m, f), rd(&m, f + 1)), (100, 80));
-        wr(&mut m, f + 2, 7);
-        wr(&mut m, f + 3, 4);
         mouse.pointer(101, 80);
         mouse.update(&mut m, f);
-        assert_eq!((rd(&m, f), rd(&m, f + 1)), (94, 76));
+        assert_eq!((rd(&m, f), rd(&m, f + 1)), (101, 80));
     }
 
     #[test]
-    fn small_setposition_nudges_are_ignored_large_ones_warp() {
+    fn setposition_after_shape_change_is_hotspot_compensation_not_a_warp() {
         let f = 0x1000;
         let (mut m, mut mouse) = mouse(f);
-        // shape-compensation nudge: 8 pixels - position must not change
+        // a new cursor shape was loaded, then Pilot compensates its hot spot: the position
+        // it asks for is 8 pixels up and left of the current one
+        mouse.shape_loaded();
         wr(&mut m, f + 4, 92);
         wr(&mut m, f + 5, 72);
         wr(&mut m, f + 6, 1);
         mouse.call(&mut m, f, &mut NoHost);
-        assert_eq!((rd(&m, f), rd(&m, f + 1)), (100, 80));
+        // the host pointer does not move: the difference is the new shape's hot spot
+        assert_eq!((mouse.hot_x, mouse.hot_y), (8, 8));
         assert_eq!((mouse.host_x, mouse.host_y), (100, 80));
-        // genuine warp: 200 pixels away - position changes and the pointer moves
+        // and the logical position is the host pointer minus the hot spot
+        assert_eq!((rd(&m, f), rd(&m, f + 1)), (92, 72));
+        // the compensation is consumed: a second identical setPosition is a genuine warp
         wr(&mut m, f + 4, 300);
         wr(&mut m, f + 5, 200);
         mouse.call(&mut m, f, &mut NoHost);
         assert_eq!((rd(&m, f), rd(&m, f + 1)), (300, 200));
         assert_eq!((mouse.host_x, mouse.host_y), (300, 200));
+        // motion reports the host pointer minus the learned hot spot
+        mouse.pointer(110, 90);
+        mouse.update(&mut m, f);
+        assert_eq!((rd(&m, f), rd(&m, f + 1)), (102, 82));
+    }
+
+    #[test]
+    fn hotspot_is_clamped_to_the_bitmap() {
+        let f = 0x1000;
+        let (mut m, mut mouse) = mouse(f);
+        mouse.shape_loaded();
+        // a compensation larger than the 16x16 bitmap clamps at its edge
+        wr(&mut m, f + 4, 60);
+        wr(&mut m, f + 5, 130);
+        wr(&mut m, f + 6, 1);
+        mouse.call(&mut m, f, &mut NoHost);
+        assert_eq!((mouse.hot_x, mouse.hot_y), (15, 0));
     }
 }

@@ -43,9 +43,10 @@ impl Bar {
 /// temporarily replaces it (GVWMAIN's native Windows cursors).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PilotCursor {
-    /// 16x16 pixels, MSB = leftmost pixel, hot spot (0, 0). `inverted` is the mono display's
+    /// 16x16 pixels, MSB = leftmost pixel, with the shape's hot spot (learned by the mouse
+    /// agent from Pilot's position compensation). `inverted` is the mono display's
     /// complemented background: the software fallback draws the ink white instead of black.
-    Pattern { pattern: [u16; 16], inverted: bool },
+    Pattern { pattern: [u16; 16], inverted: bool, hot_x: u16, hot_y: u16 },
     /// GVWMAIN WRMP: the 32x32 white cursor bearing the decimal MP code, hot spot at its centre.
     MaintenancePanel(u16),
 }
@@ -202,7 +203,7 @@ struct CursorImage {
 #[cfg(unix)]
 fn cursor_image(cursor: PilotCursor) -> CursorImage {
     match cursor {
-        PilotCursor::Pattern { pattern, inverted } => {
+        PilotCursor::Pattern { pattern, inverted, hot_x, hot_y } => {
             let ink = if inverted { 255 } else { 0 };
             let mut rgba = Vec::with_capacity(16 * 16 * 4);
             for bits in pattern {
@@ -211,7 +212,7 @@ fn cursor_image(cursor: PilotCursor) -> CursorImage {
                     rgba.extend([ink, ink, ink, if on { 255 } else { 0 }]);
                 }
             }
-            CursorImage { width: 16, height: 16, hot_x: 0, hot_y: 0, rgba }
+            CursorImage { width: 16, height: 16, hot_x: hot_x as u32, hot_y: hot_y as u32, rgba }
         }
         PilotCursor::MaintenancePanel(mp) => {
             let mut rgba = vec![255; 32 * 32 * 4];
@@ -244,7 +245,7 @@ mod cursor_image_tests {
     fn pilot_cursor_is_transparent_except_ink() {
         let mut pattern = [0; 16];
         pattern[0] = 0x8001;
-        let image = cursor_image(PilotCursor::Pattern { pattern, inverted: false });
+        let image = cursor_image(PilotCursor::Pattern { pattern, inverted: false, hot_x: 0, hot_y: 0 });
         assert_eq!((image.width, image.height, image.hot_x, image.hot_y), (16, 16, 0, 0));
         assert_eq!(&image.rgba[0..4], &[0, 0, 0, 255]);
         assert_eq!(&image.rgba[4..8], &[0, 0, 0, 0]);
@@ -541,13 +542,13 @@ mod imp {
         /// bit is opaque black; with a complemented background it is opaque white instead.
         fn make_cursor(&self, key: PilotCursor) -> Option<HCURSOR> {
             let (width, height, hot_x, hot_y, and, xor) = match key {
-                PilotCursor::Pattern { pattern, inverted } => {
+                PilotCursor::Pattern { pattern, inverted, hot_x, hot_y } => {
                     let (mut and, mut xor) = (Vec::new(), Vec::new());
                     for bits in pattern {
                         Self::mask_word(&mut and, !bits);
                         Self::mask_word(&mut xor, if inverted { bits } else { 0 });
                     }
-                    (16, 16, 0, 0, and, xor)
+                    (16, 16, hot_x as i32, hot_y as i32, and, xor)
                 }
                 PilotCursor::MaintenancePanel(mp) => {
                     let (mut and, mut xor) = (Vec::new(), Vec::new());
@@ -812,7 +813,6 @@ mod imp {
         values: [f64; 2],
         scroller_frames: [Option<NSRect>; 2],
         pilot_cursor: Option<(PilotCursor, Retained<NSCursor>)>,
-        cursor_applied: bool,
     }
 
     impl HostWin {
@@ -842,7 +842,6 @@ mod imp {
                 values: [0.0; 2],
                 scroller_frames: [None; 2],
                 pilot_cursor: None,
-                cursor_applied: false,
             })
         }
 
@@ -877,7 +876,10 @@ mod imp {
         }
 
         /// Use a native NSCursor for Pilot's cursor, leaving software drawing as the fallback
-        /// if cursor construction fails.
+        /// if cursor construction fails. The cursor is re-applied on every call: macOS resets
+        /// the current cursor on mouse moves and MiniFB installs its own when the visibility
+        /// changes, so caching "applied" randomly reverts to the host arrow until the shape
+        /// happens to change.
         pub fn set_pilot_cursor(&mut self, key: PilotCursor) -> bool {
             if self.pilot_cursor.as_ref().is_none_or(|(k, _)| *k != key) {
                 let Some(cursor) = Self::make_cursor(key) else {
@@ -885,13 +887,9 @@ mod imp {
                     return false;
                 };
                 self.pilot_cursor = Some((key, cursor));
-                self.cursor_applied = false;
             }
             let Some((_, cursor)) = &self.pilot_cursor else { return false };
-            if !self.cursor_applied {
-                cursor.set();
-                self.cursor_applied = true;
-            }
+            cursor.set();
             true
         }
 
@@ -899,7 +897,6 @@ mod imp {
             if self.pilot_cursor.take().is_some() {
                 NSCursor::arrowCursor().set();
             }
-            self.cursor_applied = false;
         }
 
         pub fn take_close_request(&self) -> bool {

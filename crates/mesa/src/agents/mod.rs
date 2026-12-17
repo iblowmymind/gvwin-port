@@ -181,7 +181,13 @@ impl AgentBus for GuamAgents {
             idx::PROCESSOR => self.processor.call(m, f),
             idx::STREAM => self.stream.call(m, f, h),
             idx::TTY => self.tty.call(m, f, h),
-            idx::DISPLAY => self.display.call(m, f, h),
+            idx::DISPLAY => {
+                let before = self.display.cursor;
+                self.display.call(m, f, h);
+                if self.display.cursor != before {
+                    self.mouse.shape_loaded();
+                }
+            }
             // keyboard, serial and unregistered agents: GVWMAIN returns 2 (leave the loop)
             _ => return Some(2),
         }
