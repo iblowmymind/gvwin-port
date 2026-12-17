@@ -1,8 +1,10 @@
 //! USB keyboards and mice in HID boot protocol, read through the firmware's USB I/O protocol:
 //! the firmware's keyboard and mouse drivers are disconnected from the interface and its
-//! interrupt endpoint is polled by the host controller driver. Reports normally arrive through
-//! the asynchronous-transfer callback; on firmware whose callback path freezes (Insyde) the
-//! endpoint is polled with short synchronous transfers instead.
+//! interrupt endpoint is polled by the host controller driver. Reports arrive through the
+//! asynchronous-transfer callback (persistent periodic transfers, the usage the firmware's
+//! own keyboard driver makes of the same driver); synchronous polling is a diagnostic option.
+//! All USB I/O calls run at TPL_CALLBACK as edk2's USB keyboard driver does, because the
+//! host controller driver is not reentrant against application-TPL transfer processing.
 use super::decode::{HidKeyboard, HidMouse};
 use super::Event;
 use crate::efi::{self, UsbDeviceRequest, UsbEndpointDescriptor, UsbInterfaceDescriptor, UsbIo};
@@ -106,6 +108,18 @@ fn no_report(status: efi::Status, usb_status: u32) -> bool {
     status == efi::TIMEOUT || matches!(usb_status, USB_ERR_TIMEOUT | USB_ERR_NAK)
 }
 
+/// USB I/O protocol calls at TPL_CALLBACK, as the edk2/OpenCore USB keyboard driver does:
+/// the host controller driver's own event processing runs at raised TPLs, and calls made
+/// at TPL_APPLICATION can be preempted mid-transfer by it (the driver is not reentrant).
+fn at_tpl_callback<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: boot services are alive; the level is restored before returning.
+    let old = unsafe { (efi::boot_services().raise_tpl)(efi::TPL_CALLBACK) };
+    let r = f();
+    // SAFETY: restoring the level raise_tpl returned.
+    unsafe { (efi::boot_services().restore_tpl)(old) };
+    r
+}
+
 fn control(
     io: *mut UsbIo,
     request_type: u8,
@@ -134,7 +148,7 @@ fn control(
     let mut status = 0u32;
     // SAFETY: a class request on our own interface; data outlives the synchronous call. A
     // no-data transfer gets a null data pointer, not an empty slice's dangling pointer.
-    let s = unsafe {
+    let s = at_tpl_callback(|| unsafe {
         ((*io).control_transfer)(
             io,
             &mut req,
@@ -144,7 +158,7 @@ fn control(
             data.len(),
             &mut status,
         )
-    };
+    });
     !efi::is_error(s)
 }
 
@@ -160,7 +174,7 @@ impl Usb {
     /// Every boot-protocol keyboard and mouse.
     pub fn open(mode: UsbMode) -> Usb {
         let vendor = efi::firmware_vendor();
-        let insyde = vendor.to_ascii_lowercase().contains("insyde");
+        let _ = vendor;
         if mode == UsbMode::Off {
             eprintln!("usb: input devices left to the firmware");
             return Usb::empty();
@@ -168,14 +182,10 @@ impl Usb {
         let active = match mode {
             UsbMode::Async => Active::Async,
             UsbMode::Poll | UsbMode::Off => Active::Poll,
-            UsbMode::Auto if insyde => Active::Poll,
             UsbMode::Auto => Active::Async,
         };
         if active == Active::Poll {
-            eprintln!(
-                "usb: synchronous interrupt polling{}",
-                if insyde { " (Insyde firmware)" } else { "" }
-            );
+            eprintln!("usb: synchronous interrupt polling");
         }
         let mut devices = Vec::new();
         for h in efi::handles(&efi::USB_IO_GUID) {
@@ -222,7 +232,7 @@ impl Usb {
                 let mut actual = len;
                 let mut usb_status = 0u32;
                 // SAFETY: data is a writable len-byte buffer and outlives the synchronous call.
-                let status = unsafe {
+                let status = at_tpl_callback(|| unsafe {
                     ((*io).sync_interrupt_transfer)(
                         io,
                         ep,
@@ -231,7 +241,7 @@ impl Usb {
                         POLL_TIMEOUT_MS,
                         &mut usb_status,
                     )
-                };
+                });
                 if (efi::is_error(status) || usb_status != 0) && !no_report(status, usb_status) {
                     eprintln!("usb: endpoint {ep:#x} cannot be polled ({status:#x}/{usb_status:#x})");
                     efi::reconnect(h);
@@ -244,7 +254,7 @@ impl Usb {
             if active == Active::Async {
                 // SAFETY: the callback stays valid for the program's life; the transfer is
                 // cancelled in close().
-                let s = unsafe {
+                let s = at_tpl_callback(|| unsafe {
                     ((*io).async_interrupt_transfer)(
                         io,
                         ep,
@@ -254,7 +264,7 @@ impl Usb {
                         Some(on_report),
                         index as *mut c_void,
                     )
-                };
+                });
                 if efi::is_error(s) {
                     efi::reconnect(h);
                     continue;
@@ -357,16 +367,18 @@ impl Usb {
         let mut usb_status = 0u32;
         crate::checkpoints::cp(0x0400 + index as u16);
         // SAFETY: data is a writable report_len-byte buffer and outlives the synchronous call.
-        let status = unsafe {
-            ((*d.io).sync_interrupt_transfer)(
-                d.io,
-                d.endpoint,
+        let io = d.io;
+        let endpoint = d.endpoint;
+        let status = at_tpl_callback(|| unsafe {
+            ((*io).sync_interrupt_transfer)(
+                io,
+                endpoint,
                 data.as_mut_ptr().cast(),
                 &mut len,
                 POLL_TIMEOUT_MS,
                 &mut usb_status,
             )
-        };
+        });
         crate::checkpoints::cp(0x0500 + index as u16);
         if efi::is_error(status) || usb_status != 0 {
             if !no_report(status, usb_status) && !d.error_reported {
@@ -416,7 +428,7 @@ impl Usb {
         for d in self.devices.drain(..) {
             if self.active == Active::Async {
                 // SAFETY: cancels the transfer started in open().
-                unsafe {
+                at_tpl_callback(|| unsafe {
                     ((*d.io).async_interrupt_transfer)(
                         d.io,
                         d.endpoint,
@@ -426,7 +438,7 @@ impl Usb {
                         None,
                         core::ptr::null_mut(),
                     );
-                }
+                });
             }
             efi::reconnect(d.handle);
         }
