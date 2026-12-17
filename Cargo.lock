@@ -543,7 +543,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "gvwin"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "arboard",
  "cpal",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "gvwin-uefi"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "gvwin",
  "lzma-rust2",
@@ -819,7 +819,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mesa"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "pilotfs",
 ]
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "pcl2pdf"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "miniz_oxide 0.9.1",
 ]
@@ -1194,7 +1194,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pilotfs"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "pin-project-lite"
@@ -1719,7 +1719,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "win16"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "winapi"
@@ -1928,7 +1928,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "winhelp"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "winnow"
