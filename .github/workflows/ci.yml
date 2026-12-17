@@ -34,6 +34,8 @@ jobs:
       # tests that need the GVWin CDs, a germ or a disk skip themselves without them
       - name: Test
         run: cargo test --workspace --locked
+      - name: Test floppy extractor
+        run: python3 -m unittest discover -s tests -p '*_test.py'
 
   uefi:
     name: Build (bare-metal x86_64 UEFI)

@@ -37,6 +37,17 @@ Use `gvwin --help` to list all the command-line options. See the
 
 Use `gvwin --dir gvwin-2.2 --admin` to open the GV Admin menu.
 
+### XGV-PC floppy extraction
+
+`scripts/extract-xerox-floppy.py` lists and extracts files from raw XGV-PC 1.44 MB diskette images (and the legacy 8"/5.25" Xerox raw layouts):
+
+```bash
+scripts/extract-xerox-floppy.py --ls 300E17201.IMD.img
+scripts/extract-xerox-floppy.py -o extracted 300E17201.IMD.img
+```
+
+The PC-DOS/OS/2 installation boot diskettes are FAT images and are intentionally not extracted by this tool.
+
 ### Keyboard shortcuts
 
 The default keyboard mapping is for a US English keyboard.
