@@ -620,6 +620,11 @@ pub fn render(s: &Settings) -> String {
         OnExit::Firmware => "firmware",
     };
     o.entry(&format!("on_exit = {}", q(on_exit)), "\"shutdown\", \"reboot\", \"firmware\"");
+    if u.checkpoints {
+        o.entry("checkpoints = true", "freeze diagnostics: input checkpoints in the screen corner");
+    } else {
+        o.entry("# checkpoints = true", "freeze diagnostics: input checkpoints in the screen corner");
+    }
     o.0
 }
 
