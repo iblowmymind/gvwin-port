@@ -23,6 +23,10 @@ impl Gop {
         Some(Gop { gop: gop.as_ptr() })
     }
 
+    pub fn as_ptr(&self) -> *mut GraphicsOutput {
+        self.gop
+    }
+
     fn info(&self) -> ModeInfo {
         // SAFETY: Mode and Mode->Info stay valid while the protocol is installed.
         unsafe { *(*(*self.gop).mode).info }

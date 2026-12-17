@@ -123,7 +123,8 @@ Every LaserJet job becomes a PDF in the spool directory.
 | --- | --- | --- |
 | `screen` | the firmware's mode | The graphics mode, `"1920x1080"`; GVWIN.LOG lists the modes there are. |
 | `input` | `"auto"` | `"auto"`: USB and PS/2 keyboards and mice directly, the firmware's console otherwise; `"firmware"`: the firmware's console only. |
-| `usb` | `"auto"` | USB input transfers with `input = "auto"`: `"auto"` uses asynchronous reports and switches to synchronous polling on firmware whose callback path is broken (Insyde); `"async"` and `"poll"` force one method. |
+| `usb` | `"auto"` | USB input transfers with `input = "auto"`: `"auto"` uses asynchronous reports and switches to synchronous polling on firmware whose callback path is broken (Insyde); `"async"` and `"poll"` force one method, `"off"` leaves USB input devices to the firmware (diagnostic). |
+| `checkpoints` | `false` | `true` draws input-path checkpoint codes in the screen's top-left corner, for reading the last section entered off a frozen screen. |
 | `ps2` | `"auto"` | `"auto"`: the PS/2 controller when the firmware lists a PS/2 device; `"force"`; `"off"`. |
 | `mouse_speed` | `100` | Relative pointer speed in percent, 10–1000. |
 | `rtc_offset_minutes` | `0` | Minutes the PC's clock is ahead of UTC (`60` for a clock on Central European Time). |

@@ -17,6 +17,7 @@ mod video;
 
 #[cfg(target_os = "uefi")]
 mod app;
+mod checkpoints;
 #[cfg(target_os = "uefi")]
 mod efi;
 #[cfg(target_os = "uefi")]

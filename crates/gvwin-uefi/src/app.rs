@@ -224,6 +224,7 @@ impl Settings {
                 ConfigUsbMode::Auto => UsbMode::Auto,
                 ConfigUsbMode::Async => UsbMode::Async,
                 ConfigUsbMode::Poll => UsbMode::Poll,
+                ConfigUsbMode::Off => UsbMode::Off,
             },
             force_ps2: u.ps2 == Ps2::Force,
             no_ps2: u.ps2 == Ps2::Off,
@@ -469,6 +470,7 @@ fn run() -> Result<String, String> {
     // display.scale, else the mode the firmware set up; the workspace is the screen's size
     // (GVWin's default) unless the settings or --size give one
     let mut gop = Gop::open().ok_or("no graphics output (GOP)")?;
+    crate::checkpoints::install(gop.as_ptr(), cfg.settings.uefi.checkpoints);
     // display.scale: a whole number, or auto (2 on 4K screens: about 1920x1080 or more of
     // workspace at each step)
     let auto_scale = cfg.settings.display.scale == gvwin::frontend::settings::Scale::Auto;
@@ -743,15 +745,19 @@ impl Ui {
         let mut last_writes = (0u64, Instant::now());
         let mut last_cursor: Option<(Cursor, i32, i32)> = None;
         let mut close_sent: Option<Instant> = None;
+        let mut heart = 0u32;
         loop {
             // short slices: input is read and the pointer drawn between them (the machine
             // runs as much as before, in smaller pieces)
+            crate::checkpoints::cp(0x0200);
             if !run_slice(cfg, m, Duration::from_millis(4))? {
                 return Ok(());
             }
+            crate::checkpoints::cp(0x0300);
             events.clear();
             inputs.poll(&mut events);
-            for &e in &events {
+            for (ei, &e) in events.iter().enumerate() {
+                crate::checkpoints::cp(0x0900 + ei.min(0xff) as u16);
                 match self.event(m, e, inputs) {
                     Some(Action::Close) => {
                         request_close(m, &self.shared);
@@ -768,6 +774,11 @@ impl Ui {
                     Some(Action::Quit) => return Ok(()),
                     None => {}
                 }
+                crate::checkpoints::cp(0x0a00);
+            }
+            heart = heart.wrapping_add(1);
+            if heart % 32 == 0 {
+                crate::checkpoints::cp(0x0100 + (heart / 32 % 0x40) as u16);
             }
             // nothing in Pilot took a close request: offer Terminate
             if close_sent.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {

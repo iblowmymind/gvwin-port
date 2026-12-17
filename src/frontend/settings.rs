@@ -314,6 +314,8 @@ pub enum UsbMode {
     Async,
     /// synchronous interrupt-transfer polling everywhere
     Poll,
+    /// do not take over USB input devices (diagnostic)
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,6 +348,8 @@ pub struct Uefi {
     pub mouse_speed: u32,
     pub rtc_offset_minutes: i64,
     pub on_exit: OnExit,
+    /// draw input-path checkpoint codes in the screen corner (freeze diagnostics)
+    pub checkpoints: bool,
 }
 
 impl Default for Uefi {
@@ -358,6 +362,7 @@ impl Default for Uefi {
             mouse_speed: 100,
             rtc_offset_minutes: 0,
             on_exit: OnExit::Shutdown,
+            checkpoints: false,
         }
     }
 }
@@ -395,6 +400,7 @@ const KNOWN: &[(&str, &[&str])] = &[
             "mouse_speed",
             "rtc_offset_minutes",
             "on_exit",
+            "checkpoints",
         ],
     ),
 ];
@@ -597,6 +603,7 @@ pub fn render(s: &Settings) -> String {
         UsbMode::Auto => "auto",
         UsbMode::Async => "async",
         UsbMode::Poll => "poll",
+        UsbMode::Off => "off",
     };
     o.entry(&format!("usb = {}", q(usb)), "\"auto\", \"async\", \"poll\" (synchronous transfers)");
     let ps2 = match u.ps2 {

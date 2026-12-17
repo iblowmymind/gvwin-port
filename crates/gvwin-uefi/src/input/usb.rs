@@ -69,6 +69,8 @@ pub enum UsbMode {
     Async,
     /// short synchronous interrupt transfers everywhere
     Poll,
+    /// do not take USB input devices over (diagnostic)
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,9 +161,13 @@ impl Usb {
     pub fn open(mode: UsbMode) -> Usb {
         let vendor = efi::firmware_vendor();
         let insyde = vendor.to_ascii_lowercase().contains("insyde");
+        if mode == UsbMode::Off {
+            eprintln!("usb: input devices left to the firmware");
+            return Usb::empty();
+        }
         let active = match mode {
             UsbMode::Async => Active::Async,
-            UsbMode::Poll => Active::Poll,
+            UsbMode::Poll | UsbMode::Off => Active::Poll,
             UsbMode::Auto if insyde => Active::Poll,
             UsbMode::Auto => Active::Async,
         };
@@ -349,6 +355,7 @@ impl Usb {
         let mut data = [0u8; REPORT];
         let mut len = d.report_len;
         let mut usb_status = 0u32;
+        crate::checkpoints::cp(0x0400 + index as u16);
         // SAFETY: data is a writable report_len-byte buffer and outlives the synchronous call.
         let status = unsafe {
             ((*d.io).sync_interrupt_transfer)(
@@ -360,6 +367,7 @@ impl Usb {
                 &mut usb_status,
             )
         };
+        crate::checkpoints::cp(0x0500 + index as u16);
         if efi::is_error(status) || usb_status != 0 {
             if !no_report(status, usb_status) && !d.error_reported {
                 eprintln!(
@@ -383,6 +391,7 @@ impl Usb {
             eprintln!("usb: {what} endpoint {:#x} report, {n} bytes", d.endpoint);
             d.input_reported = true;
         }
+        crate::checkpoints::cp(0x0600);
         match &mut d.kind {
             Kind::Keyboard(k) => k.report(&data[..n], out),
             Kind::Mouse(m) => m.report(&data[..n], out),

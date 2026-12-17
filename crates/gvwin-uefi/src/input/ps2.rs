@@ -163,6 +163,7 @@ impl Ps2 {
     }
 
     pub fn poll(&mut self, out: &mut Vec<Event>) {
+        crate::checkpoints::cp(0x0700);
         for _ in 0..256 {
             let s = inb(STATUS);
             if s & OUTPUT_FULL == 0 {
@@ -177,6 +178,7 @@ impl Ps2 {
                 out.push(e);
             }
         }
+        crate::checkpoints::cp(0x0800);
     }
 
     /// Keyboard lights: Scroll Lock, Num Lock, Caps Lock. The ACKs are dropped by the decoder.
