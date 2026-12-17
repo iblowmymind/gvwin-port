@@ -103,8 +103,11 @@ Pilot is told the display geometry by the display agent; any width/height is acc
 COLORBLT of GVWMAIN is not ported, and Pilot runs the same in either mode.
 
 ## Developer modes / printer fonts
-* WorkstationProfile (`1WRKSTAT.PRO` -> "WorkstationProfile") contains `[Application Loader]
-  Developer: FALSE` and `[System] Developer: FALSE`; the disk builder flips both to TRUE.
+* WorkstationProfile contains `[Application Loader] Developer: FALSE` and `[System]
+  Developer: FALSE`; the disk builder flips both to TRUE in every copy: the embedded
+  `GV000009.DAT` profile, `1WRKSTAT.PRO`, and serialized files DecodeRename-fetched as
+  "WorkstationProfile" (notably the Chinese/Japanese `1USELWSP.FIL`, the copy that wins in
+  a full installation).
 * Printer fonts (PRNTFONT/*.PF*, Xerox names like `Xerox.XC1-3-3.Classic`) are normally
   installed by the user: Loader > Show Printer Fonts > Edit Font Directory > move fonts >
   Save Font Directory (which catalogs them).

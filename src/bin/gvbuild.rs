@@ -205,7 +205,25 @@ struct Patches {
     work: PathBuf,
 }
 
-fn patched(p: &Path, name: &str, patches: &Patches) -> Result<PathBuf, String> {
+fn patch_developer_entries(d: &mut [u8]) -> usize {
+    let (from, to) = (b"Developer: FALSE", b"Developer:  TRUE");
+    let mut n = 0;
+    let mut i = 0;
+    while let Some(k) = d[i..].windows(from.len()).position(|w| w == from) {
+        d[i + k..i + k + from.len()].copy_from_slice(to);
+        i += k + from.len();
+        n += 1;
+    }
+    n
+}
+
+fn write_patch(patches: &Patches, name: &str, d: &[u8]) -> Result<PathBuf, String> {
+    let out = patches.work.join(format!("patched-{name}"));
+    std::fs::write(&out, d).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn patched(p: &Path, name: &str, rename: Option<&str>, patches: &Patches) -> Result<PathBuf, String> {
     if name.eq_ignore_ascii_case("BWSGUAM.BOO") {
         let mut d = std::fs::read(p).map_err(|e| e.to_string())?;
         // ContainerWindowImplB allocates container row tables with two spare entries. Workspaces
@@ -220,27 +238,37 @@ fn patched(p: &Path, name: &str, patches: &Patches) -> Result<PathBuf, String> {
             return Ok(out);
         }
     }
-    if name.eq_ignore_ascii_case("1WRKSTAT.PRO") {
+    if name.eq_ignore_ascii_case("GV000009.DAT") {
         let mut d = std::fs::read(p).map_err(|e| e.to_string())?;
-        let (from, to) = (b"Developer: FALSE", b"Developer:  TRUE");
         let mut n = 0;
-        let mut i = 0;
-        while let Some(k) = d[i..].windows(from.len()).position(|w| w == from) {
-            d[i + k..i + k + from.len()].copy_from_slice(to);
-            i += k + from.len();
-            n += 1;
+        for page in d.chunks_exact_mut(512) {
+            for i in (0..512).step_by(2) {
+                page.swap(i, i + 1);
+            }
+            n += patch_developer_entries(page);
+            for i in (0..512).step_by(2) {
+                page.swap(i, i + 1);
+            }
         }
-        let out = patches.work.join("1WRKSTAT.PRO");
-        std::fs::write(&out, d).map_err(|e| e.to_string())?;
-        eprintln!("  WorkstationProfile: {n} Developer entries set to TRUE");
+        if n > 0 {
+            let out = write_patch(patches, name, &d)?;
+            eprintln!("  embedded WorkstationProfile: {n} Developer entries set to TRUE");
+            return Ok(out);
+        }
+    }
+    if name.eq_ignore_ascii_case("1WRKSTAT.PRO") || rename.is_some_and(|n| n.eq_ignore_ascii_case("WorkstationProfile")) {
+        let mut d = std::fs::read(p).map_err(|e| e.to_string())?;
+        let n = patch_developer_entries(&mut d);
+        let out = write_patch(patches, name, &d)?;
+        eprintln!("  {name} as WorkstationProfile: {n} Developer entries set to TRUE");
         return Ok(out);
     }
     Ok(p.to_path_buf())
 }
 
-fn stage(nv: &mut Nativins, dir: &Path, name: &str, patches: &Patches) -> Result<u32, String> {
+fn stage(nv: &mut Nativins, dir: &Path, name: &str, rename: Option<&str>, patches: &Patches) -> Result<u32, String> {
     let p = packdesc::resolve(dir, name).ok_or(format!("{name} not on the CD ({})", dir.display()))?;
-    let p = patched(&p, name, patches)?;
+    let p = patched(&p, name, rename, patches)?;
     nv.map_file(&name.to_ascii_lowercase(), p);
     nv.put_str(&format!("C:\\GVWIN\\{}", name.to_ascii_lowercase())).map_err(|e| format!("{e:?}"))
 }
@@ -265,7 +293,7 @@ fn session(nv: &mut Nativins, out: &Path, work: &[(PathBuf, Action)], new_disk: 
             let r = nv.call(entry::INSTALL_INIT, dp, 0, 0, 0, &[]);
             check("InstallInit", r, nv)?;
             for (d, f) in &installs {
-                let p = stage(nv, d, f, patches)?;
+                let p = stage(nv, d, f, None, patches)?;
                 let r = nv.call(entry::INSTALL_FILE, p, 0, 0, 0, &[]);
                 check(&format!("InstallFile {f}"), r, nv)?;
             }
@@ -276,7 +304,7 @@ fn session(nv: &mut Nativins, out: &Path, work: &[(PathBuf, Action)], new_disk: 
             eprintln!("  installed {} chunks", installs.len());
         }
     } else if let Some((d, f)) = work.iter().find_map(|(d, a)| if let Action::BootFile(f) = a { Some((d, f)) } else { None }) {
-        let p = stage(nv, d, f, patches)?;
+        let p = stage(nv, d, f, None, patches)?;
         let local = nv.alloc(16).map_err(|e| format!("{e:?}"))?;
         let r = nv.call(entry::INSTALL_BOOT_FILE, dp, p, local, 0, &[]);
         check(&format!("InstallBootFile {f}"), r, nv)?;
@@ -287,7 +315,8 @@ fn session(nv: &mut Nativins, out: &Path, work: &[(PathBuf, Action)], new_disk: 
         let r = nv.call(entry::FETCH_INIT, dp, 0, 0, 0, &[]);
         check("FetchInit", r, nv)?;
         for (d, f, rename) in &fetches {
-            let p = stage(nv, d, f, patches)?;
+            let rename = rename.as_ref().map(|n| n.as_str());
+            let p = stage(nv, d, f, rename, patches)?;
             let n = match rename {
                 Some(n) => nv.put_str(n).map_err(|e| format!("{e:?}"))?,
                 None => 0,
