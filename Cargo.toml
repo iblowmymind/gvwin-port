@@ -3,7 +3,7 @@ members = [".", "crates/mesa", "crates/pilotfs", "crates/pcl2pdf", "crates/winhe
 resolver = "2"
 
 [workspace.package]
-version = "0.2.3"
+version = "0.2.4"
 
 [package]
 name = "gvwin"
