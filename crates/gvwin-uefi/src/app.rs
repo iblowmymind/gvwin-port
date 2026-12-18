@@ -463,6 +463,9 @@ fn run() -> Result<String, String> {
     if args.iter().any(|a| a == "--inputtest") {
         return input_test();
     }
+    if let Some(i) = args.iter().position(|a| a == "--nettest") {
+        return net_test(args.get(i + 1).map(String::as_str));
+    }
     let selftest = args.iter().any(|a| a == "--selftest");
     args.retain(|a| a != "--selftest");
     if let Some(dir) = args.iter().position(|a| a == "--dir").and_then(|i| args.get(i + 1)).map(PathBuf::from) {
@@ -750,6 +753,43 @@ fn input_test() -> Result<String, String> {
     }
     inputs.close();
     crate::checkpoints::shutdown();
+    Ok("firmware".into())
+}
+
+/// `--nettest [a.b.c.d:port]` (from the UEFI shell): the Ethernet interface as GlobalView
+/// would use it, and with a NetHub address DHCP and the connection to the hub, reported on
+/// the console; the interface is given back to the firmware afterwards.
+fn net_test(hub: Option<&str>) -> Result<String, String> {
+    let report = |m: &str| {
+        eprintln!("nettest: {m}");
+        console_message(m);
+    };
+    let (link, mac) = crate::net::open(None)?;
+    report(&format!("interface {}", mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")));
+    match hub.and_then(|h| h.split_once(':')).and_then(|(h, p)| Some((crate::nethub::parse_ip(h)?, p.parse::<u16>().ok()?))) {
+        Some((host, port)) => match crate::nethub::connect(Box::new(link), mac, None, host, port) {
+            Ok(mut n) => {
+                use mesa::agents::NetDevice;
+                // a frame to the hub, and whatever comes back for a few seconds
+                n.send(&[0xff; 60]);
+                let t = Instant::now();
+                let mut frames = 0;
+                while t.elapsed() < Duration::from_secs(5) {
+                    if n.recv().is_some() {
+                        frames += 1;
+                    }
+                    efi::stall(1000);
+                }
+                report(&format!("connected to NetHub; {frames} frame(s) received in 5 s"));
+            }
+            Err(e) => report(&format!("NetHub: {e}")),
+        },
+        None => {
+            drop(link);
+            report("no NetHub address (a.b.c.d:port) given: the interface only");
+        }
+    }
+    report("interface given back to the firmware");
     Ok("firmware".into())
 }
 

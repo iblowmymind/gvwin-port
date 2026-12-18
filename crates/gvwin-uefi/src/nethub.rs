@@ -8,7 +8,11 @@
 //! name lookup).
 use crate::netstack::{ip_text, Ipv4Config, Stack};
 use mesa::agents::NetDevice;
+use mesa::clock::Instant;
 use std::time::Duration;
+
+/// The wait between attempts to reach the hub again after the connection was lost.
+const RECONNECT: Duration = Duration::from_secs(5);
 
 /// "a.b.c.d/n": the address and its network mask.
 pub fn parse_cidr(s: &str) -> Option<([u8; 4], [u8; 4])> {
@@ -26,13 +30,26 @@ pub fn parse_ip(s: &str) -> Option<[u8; 4]> {
 pub struct NetHub {
     stack: Stack,
     input: Vec<u8>,
-    lost: bool,
+    host: [u8; 4],
+    port: u16,
+    /// the connection is down: since when (the last attempt to reconnect)
+    down: Option<Instant>,
+}
+
+/// Different on every boot, so that a new connection after a restart does not look like the
+/// old one to the hub (local port, initial sequence number, DHCP transaction).
+fn seed(mac: [u8; 6]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: RDTSC exists on every x86-64 processor.
+    let t = unsafe { core::arch::x86_64::_rdtsc() };
+    #[cfg(not(target_arch = "x86_64"))]
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    (t ^ t >> 32) as u32 ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]])
 }
 
 /// Connect to the hub at `host`:`port` through `link` (whose address is `mac`).
 pub fn connect(link: Box<dyn NetDevice>, mac: [u8; 6], ip: Option<Ipv4Config>, host: [u8; 4], port: u16) -> Result<NetHub, String> {
-    let seed = (mesa::clock::Instant::now().elapsed().as_nanos() as u32) ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]);
-    let mut stack = Stack::new(link, mac, ip, seed);
+    let mut stack = Stack::new(link, mac, ip, seed(mac));
     let cfg = stack.configure(Duration::from_secs(20)).map_err(|e| format!("{e} (set network.address for a static address)"))?;
     eprintln!(
         "net: IPv4 {} mask {}{} ({})",
@@ -43,18 +60,34 @@ pub fn connect(link: Box<dyn NetDevice>, mac: [u8; 6], ip: Option<Ipv4Config>, h
     );
     stack.connect(host, port, Duration::from_secs(15)).map_err(|e| format!("NetHub {}:{port}: {e}", ip_text(host)))?;
     eprintln!("net: connected to NetHub {}:{port}", ip_text(host));
-    Ok(NetHub { stack, input: Vec::new(), lost: false })
+    Ok(NetHub { stack, input: Vec::new(), host, port, down: None })
 }
 
 impl NetHub {
+    /// Run the stack; when the connection is lost, connect again every few seconds (GlobalView
+    /// sees a network that dropped frames meanwhile, as on a real Ethernet).
     fn pump(&mut self) {
         self.stack.poll();
         self.input.extend(self.stack.read());
-        if !self.lost {
-            if let Some(why) = self.stack.closed() {
-                eprintln!("net: NetHub connection {why}");
-                self.lost = true;
+        let closed = self.stack.closed();
+        match (closed, self.down) {
+            (Some(why), None) => {
+                eprintln!("net: NetHub connection {why}; reconnecting");
+                self.down = Some(Instant::now());
+                self.input.clear();
             }
+            (Some(_), Some(t)) if t.elapsed() >= RECONNECT => {
+                self.down = Some(Instant::now());
+                self.input.clear();
+                if let Err(e) = self.stack.open(self.host, self.port) {
+                    eprintln!("net: NetHub: {e}");
+                }
+            }
+            (None, Some(_)) if self.stack.established() => {
+                eprintln!("net: reconnected to NetHub {}:{}", ip_text(self.host), self.port);
+                self.down = None;
+            }
+            _ => {}
         }
     }
 }

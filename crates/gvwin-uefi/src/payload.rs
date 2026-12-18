@@ -32,10 +32,31 @@ pub fn find(dir: &Path) -> Option<PathBuf> {
 /// Octal (or GNU base-256) number field of a tar header.
 fn number(f: &[u8]) -> u64 {
     if f[0] & 0x80 != 0 {
-        return f[1..].iter().fold(0u64, |n, &b| n << 8 | b as u64);
+        // more than 64 bits saturates (and is refused by the size check)
+        return f[1..].iter().fold(0u64, |n, &b| if n >> 56 != 0 { u64::MAX } else { n << 8 | b as u64 });
     }
     f.iter().skip_while(|&&b| b == b' ').take_while(|&&b| (b'0'..=b'7').contains(&b)).fold(0u64, |n, &b| n * 8 + (b - b'0') as u64)
 }
+
+/// A tar header's checksum (bytes 148..156) matches its contents (summed with the field as
+/// spaces; old tars summed signed bytes).
+fn header_ok(h: &[u8; 512]) -> bool {
+    let want = number(&h[148..156]);
+    let (mut unsigned, mut signed) = (0u64, 0i64);
+    for (i, &b) in h.iter().enumerate() {
+        let b = if (148..156).contains(&i) { b' ' } else { b };
+        unsigned += b as u64;
+        signed += b as i8 as i64;
+    }
+    want == unsigned || want as i64 == signed
+}
+
+/// The largest long-name / pax header entry read into memory.
+const MAX_META: u64 = 1 << 20;
+/// The largest file size taken from a header (a corrupt size field is refused, not obeyed).
+const MAX_SIZE: u64 = 1 << 40;
+/// The xz decoder's memory limit (KiB): the archive is made with presets far below it.
+const XZ_MEM_LIMIT_KB: u32 = 512 * 1024;
 
 fn cstr(f: &[u8]) -> String {
     String::from_utf8_lossy(&f[..f.iter().position(|&b| b == 0).unwrap_or(f.len())]).into_owned()
@@ -64,16 +85,25 @@ pub fn unpack(archive: &Path, dir: &Path, mut progress: impl FnMut(u64)) -> Resu
     let file = std::fs::File::open(archive).map_err(|e| fail(archive, e))?;
     let read = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let counted = Counted { inner: file, n: read.clone(), buf: vec![0; 1 << 20], at: 0, len: 0 };
-    let mut xz = Xz(lzma_rust2::XzReader::new(counted, false));
+    let mut xz = Xz(lzma_rust2::XzReader::new_mem_limit(counted, false, XZ_MEM_LIMIT_KB));
+    let bad = |what: &str| format!("{}: {what} (the archive is damaged or incomplete; copy it again)", archive.display());
     let mut hdr = [0u8; 512];
     let mut long_name: Option<String> = None;
     let mut written = 0;
     let mut buf = vec![0u8; 1 << 16];
     loop {
-        if xz.read_exact(&mut hdr).is_err() || hdr.iter().all(|&b| b == 0) {
+        // the archive ends with zero blocks; running out of data before them is truncation
+        xz.read_exact(&mut hdr).map_err(|e| bad(&format!("{e}")))?;
+        if hdr.iter().all(|&b| b == 0) {
             break;
         }
+        if !header_ok(&hdr) {
+            return Err(bad("a tar header's checksum is wrong"));
+        }
         let size = number(&hdr[124..136]);
+        if size > MAX_SIZE {
+            return Err(bad("a tar header gives an impossible size"));
+        }
         let kind = hdr[156];
         let mut name = cstr(&hdr[..100]);
         if &hdr[257..262] == b"ustar" && hdr[345] != 0 {
@@ -82,6 +112,9 @@ pub fn unpack(archive: &Path, dir: &Path, mut progress: impl FnMut(u64)) -> Resu
         let padded = size.div_ceil(512) * 512;
         // GNU long names and pax headers carry the next entry's name
         if kind == b'L' || kind == b'x' {
+            if padded > MAX_META {
+                return Err(bad("a long-name header is too large"));
+            }
             let mut data = vec![0u8; padded as usize];
             xz.read_exact(&mut data).map_err(|e| fail(archive, e))?;
             let data = &data[..size as usize];
@@ -272,8 +305,43 @@ mod tests {
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
+    fn xz(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut w = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1)).unwrap();
+        w.write_all(data).unwrap();
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn damaged_archives_are_errors() {
+        let tmp = std::env::temp_dir().join(format!("gvwin-uefi-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut t = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(3000);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::Regular);
+        t.append_data(&mut h, "A.TXT", &[1u8; 3000][..]).unwrap();
+        let whole = t.into_inner().unwrap();
+        let archive = tmp.join("a.tar.xz");
+        // cut in the middle of the file's data: truncated
+        std::fs::write(&archive, xz(&whole[..2048])).unwrap();
+        assert!(unpack(&archive, &tmp.join("T"), |_| {}).unwrap_err().contains("damaged"));
+        // a header byte changed: the checksum catches it
+        let mut bad = whole.clone();
+        bad[130] = b'7';
+        std::fs::write(&archive, xz(&bad)).unwrap();
+        assert!(unpack(&archive, &tmp.join("C"), |_| {}).unwrap_err().contains("checksum"));
+        // the whole archive is fine
+        std::fs::write(&archive, xz(&whole)).unwrap();
+        assert_eq!(unpack(&archive, &tmp.join("OK"), |_| {}).unwrap(), 1);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
     #[test]
     fn numbers() {
+        assert_eq!(number(&[0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]), u64::MAX);
         assert_eq!(number(b"00000001750\0"), 1000);
         assert_eq!(number(b"     17 \0\0\0\0"), 15);
         assert_eq!(number(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]), 256);

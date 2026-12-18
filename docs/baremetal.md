@@ -22,7 +22,9 @@ make-esp.sh, make-esp.ps1, tools/gvesp-*   making a bootable disk image
 
 Copy `EFI` and `gvwin-data.tar.xz` to the root of an ESP (or any FAT32 partition or USB stick)
 and boot it: when there is no installation in `\GVWIN` yet, the program unpacks the archive
-there first, as the desktop packages unpack it into the user's data directory. The virtual
+there first (a damaged or incomplete archive stops with a message instead of leaving a partial
+installation; files already unpacked are kept, so copying the archive again and rebooting
+finishes the job), as the desktop packages unpack it into the user's data directory. The virtual
 disk is written as a GVWDSK container (only blocks with data take space), and `display.width` / `height` are
 left unset in config.toml so that the workspace fills the screen. Allow about 150 MB of free space. Files already in `\GVWIN` are kept.
 
@@ -139,14 +141,18 @@ second after it stops writing (the firmware's FAT driver caches writes until the
 * Cut & Paste: a clipboard in memory (there is no other program to exchange with).
 * Beeps: the PC speaker.
 * XNS directly on the Ethernet card (`network.type = "ethernet"`): the first network interface's Simple Network Protocol carries GlobalView's
-  frames, as GVWin's NDIS driver did (and the desktop builds' PCap). The interface takes the
+  frames, as GVWin's NDIS driver did (and the desktop builds' PCap). The interface with a link
+  is preferred when there are several; the firmware's own network stack (PXE / HTTP boot) is
+  detached from it while GVWin runs and reattached afterwards. The interface takes the
   workstation's processor ID as its address when it can, else it receives promiscuously;
   without `machine.processor_id` the processor ID is the card's own address, as GVWin did.
 * Dodo's NetHub (`network.type = "nethub"`, `nethub = "host:port"`): frames go to
   the hub over TCP, through a small IPv4 stack of the program's own (ARP, DHCP, TCP; many
   firmwares, OVMF among them, have no TCP/IP of their own). The address comes from DHCP, or
-  from `network.address = "a.b.c.d/n"` and `gateway`. The hub's host must be an IPv4 address
-  (there is no name lookup; in QEMU's user network the host is `10.0.2.2`).
+  from `network.address = "a.b.c.d/n"` and `gateway`; a DHCP lease is renewed at half its
+  time. The hub's host must be an IPv4 address (there is no name lookup; in QEMU's user
+  network the host is `10.0.2.2`). When the hub stops answering (about a minute without
+  acknowledgements) or closes the connection, it is connected again every five seconds.
 * Online help (the Help menu, GVWHELP): the help file opens in the help viewer over the
   workspace, drawn with the Xerox TrueType fonts in `\GVWIN\FONTS`; its scroll bar (arrows,
   track, draggable thumb), the mouse wheel (USB mice, PS/2 IntelliMouse wheels, the firmware's
@@ -169,6 +175,11 @@ boot.
 `BOOTX64.EFI --inputtest` (from the UEFI shell) opens the keyboards and mice as GlobalView
 would and shows every event (key, motion, button, wheel) on the console, with the freeze
 diagnostics below switched on; Esc three times ends it. It needs no GlobalView files.
+
+`BOOTX64.EFI --nettest a.b.c.d:port` opens the Ethernet interface as GlobalView would,
+gets an address by DHCP, connects to the NetHub at that address, sends it a frame and counts
+the frames that come back for five seconds, then gives the interface back to the firmware
+(without an address: the interface only).
 
 `[uefi] checkpoints = true` draws, in the screen's top-left corner: the main loop's
 checkpoint code, the USB driver's (`0c00` idle; `0c01` Start, `0c02` Stop, `0c03` recovering a

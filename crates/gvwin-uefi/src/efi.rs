@@ -167,6 +167,7 @@ pub const TIMER_PERIODIC: u32 = 1;
 
 pub const OPEN_PROTOCOL_GET_PROTOCOL: u32 = 0x02;
 pub const OPEN_PROTOCOL_BY_DRIVER: u32 = 0x10;
+pub const OPEN_PROTOCOL_EXCLUSIVE: u32 = 0x20;
 
 pub const ACCESS_DENIED: Status = ERR | 15;
 pub const DEVICE_ERROR: Status = ERR | 7;

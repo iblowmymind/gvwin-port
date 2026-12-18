@@ -13,6 +13,14 @@ const ETH_ARP: u16 = 0x0806;
 const BROADCAST: [u8; 6] = [0xff; 6];
 const MSS: usize = 1460;
 const WINDOW: u16 = 65535;
+/// Retransmissions of the same data without an acknowledgement before the connection is
+/// given up (1 + 2 + 4 + 8 + 8 ... seconds: about a minute).
+const MAX_RETRANSMITS: u32 = 10;
+/// SYNs, and ARP requests for the next hop, before a connection attempt fails.
+const MAX_SYNS: u32 = 6;
+const MAX_ARPS: u32 = 10;
+/// Data queued for the peer beyond this is refused (the peer is not reading it).
+const MAX_QUEUED: usize = 512 * 1024;
 
 const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
@@ -88,7 +96,16 @@ struct Tcp {
     rx: Vec<u8>,
     last_tx: Instant,
     rto: Duration,
+    /// retransmissions (or SYNs, ARP requests) since the peer last made progress
+    retries: u32,
     why: String,
+}
+
+impl Tcp {
+    fn close(&mut self, why: &str) {
+        self.state = TcpState::Closed;
+        self.why = why.into();
+    }
 }
 
 pub struct Stack {
@@ -100,12 +117,16 @@ pub struct Stack {
     tcp: Option<Tcp>,
     ip_id: u16,
     seed: u32,
+    /// the DHCP lease: server, when it was granted, its length (renewed at half time)
+    lease: Option<([u8; 4], Instant, Duration)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DhcpState {
     Discovering,
     Requesting { offered: [u8; 4], server: [u8; 4] },
+    /// extending the lease of the address in use (RFC 2131 4.4.5, broadcast as in REBINDING)
+    Renewing { address: [u8; 4] },
 }
 
 struct Dhcp {
@@ -132,6 +153,7 @@ impl Stack {
             tcp: None,
             ip_id: seed as u16,
             seed: seed | 1,
+            lease: None,
         }
     }
 
@@ -235,8 +257,8 @@ impl Stack {
             ETH_IP if p.len() >= 20 && p[0] >> 4 == 4 => {
                 let ihl = ((p[0] & 15) as usize) * 4;
                 let total = (be16(p, 2) as usize).min(p.len());
-                if total < ihl || be16(p, 6) & 0x3fff != 0 {
-                    return; // malformed or a fragment
+                if ihl < 20 || total < ihl || be16(p, 6) & 0x3fff != 0 || checksum(&[&p[..ihl]]) != 0 {
+                    return; // malformed, damaged or a fragment
                 }
                 let (src, dst, proto) = (ip4(p, 12), ip4(p, 16), p[9]);
                 let body = &p[ihl..total];
@@ -252,7 +274,12 @@ impl Stack {
                         r[2..4].copy_from_slice(&c.to_be_bytes());
                         self.ipv4(src_mac, src, 1, &r);
                     }
-                    6 if for_us && body.len() >= 20 => self.tcp_segment(src, body),
+                    6 if for_us && body.len() >= 20 => {
+                        let len = (body.len() as u16).to_be_bytes();
+                        if checksum(&[&src, &dst, &[0, 6], &len, body]) == 0 {
+                            self.tcp_segment(src, body);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -269,11 +296,17 @@ impl Stack {
         m[1] = 1;
         m[2] = 6;
         m[4..8].copy_from_slice(&d.xid.to_be_bytes());
-        m[10] = 0x80; // replies broadcast: there is no address yet
+        m[10] = 0x80; // replies broadcast: there may be no address yet
         m[28..34].copy_from_slice(&self.mac);
         m[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        let renewing = matches!(d.state, DhcpState::Renewing { .. });
         match d.state {
             DhcpState::Discovering => m.extend_from_slice(&[53, 1, 1]),
+            DhcpState::Renewing { address } => {
+                // ciaddr, and no requested address or server identifier
+                m[12..16].copy_from_slice(&address);
+                m.extend_from_slice(&[53, 1, 3]);
+            }
             DhcpState::Requesting { offered, server } => {
                 m.extend_from_slice(&[53, 1, 3, 50, 4]);
                 m.extend_from_slice(&offered);
@@ -289,10 +322,15 @@ impl Stack {
         udp.extend_from_slice(&((8 + m.len()) as u16).to_be_bytes());
         udp.extend_from_slice(&[0, 0]);
         udp.extend_from_slice(&m);
-        // from 0.0.0.0 to everyone
-        let saved = self.config.take();
-        self.ipv4(BROADCAST, [255; 4], 17, &udp);
-        self.config = saved;
+        if renewing {
+            // from the address in use, to everyone
+            self.ipv4(BROADCAST, [255; 4], 17, &udp);
+        } else {
+            // from 0.0.0.0 to everyone
+            let saved = self.config.take();
+            self.ipv4(BROADCAST, [255; 4], 17, &udp);
+            self.config = saved;
+        }
     }
 
     fn dhcp_reply(&mut self, m: &[u8]) {
@@ -301,7 +339,7 @@ impl Stack {
             return;
         }
         let yiaddr = ip4(m, 16);
-        let (mut kind, mut server, mut mask, mut router) = (0u8, None, None, None);
+        let (mut kind, mut server, mut mask, mut router, mut lease) = (0u8, None, None, None, None);
         let mut i = 240;
         while i + 1 < m.len() && m[i] != 255 {
             if m[i] == 0 {
@@ -315,6 +353,7 @@ impl Stack {
                 54 if v.len() >= 4 => server = Some(ip4(v, 0)),
                 1 if v.len() >= 4 => mask = Some(ip4(v, 0)),
                 3 if v.len() >= 4 => router = Some(ip4(v, 0)),
+                51 if v.len() >= 4 => lease = Some(be32(v, 0)),
                 _ => {}
             }
             i += 2 + len;
@@ -330,7 +369,7 @@ impl Stack {
                 d.router = router;
                 self.dhcp_send();
             }
-            (DhcpState::Requesting { offered, .. }, 5) if offered == yiaddr => {
+            (DhcpState::Requesting { offered, server: s }, 5) if offered == yiaddr => {
                 let (m, r) = (mask.unwrap_or(d.mask), router.or(d.router));
                 self.config = Some(Ipv4Config {
                     address: yiaddr,
@@ -338,13 +377,42 @@ impl Stack {
                     gateway: r,
                 });
                 self.dhcp = None;
+                self.set_lease(server.unwrap_or(s), lease);
             }
-            (DhcpState::Requesting { .. }, 6) => {
+            (DhcpState::Renewing { address }, 5) if address == yiaddr => {
+                self.dhcp = None;
+                self.set_lease(server.unwrap_or([0; 4]), lease);
+            }
+            (DhcpState::Requesting { .. } | DhcpState::Renewing { .. }, 6) => {
+                // refused: a new address (the old one is used until there is one)
+                eprintln!("net: DHCP refused the address; asking for a new one");
                 d.state = DhcpState::Discovering;
+                d.xid = d.xid.wrapping_add(0x9e37_79b9);
                 self.dhcp_send();
             }
             _ => {}
         }
+    }
+
+    /// Note the lease just granted (none or 0xffffffff: infinite).
+    fn set_lease(&mut self, server: [u8; 4], secs: Option<u32>) {
+        self.lease = secs
+            .filter(|&s| s != u32::MAX)
+            .map(|s| (server, Instant::now(), Duration::from_secs(s.max(60) as u64)));
+    }
+
+    /// Ask to extend the lease (at half its time, then every minute until it is extended).
+    fn renew(&mut self) {
+        let Some(c) = self.config else { return };
+        let xid = self.random();
+        self.dhcp = Some(Dhcp {
+            xid,
+            state: DhcpState::Renewing { address: c.address },
+            mask: c.mask,
+            router: c.gateway,
+            sent: None,
+        });
+        self.dhcp_send();
     }
 
     /// An address: the static one, or one by DHCP (waiting up to `timeout`).
@@ -423,6 +491,7 @@ impl Stack {
             rx: Vec::new(),
             last_tx: Instant::now() - Duration::from_secs(10),
             rto: Duration::from_secs(1),
+            retries: 0,
             why: String::new(),
         });
         self.timers();
@@ -437,7 +506,10 @@ impl Stack {
             self.poll();
             match self.tcp.as_ref().map(|t| t.state) {
                 Some(TcpState::Established) => return Ok(()),
-                Some(TcpState::Closed) => return Err(format!("connection refused ({})", self.tcp.as_ref().unwrap().why)),
+                Some(TcpState::Closed) => {
+                    let why = self.tcp.take().map(|t| t.why).unwrap_or_default();
+                    return Err(why);
+                }
                 _ => {}
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -459,8 +531,16 @@ impl Stack {
         let off = ((s[12] >> 4) as usize * 4).min(s.len());
         let data = &s[off..];
         if flags & RST != 0 {
-            t.state = TcpState::Closed;
-            t.why = "reset by the peer".into();
+            // only a reset that belongs to this connection (RFC 793 / 5961): in SYN-SENT it
+            // acknowledges our SYN, later it is in the receive window
+            let valid = match t.state {
+                TcpState::SynSent => flags & ACK != 0 && ack == t.iss.wrapping_add(1),
+                TcpState::Established => seq.wrapping_sub(t.rcv_nxt) < WINDOW as u32,
+                _ => false,
+            };
+            if valid {
+                t.close("refused or reset by the peer");
+            }
             return;
         }
         match t.state {
@@ -496,6 +576,7 @@ impl Stack {
                         t.out.drain(..acked as usize);
                         t.snd_una = ack;
                         t.rto = Duration::from_secs(1);
+                        t.retries = 0;
                         t.last_tx = Instant::now();
                     }
                     t.peer_window = be16(s, 14) as u32;
@@ -510,8 +591,7 @@ impl Stack {
                 }
                 if flags & FIN != 0 && seq.wrapping_add(data.len() as u32) == t.rcv_nxt {
                     t.rcv_nxt = t.rcv_nxt.wrapping_add(1);
-                    t.state = TcpState::Closed;
-                    t.why = "closed by the peer".into();
+                    t.close("closed by the peer");
                     reply = true;
                 }
                 if reply {
@@ -551,9 +631,20 @@ impl Stack {
         if self
             .dhcp
             .as_ref()
-            .is_some_and(|d| d.sent.is_some_and(|s| s.elapsed() > Duration::from_secs(2)))
+            .is_some_and(|d| d.sent.is_some_and(|s| s.elapsed() > Duration::from_secs(4)))
         {
             self.dhcp_send();
+        }
+        // the lease: renewal from half its time, every minute until it is extended (a server
+        // that does not answer leaves the address in use: there is nothing better to do)
+        if self.dhcp.is_none() {
+            if let Some((server, t, len)) = self.lease {
+                if t.elapsed() >= len / 2 {
+                    eprintln!("net: renewing the DHCP lease ({})", ip_text(server));
+                    self.lease = Some((server, t + Duration::from_secs(60).min(len / 2), len));
+                    self.renew();
+                }
+            }
         }
         let Some(t) = self.tcp.as_mut() else { return };
         if t.last_tx.elapsed() < t.rto {
@@ -563,12 +654,19 @@ impl Stack {
             TcpState::Resolving => {
                 t.last_tx = Instant::now();
                 t.rto = Duration::from_secs(1);
+                t.retries += 1;
+                if t.retries > MAX_ARPS {
+                    let why = format!("{} does not answer ARP", ip_text(t.hop));
+                    t.close(&why);
+                    return;
+                }
                 let hop = t.hop;
                 match self.arp_lookup(hop) {
                     Some(mac) => {
                         let t = self.tcp.as_mut().unwrap();
                         t.remote_mac = mac;
                         t.state = TcpState::SynSent;
+                        t.retries = 0;
                         let iss = t.iss;
                         self.tcp_send(SYN, iss, &[], true);
                     }
@@ -578,10 +676,20 @@ impl Stack {
             TcpState::SynSent => {
                 t.last_tx = Instant::now();
                 t.rto = (t.rto * 2).min(Duration::from_secs(8));
+                t.retries += 1;
+                if t.retries > MAX_SYNS {
+                    t.close("no answer to the connection request");
+                    return;
+                }
                 let iss = t.iss;
                 self.tcp_send(SYN, iss, &[], true);
             }
             TcpState::Established if t.snd_nxt != t.snd_una => {
+                t.retries += 1;
+                if t.retries > MAX_RETRANSMITS {
+                    t.close("lost (the peer stopped answering)");
+                    return;
+                }
                 // go back to the first unacknowledged byte
                 t.snd_nxt = t.snd_una;
                 t.rto = (t.rto * 2).min(Duration::from_secs(8));
@@ -591,9 +699,11 @@ impl Stack {
         }
     }
 
-    /// Queue data on the connection; false when it is closed.
+    /// Queue data on the connection; false when it is closed, or when the peer has left too
+    /// much unread (the data is then dropped, as a busy Ethernet drops frames).
     pub fn write(&mut self, data: &[u8]) -> bool {
         match self.tcp.as_mut() {
+            Some(t) if t.state == TcpState::Established && t.out.len() + data.len() > MAX_QUEUED => false,
             Some(t) if t.state == TcpState::Established => {
                 t.out.extend_from_slice(data);
                 self.tcp_output();
@@ -609,6 +719,11 @@ impl Stack {
             .as_mut()
             .map(|t| std::mem::take(&mut t.rx))
             .unwrap_or_default()
+    }
+
+    /// The connection is open.
+    pub fn established(&self) -> bool {
+        self.tcp.as_ref().is_some_and(|t| t.state == TcpState::Established)
     }
 
     /// Why the connection is closed, if it is.
@@ -703,10 +818,15 @@ mod tests {
                         t[13] = fl;
                         t[14..16].copy_from_slice(&1000u16.to_be_bytes());
                         t.extend_from_slice(payload);
+                        let len = (t.len() as u16).to_be_bytes();
+                        let c = checksum(&[&me_ip, &stack_ip, &[0, 6], &len, &t]);
+                        t[16..18].copy_from_slice(&c.to_be_bytes());
                         let mut ip = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, 6, 0, 0];
                         ip[2..4].copy_from_slice(&((20 + t.len()) as u16).to_be_bytes());
                         ip.extend_from_slice(&me_ip);
                         ip.extend_from_slice(&stack_ip);
+                        let c = checksum(&[&ip]);
+                        ip[10..12].copy_from_slice(&c.to_be_bytes());
                         let mut fr = out.clone();
                         fr.extend_from_slice(&ETH_IP.to_be_bytes());
                         fr.extend_from_slice(&ip);
@@ -754,5 +874,114 @@ mod tests {
         assert_eq!(s.read(), b"\x00\x03abc");
         // no route off the local network without a gateway
         assert!(s.open([192, 168, 1, 1], 1).is_err());
+    }
+
+    #[test]
+    fn damaged_frames_and_stray_resets_are_ignored() {
+        let w = Wire::default();
+        let mut far = Wire(w.0.clone(), true);
+        let cfg = Ipv4Config { address: [10, 0, 0, 1], mask: [255, 255, 255, 0], gateway: None };
+        let mut s = Stack::new(Box::new(w.clone()), [2, 0, 0, 0, 0, 1], Some(cfg), 777);
+        let (mut got, mut st) = (Vec::new(), (0, 0));
+        s.open([10, 0, 0, 2], 3333).unwrap();
+        for _ in 0..20 {
+            peer(cfg.address, &mut far, &mut got, &mut st);
+            s.poll();
+        }
+        assert!(s.established());
+        let (lport, rcv_nxt) = {
+            let t = s.tcp.as_ref().unwrap();
+            (t.lport, t.rcv_nxt)
+        };
+        // a reset far outside the window (a stale or forged one) is ignored
+        let seg = |seq: u32, flags: u8, fix: bool| {
+            let mut t = vec![0u8; 20];
+            t[0..2].copy_from_slice(&3333u16.to_be_bytes());
+            t[2..4].copy_from_slice(&lport.to_be_bytes());
+            t[4..8].copy_from_slice(&seq.to_be_bytes());
+            t[12] = 5 << 4;
+            t[13] = flags;
+            if fix {
+                let c = checksum(&[&[10, 0, 0, 2], &[10, 0, 0, 1], &[0, 6], &[0, 20], &t]);
+                t[16..18].copy_from_slice(&c.to_be_bytes());
+            }
+            t
+        };
+        s.tcp_segment([10, 0, 0, 2], &seg(rcv_nxt.wrapping_add(1 << 20), RST, true));
+        assert!(s.established());
+        // one in the window closes it
+        s.tcp_segment([10, 0, 0, 2], &seg(rcv_nxt, RST, true));
+        assert!(!s.established());
+    }
+
+    #[test]
+    fn dhcp_lease_is_renewed() {
+        let w = Wire::default();
+        let mut far = Wire(w.0.clone(), true);
+        let cfg = Ipv4Config { address: [10, 0, 0, 9], mask: [255, 255, 255, 0], gateway: None };
+        let mut s = Stack::new(Box::new(w.clone()), [2, 0, 0, 0, 0, 1], Some(cfg), 4242);
+        // a one-hour lease granted 40 minutes ago
+        s.lease = Some(([10, 0, 0, 1], Instant::now() - Duration::from_secs(2400), Duration::from_secs(3600)));
+        s.poll();
+        let f = far.recv().expect("a renewal request");
+        let udp = &f[34..];
+        assert_eq!(be16(udp, 2), 67);
+        let m = &udp[8..];
+        assert_eq!(ip4(m, 12), cfg.address); // ciaddr
+        assert_eq!(&m[240..243], &[53, 1, 3]); // DHCPREQUEST
+        assert_eq!(ip4(&f, 14 + 12), cfg.address); // sent from the address in use
+        // the server acknowledges with a new hour
+        let mut ack = m.to_vec();
+        ack[0] = 2;
+        ack[16..20].copy_from_slice(&cfg.address);
+        ack.truncate(240);
+        ack.extend_from_slice(&[53, 1, 5, 54, 4, 10, 0, 0, 1, 51, 4, 0, 0, 0x0e, 0x10, 255]);
+        let mut u = vec![0, 67, 0, 68, 0, 0, 0, 0];
+        u[4..6].copy_from_slice(&((8 + ack.len()) as u16).to_be_bytes());
+        u.extend_from_slice(&ack);
+        let mut ip = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 255, 255, 255, 255];
+        ip[2..4].copy_from_slice(&((20 + u.len()) as u16).to_be_bytes());
+        let c = checksum(&[&ip]);
+        ip[10..12].copy_from_slice(&c.to_be_bytes());
+        let mut fr = vec![0xff; 6];
+        fr.extend_from_slice(&[2, 0, 0, 0, 0, 2, 8, 0]);
+        fr.extend_from_slice(&ip);
+        fr.extend_from_slice(&u);
+        far.send(&fr);
+        s.poll();
+        assert!(s.dhcp.is_none());
+        let (_, granted, len) = s.lease.unwrap();
+        assert!(granted.elapsed() < Duration::from_secs(5));
+        assert_eq!(len, Duration::from_secs(3600));
+        assert_eq!(s.config, Some(cfg));
+    }
+
+    #[test]
+    fn unanswered_data_closes_the_connection() {
+        let w = Wire::default();
+        let mut far = Wire(w.0.clone(), true);
+        let cfg = Ipv4Config { address: [10, 0, 0, 1], mask: [255, 255, 255, 0], gateway: None };
+        let mut s = Stack::new(Box::new(w.clone()), [2, 0, 0, 0, 0, 1], Some(cfg), 99);
+        let (mut got, mut st) = (Vec::new(), (0, 0));
+        s.open([10, 0, 0, 2], 3333).unwrap();
+        for _ in 0..20 {
+            peer(cfg.address, &mut far, &mut got, &mut st);
+            s.poll();
+        }
+        assert!(s.write(b"lost"));
+        // the peer is gone: every retransmission times out at once
+        for _ in 0..=MAX_RETRANSMITS {
+            s.tcp.as_mut().unwrap().last_tx = Instant::now() - Duration::from_secs(60);
+            s.poll();
+        }
+        assert!(s.closed().is_some_and(|w| w.contains("stopped answering")));
+        // and too much unread data is refused rather than queued for ever
+        let mut s2 = Stack::new(Box::new(Wire::default()), [2, 0, 0, 0, 0, 1], Some(cfg), 5);
+        s2.tcp = s.tcp.take();
+        let t = s2.tcp.as_mut().unwrap();
+        t.state = TcpState::Established;
+        t.peer_window = 0;
+        t.out = vec![0; MAX_QUEUED];
+        assert!(!s2.write(b"x"));
     }
 }
