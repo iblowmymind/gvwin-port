@@ -25,7 +25,12 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             }
             line.push_str(word);
             while line.len() > width {
-                let rest = line.split_off(width);
+                // at a character boundary (a long word with non-ASCII text)
+                let mut at = width;
+                while !line.is_char_boundary(at) {
+                    at -= 1;
+                }
+                let rest = line.split_off(at.max(line.chars().next().map_or(1, char::len_utf8)));
                 out.push(std::mem::replace(&mut line, rest));
             }
         }
@@ -140,6 +145,7 @@ mod tests {
         assert_eq!(wrap("a bb ccc", 4), vec!["a bb", "ccc"]);
         assert_eq!(wrap("one\n\ntwo", 10), vec!["one", "", "two"]);
         assert_eq!(wrap("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(wrap("abcéfg", 4), vec!["abc", "éfg"]);
     }
 
     #[test]

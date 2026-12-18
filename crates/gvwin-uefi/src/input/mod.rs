@@ -1,6 +1,7 @@
 //! Keyboard and mouse. Devices are driven directly where possible, because GlobalView needs
 //! every key's press and release (the firmware's console reports presses only):
-//! * USB keyboards and mice in HID boot protocol (`usb`), on almost every PC;
+//! * USB keyboards and mice in HID boot protocol (`usb`, a driver of the program's own in
+//!   place of the firmware's), on almost every PC;
 //! * the i8042 PS/2 controller (`ps2`), when the firmware describes one (QEMU, older PCs,
 //!   laptops whose internal keyboard is behind an embedded controller);
 //! * the firmware's console input and pointers (`firmware`) for anything else.

@@ -1,7 +1,7 @@
 //! GVWin on bare-metal x86-64 PCs: a UEFI application that runs GlobalView full screen,
 //! reading its files from the EFI system partition. Build with `scripts/build-uefi.sh`; see
 //! docs/baremetal.md.
-#![cfg_attr(target_os = "uefi", feature(uefi_std))]
+#![cfg_attr(target_os = "uefi", feature(uefi_std, alloc_error_hook))]
 // off UEFI only the pure parts (and the self-test) are used
 #![cfg_attr(not(target_os = "uefi"), allow(dead_code))]
 

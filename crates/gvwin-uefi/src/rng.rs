@@ -52,14 +52,11 @@ unsafe extern "efiapi" fn get_rng(
 static mut PROTOCOL: Rng = Rng { get_info, get_rng };
 static mut HANDLE: efi::Handle = core::ptr::null_mut();
 
-fn has_rdrand() -> bool {
-    // CPUID.1:ECX bit 30
-    (core::arch::x86_64::__cpuid(1).ecx >> 30) & 1 != 0
-}
-
-/// Install the stand-in if there is no RNG protocol and no RDRAND.
+/// Install the stand-in if there is no RNG protocol. (std would fall back to RDRAND, but it
+/// refuses it on AMD processors before family 17h and when its self-test fails, and then
+/// panics at the first hash map: the stand-in is installed whether or not there is RDRAND.)
 pub fn ensure() {
-    if !efi::handles(&efi::RNG_GUID).is_empty() || has_rdrand() {
+    if !efi::handles(&efi::RNG_GUID).is_empty() {
         return;
     }
     // SAFETY: a new handle with an interface that lives for the program (a static).

@@ -55,6 +55,12 @@ pub const USB_IO_GUID: Guid = Guid(
     0x44cf,
     [0x8e, 0x8b, 0xbb, 0xa2, 0x0b, 0x1b, 0x5b, 0x75],
 );
+pub const DRIVER_BINDING_GUID: Guid = Guid(
+    0x18a031ab,
+    0xb443,
+    0x4d1a,
+    [0xa5, 0xc0, 0x0c, 0x09, 0x26, 0x1e, 0x9f, 0x71],
+);
 pub const DEVICE_PATH_GUID: Guid = Guid(
     0x09576e91,
     0x6d3f,
@@ -152,6 +158,19 @@ pub const RESET_SHUTDOWN: u32 = 2;
 pub const TPL_APPLICATION: usize = 4;
 pub const TPL_CALLBACK: usize = 8;
 pub const TPL_NOTIFY: usize = 16;
+pub const TPL_HIGH_LEVEL: usize = 31;
+
+pub const EVT_TIMER: u32 = 0x8000_0000;
+pub const EVT_NOTIFY_SIGNAL: u32 = 0x0000_0200;
+pub const TIMER_CANCEL: u32 = 0;
+pub const TIMER_PERIODIC: u32 = 1;
+
+pub const OPEN_PROTOCOL_GET_PROTOCOL: u32 = 0x02;
+pub const OPEN_PROTOCOL_BY_DRIVER: u32 = 0x10;
+
+pub const ACCESS_DENIED: Status = ERR | 15;
+pub const DEVICE_ERROR: Status = ERR | 7;
+pub const ALREADY_STARTED: Status = ERR | 20;
 
 pub const BY_PROTOCOL: u32 = 2;
 
@@ -166,7 +185,7 @@ pub struct BootServices {
     allocate_pool: usize,
     pub free_pool: unsafe extern "efiapi" fn(*mut c_void) -> Status,
     pub create_event: unsafe extern "efiapi" fn(u32, usize, Option<unsafe extern "efiapi" fn(Event, *mut c_void)>, *mut c_void, *mut Event) -> Status,
-    set_timer: usize,
+    pub set_timer: unsafe extern "efiapi" fn(Event, u32, u64) -> Status,
     wait_for_event: usize,
     signal_event: usize,
     pub close_event: unsafe extern "efiapi" fn(Event) -> Status,
@@ -193,8 +212,9 @@ pub struct BootServices {
     pub connect_controller:
         unsafe extern "efiapi" fn(Handle, *mut Handle, *mut c_void, bool) -> Status,
     pub disconnect_controller: unsafe extern "efiapi" fn(Handle, Handle, Handle) -> Status,
-    open_protocol: usize,
-    close_protocol: usize,
+    pub open_protocol:
+        unsafe extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void, Handle, Handle, u32) -> Status,
+    pub close_protocol: unsafe extern "efiapi" fn(Handle, *const Guid, Handle, Handle) -> Status,
     open_protocol_information: usize,
     protocols_per_handle: usize,
     pub locate_handle_buffer: unsafe extern "efiapi" fn(
@@ -482,6 +502,17 @@ pub struct UsbIo {
     get_string_descriptor: usize,
     get_supported_languages: usize,
     port_reset: usize,
+}
+
+/// EFI_DRIVER_BINDING_PROTOCOL.
+#[repr(C)]
+pub struct DriverBinding {
+    pub supported: unsafe extern "efiapi" fn(*mut DriverBinding, Handle, *mut c_void) -> Status,
+    pub start: unsafe extern "efiapi" fn(*mut DriverBinding, Handle, *mut c_void) -> Status,
+    pub stop: unsafe extern "efiapi" fn(*mut DriverBinding, Handle, usize, *mut Handle) -> Status,
+    pub version: u32,
+    pub image_handle: Handle,
+    pub driver_binding_handle: Handle,
 }
 
 // ---------------------------------------------------------------------------- file systems
@@ -784,6 +815,49 @@ pub fn reconnect(handle: Handle) {
     unsafe {
         (boot_services().connect_controller)(handle, null_mut(), null_mut(), true);
     }
+}
+
+/// A periodic timer event whose `notify` runs at `tpl` every `period_100ns`; None when the
+/// firmware refuses one. Close it with `close_timer` before the program ends (its notify
+/// function lives in this image).
+pub fn periodic_timer(
+    tpl: usize,
+    notify: unsafe extern "efiapi" fn(Event, *mut c_void),
+    period_100ns: u64,
+) -> Option<Event> {
+    let bs = boot_services();
+    let mut ev: Event = null_mut();
+    // SAFETY: CreateEvent / SetTimer with a notify function that lives as long as the event.
+    unsafe {
+        if is_error((bs.create_event)(EVT_TIMER | EVT_NOTIFY_SIGNAL, tpl, Some(notify), null_mut(), &mut ev)) || ev.is_null() {
+            return None;
+        }
+        if is_error((bs.set_timer)(ev, TIMER_PERIODIC, period_100ns)) {
+            (bs.close_event)(ev);
+            return None;
+        }
+    }
+    Some(ev)
+}
+
+/// Stop and close an event from `periodic_timer`.
+pub fn close_timer(ev: Event) {
+    let bs = boot_services();
+    // SAFETY: an event this program created.
+    unsafe {
+        (bs.set_timer)(ev, TIMER_CANCEL, 0);
+        (bs.close_event)(ev);
+    }
+}
+
+/// Raise the TPL to `tpl` for the duration of `f`.
+pub fn at_tpl<T>(tpl: usize, f: impl FnOnce() -> T) -> T {
+    // SAFETY: the level is restored to the one RaiseTPL returned.
+    let old = unsafe { (boot_services().raise_tpl)(tpl) };
+    let r = f();
+    // SAFETY: as above.
+    unsafe { (boot_services().restore_tpl)(old) };
+    r
 }
 
 /// UTF-16, NUL-terminated.

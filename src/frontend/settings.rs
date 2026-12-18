@@ -307,12 +307,12 @@ pub enum InputPolicy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UsbMode {
-    /// asynchronous input reports, with polling on firmware whose callback path is broken
+    /// drive USB keyboards and mice directly
     #[default]
     Auto,
-    /// asynchronous input reports everywhere
+    /// the same as auto (kept so that older config.toml files load)
     Async,
-    /// synchronous interrupt-transfer polling everywhere
+    /// the same as auto (synchronous polling was removed; kept so that older files load)
     Poll,
     /// do not take over USB input devices (diagnostic)
     Off,
@@ -605,7 +605,7 @@ pub fn render(s: &Settings) -> String {
         UsbMode::Poll => "poll",
         UsbMode::Off => "off",
     };
-    o.entry(&format!("usb = {}", q(usb)), "\"auto\", \"async\", \"poll\" (synchronous transfers)");
+    o.entry(&format!("usb = {}", q(usb)), "\"auto\", \"off\" (leave USB keyboards and mice to the firmware)");
     let ps2 = match u.ps2 {
         Ps2::Auto => "auto",
         Ps2::Force => "force",

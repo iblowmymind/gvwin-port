@@ -166,8 +166,7 @@ impl HidKeyboard {
         self.keys = keys;
     }
 
-    /// Every key and modifier still down, released.
-    #[cfg(test)]
+    /// Every key and modifier still down, released (the device went away).
     pub fn release(&mut self, out: &mut Vec<Event>) {
         self.report(&[0; 8], out);
     }
@@ -195,6 +194,11 @@ impl HidMouse {
                 out.push(Event::Wheel { notches: z as i8 as i32 });
             }
         }
+    }
+
+    /// Every button still down, released (the device went away).
+    pub fn release(&mut self, out: &mut Vec<Event>) {
+        buttons(&mut self.buttons, 0, out);
     }
 }
 

@@ -97,9 +97,10 @@ redrawn at up to 60 frames a second, independently of the display refresh. The p
 GlobalView needs every key's press and release, which the firmware's console does not report,
 so devices are driven directly where possible:
 
-* USB keyboards and mice in HID boot protocol (practically all of them): the firmware's USB
-  keyboard / mouse drivers are disconnected and the interrupt endpoints read through the
-  USB I/O protocol;
+* USB keyboards and mice in HID boot protocol (practically all of them): the program installs
+  a UEFI driver of its own for them and binds it in place of the firmware's USB keyboard /
+  mouse drivers, reading the interrupt endpoints through the USB I/O protocol (devices plugged
+  in later are taken too, and unplugging is handled);
 * the PS/2 controller (i8042) when the firmware describes a PS/2 keyboard or mouse (QEMU,
   older PCs, many laptops' built-in keyboards): polled, scan code set 1;
 * otherwise the firmware's console: keys are pressed and released at once (Shift, Ctrl, Alt
@@ -165,6 +166,19 @@ boot.
 
 ## Diagnostics
 
+`BOOTX64.EFI --inputtest` (from the UEFI shell) opens the keyboards and mice as GlobalView
+would and shows every event (key, motion, button, wheel) on the console, with the freeze
+diagnostics below switched on; Esc three times ends it. It needs no GlobalView files.
+
+`[uefi] checkpoints = true` draws, in the screen's top-left corner: the main loop's
+checkpoint code, the USB driver's (`0c00` idle; `0c01` Start, `0c02` Stop, `0c03` recovering a
+failed transfer, `0c04` resubmitting it, `0c05` setting the keyboard lights), the number of USB
+reports received, a green square that blinks while the firmware's timer runs, and a red
+square when the main loop has not come round for two seconds. On a frozen screen: red and
+still blinking means the program is stuck in the section the first code names; no longer
+blinking means the processor is stuck inside the firmware (or SMM) with interrupts off, or
+crashed. `usb = "off"` and `ps2 = "off"` take each kind of device out of the picture.
+
 `BOOTX64.EFI --selftest` (from the UEFI shell) checks document conversion (the Word-for-Word
 filters in the 16-bit Windows machine), LaserJet printing to PDF and the help viewer on the
 machine itself, logs the results and returns to the shell.
@@ -184,5 +198,8 @@ is shown on the firmware's console.
 * ConOut and StdErr in the system table point at a text-output protocol of the program's
   while it runs (log.rs), so std's output does not draw over the workspace.
 * The boot manager's five-minute watchdog is switched off.
+* Whatever the firmware calls into in the program's image (the USB driver binding and
+  transfer callbacks, timers) is removed before the program ends, also after a panic or when
+  memory runs out: otherwise the next key press would run freed memory.
 * Dialogs (the Terminate warning, GlobalView's messages) use the firmware's system font from
   the HII database.

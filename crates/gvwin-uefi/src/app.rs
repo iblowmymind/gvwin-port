@@ -221,10 +221,9 @@ impl Settings {
                 InputPolicy::Firmware => Policy::Firmware,
             },
             usb: match u.usb {
-                ConfigUsbMode::Auto => UsbMode::Auto,
-                ConfigUsbMode::Async => UsbMode::Async,
-                ConfigUsbMode::Poll => UsbMode::Poll,
                 ConfigUsbMode::Off => UsbMode::Off,
+                // synchronous polling is gone: every mode reads the devices asynchronously
+                ConfigUsbMode::Auto | ConfigUsbMode::Async | ConfigUsbMode::Poll => UsbMode::On,
             },
             force_ps2: u.ps2 == Ps2::Force,
             no_ps2: u.ps2 == Ps2::Off,
@@ -361,9 +360,19 @@ fn set_cleanup(f: Option<Box<dyn FnMut()>>) {
 }
 
 fn run_cleanup() {
-    if let Some(mut f) = CLEANUP.with(|c| c.borrow_mut().take()) {
+    // first what the firmware calls back into (USB callbacks and driver, timers): it must be
+    // gone before the image is unloaded, and this needs no state that may be borrowed now
+    emergency_stop();
+    if let Some(mut f) = CLEANUP.with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.take())) {
         f();
     }
+}
+
+/// Remove everything the firmware could call into in this image: USB transfers and driver,
+/// the watchdog timer. Allocates nothing; safe to repeat.
+fn emergency_stop() {
+    crate::input::usb::shutdown();
+    crate::checkpoints::shutdown();
 }
 
 static mut LOG_PATH: Option<PathBuf> = None;
@@ -396,6 +405,13 @@ pub fn main() {
     unsafe {
         (efi::boot_services().set_watchdog_timer)(0, 0, 0, core::ptr::null());
     }
+    // out of memory aborts without the panic hook: at least undo what would make the firmware
+    // call into the unloaded image (and give the console back)
+    std::alloc::set_alloc_error_hook(|_| {
+        emergency_stop();
+        crate::rng::remove();
+        crate::log::restore();
+    });
     std::panic::set_hook(Box::new(|info| {
         eprintln!("gvwin: {info}");
         run_cleanup();
@@ -407,6 +423,7 @@ pub fn main() {
     }));
     eprintln!("GVWin for UEFI {}", env!("CARGO_PKG_VERSION"));
     let result = run();
+    emergency_stop();
     save_log();
     crate::rng::remove();
     crate::log::restore();
@@ -443,6 +460,9 @@ fn run() -> Result<String, String> {
             ],
         );
     }
+    if args.iter().any(|a| a == "--inputtest") {
+        return input_test();
+    }
     let selftest = args.iter().any(|a| a == "--selftest");
     args.retain(|a| a != "--selftest");
     if let Some(dir) = args.iter().position(|a| a == "--dir").and_then(|i| args.get(i + 1)).map(PathBuf::from) {
@@ -456,6 +476,9 @@ fn run() -> Result<String, String> {
         eprintln!("settings: {w}");
     }
     let settings = Settings::from(&cfg);
+    if cfg.settings.uefi.usb == gvwin::frontend::settings::UsbMode::Poll {
+        eprintln!("settings: uefi.usb = \"poll\" is no longer offered; USB devices are read asynchronously");
+    }
     if selftest {
         crate::selftest::run(&cfg.gvwin_dir, &cfg.spool_dir);
         save_log();
@@ -661,7 +684,13 @@ fn run() -> Result<String, String> {
     let inputs = Rc::new(RefCell::new(inputs));
     {
         let i = inputs.clone();
-        set_cleanup(Some(Box::new(move || i.borrow_mut().close())));
+        // try_borrow: a panic in the main loop happens while the loop holds the borrow (the
+        // devices are then released by emergency_stop)
+        set_cleanup(Some(Box::new(move || {
+            if let Ok(mut i) = i.try_borrow_mut() {
+                i.close();
+            }
+        })));
     }
     save_log();
     let mut ui = Ui {
@@ -690,6 +719,38 @@ fn run() -> Result<String, String> {
     inputs.borrow_mut().close();
     flush_print_jobs(&cfg, &ui.shared);
     result.map(|()| settings.on_exit)
+}
+
+/// `--inputtest` (from the UEFI shell): the keyboards and mice as GlobalView would use them,
+/// each event shown on the console (and logged), without GlobalView. Esc three times, or a
+/// minute without input, ends it.
+fn input_test() -> Result<String, String> {
+    if let Some(gop) = Gop::open() {
+        crate::checkpoints::install(gop.as_ptr(), true);
+    }
+    console_message("Input test: press keys, move and click the mice. Esc three times ends it.");
+    // on a panic the USB devices go back to the firmware through emergency_stop
+    let mut inputs = Inputs::open(Policy::Auto, None, UsbMode::On);
+    inputs.set_leds(false, false, true);
+    let mut events = Vec::new();
+    let (mut escapes, mut last) = (0, Instant::now());
+    while escapes < 3 && last.elapsed() < Duration::from_secs(60) {
+        crate::checkpoints::alive();
+        events.clear();
+        inputs.poll(&mut events);
+        for e in &events {
+            last = Instant::now();
+            eprintln!("input: {e:?}");
+            console_message(&format!("{e:?}"));
+            if let Event::Key { scan: 1, down: true, .. } = e {
+                escapes += 1;
+            }
+        }
+        efi::stall(1000);
+    }
+    inputs.close();
+    crate::checkpoints::shutdown();
+    Ok("firmware".into())
 }
 
 /// What a dialog is for.
@@ -777,6 +838,7 @@ impl Ui {
                 crate::checkpoints::cp(0x0a00);
             }
             heart = heart.wrapping_add(1);
+            crate::checkpoints::alive();
             if heart % 32 == 0 {
                 crate::checkpoints::cp(0x0100 + (heart / 32 % 0x40) as u16);
             }
