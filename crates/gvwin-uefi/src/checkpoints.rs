@@ -1,5 +1,10 @@
 //! Freeze diagnostics (config.toml `[uefi] checkpoints = true`), drawn straight into the
-//! screen's top-left corner with one-pixel GOP fills, the moment they change:
+//! screen's top-left corner the moment they change. What the timer and the USB driver's
+//! callbacks draw is written into the linear frame buffer, never through the graphics
+//! driver: they interrupt the program, and a driver that is interrupted in the middle of a
+//! Blt and entered again can hang (virtio-gpu's waits for a completion that has already gone
+//! by). On a display without a linear frame buffer only the main loop's code is drawn (by
+//! Blt, from the main loop).
 //!
 //! * the main loop's checkpoint (four hex digits): the code goes up before a section that
 //!   might freeze and changes when it comes back, so a frozen screen shows the last section
@@ -93,46 +98,87 @@ unsafe extern "efiapi" fn watchdog(_ev: efi::Event, _ctx: *mut core::ffi::c_void
         STILL.store(0, Ordering::Relaxed);
         0
     };
-    draw_code(122, crate::input::usb::callbacks() as u16);
+    draw_code(122, crate::input::usb::callbacks() as u16, true);
     // the blinking square, then the stall square (two seconds without a main-loop pass)
-    fill(162, 2, 8, 12, if t % 2 == 0 { 0x00c000 } else { 0x000000 });
-    fill(174, 2, 8, 12, if still >= 8 { 0xff0000 } else { 0x000000 });
+    fill(162, 2, 8, 12, if t % 2 == 0 { 0x00c000 } else { 0x000000 }, true);
+    fill(174, 2, 8, 12, if still >= 8 { 0xff0000 } else { 0x000000 }, true);
 }
 
-/// A rectangle on the screen (GOP Blt fill); a no-op before install.
+/// A rectangle on the screen; a no-op before install. Into the frame buffer when there is
+/// one; else by a GOP Blt fill, from the main loop only (`interrupting`: called from a timer
+/// or a driver callback, which may have interrupted the graphics driver).
 #[cfg(target_os = "uefi")]
-fn fill(x: usize, y: usize, w: usize, h: usize, rgb: u32) {
+fn fill(x: usize, y: usize, w: usize, h: usize, rgb: u32, interrupting: bool) {
     // SAFETY: read of a pointer set once in install().
     let gop = unsafe { GOP };
     if gop.is_null() {
         return;
     }
-    let mut v = rgb;
-    // SAFETY: a video fill reads one pixel.
-    unsafe {
-        ((*gop).blt)(gop, &mut v, efi::BLT_VIDEO_FILL, 0, 0, x, y, w, h, 0);
+    // SAFETY: the mode structure is the driver's and valid while the protocol is installed;
+    // only read here (it changes with a mode set, which the program does before drawing).
+    let fb = unsafe {
+        let m = (*gop).mode;
+        if m.is_null() || (*m).info.is_null() {
+            None
+        } else {
+            let i = *(*m).info;
+            let px = match i.pixel_format {
+                efi::PIXEL_BGRX => Some(rgb),
+                efi::PIXEL_RGBX => Some((rgb & 0xff) << 16 | (rgb & 0xff00) | (rgb >> 16 & 0xff)),
+                efi::PIXEL_BITMASK => {
+                    let b = i.pixel_information;
+                    let put = |v: u32, mask: u32| if mask == 0 { 0 } else { (v * (mask >> mask.trailing_zeros()) / 255) << mask.trailing_zeros() & mask };
+                    Some(put(rgb >> 16 & 0xff, b.red) | put(rgb >> 8 & 0xff, b.green) | put(rgb & 0xff, b.blue))
+                }
+                _ => None,
+            };
+            px.filter(|_| (*m).frame_buffer_base != 0).map(|px| {
+                ((*m).frame_buffer_base as usize as *mut u32, (*m).frame_buffer_size / 4, i.pixels_per_scan_line as usize, px)
+            })
+        }
+    };
+    match fb {
+        Some((base, len, stride, px)) => {
+            for row in y..y + h {
+                for col in x..x + w {
+                    let at = row * stride + col;
+                    if at < len {
+                        // SAFETY: within the frame buffer the mode describes.
+                        unsafe { base.add(at).write_volatile(px) };
+                    }
+                }
+            }
+        }
+        None if !interrupting => {
+            let mut v = rgb;
+            // SAFETY: a video fill reads one pixel.
+            unsafe {
+                ((*gop).blt)(gop, &mut v, efi::BLT_VIDEO_FILL, 0, 0, x, y, w, h, 0);
+            }
+        }
+        None => {}
     }
 }
 
 /// Four digits, each 3x5 doubled to 6x10 with a one-pixel black halo, at (x0, 2).
 #[cfg(target_os = "uefi")]
-fn draw_code(x0: usize, code: u16) {
+fn draw_code(x0: usize, code: u16, interrupting: bool) {
     for d in 0..4 {
         let digit = (code >> (12 - d * 4)) & 0xf;
         let glyph = &FONT[digit as usize];
         let x = x0 + d * 8;
-        fill(x, 2, 8, 12, 0);
+        fill(x, 2, 8, 12, 0, interrupting);
         for row in 0..5 {
             for col in 0..3 {
                 if glyph[row] >> (2 - col) & 1 != 0 {
-                    fill(x + 1 + col * 2, 3 + row * 2, 2, 2, 0xffffff);
+                    fill(x + 1 + col * 2, 3 + row * 2, 2, 2, 0xffffff, interrupting);
                 }
             }
         }
     }
 }
 
-fn record(last: &AtomicU32, code: u16, _x: usize) {
+fn record(last: &AtomicU32, code: u16, _x: usize, _interrupting: bool) {
     if !ON.load(Ordering::Relaxed) {
         return;
     }
@@ -140,17 +186,17 @@ fn record(last: &AtomicU32, code: u16, _x: usize) {
         return;
     }
     #[cfg(target_os = "uefi")]
-    draw_code(_x, code);
+    draw_code(_x, code, _interrupting);
 }
 
 /// Record a main-loop checkpoint. Cheap when the code is unchanged or diagnostics are off.
 pub fn cp(code: u16) {
-    record(&LAST, code, 2);
+    record(&LAST, code, 2, false);
 }
 
 /// Record a USB driver checkpoint (TPL_CALLBACK contexts).
 pub fn cp_usb(code: u16) {
-    record(&LAST_USB, code, 42);
+    record(&LAST_USB, code, 42, true);
 }
 
 /// The main loop came round.

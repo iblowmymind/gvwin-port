@@ -11,14 +11,31 @@ pub const PAYLOAD_NAME: &str = "gvwin-data.tar.xz";
 
 /// `name` in `dir`, any letter case.
 fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
-    std::fs::read_dir(dir).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name)).map(|e| e.path())
+    // the name as it is first: FAT matches it in any case; listing the directory is for
+    // case-sensitive hosts (and needs the absolute path on UEFI, see `dir_entries`)
+    let exact = dir.join(name);
+    if exact.exists() {
+        return Some(exact);
+    }
+    crate::payload::dir_entries(dir).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name)).map(|e| e.path())
+}
+
+/// `std::fs::read_dir`, which on UEFI opens a directory only by its full device path
+/// (`PciRoot(..)/\GVWIN`; `\GVWIN` gives "Volume Not Found", though files open that way).
+pub fn dir_entries(dir: &Path) -> std::io::Result<std::fs::ReadDir> {
+    std::fs::read_dir(std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()))
 }
 
 /// True when `dir` holds settings (config.toml, or GVWIN.INI from an older archive) and the
 /// disk they name.
 pub fn installed(dir: &Path) -> bool {
-    gvwin::frontend::settings::installed_disk(dir).is_some()
+    gvwin::frontend::settings::installed_disk(dir).is_some() && !dir.join(MARKER).exists()
 }
+
+/// Present in the directory while an archive is being unpacked into it: an archive that was
+/// cut short leaves its settings and disk (they come first), and the next boot must not take
+/// that for an installation. Files already complete are kept when unpacking starts again.
+const MARKER: &str = "UNPACKING.TXT";
 
 /// The archive: at the root of the boot volume, in the GVWin directory or beside the program.
 pub fn find(dir: &Path) -> Option<PathBuf> {
@@ -83,6 +100,9 @@ pub fn unpack(archive: &Path, dir: &Path, mut progress: impl FnMut(u64)) -> Resu
     let fail = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     std::fs::create_dir_all(dir).map_err(|e| fail(dir, e))?;
     let file = std::fs::File::open(archive).map_err(|e| fail(archive, e))?;
+    let marker = dir.join(MARKER);
+    std::fs::write(&marker, "GVWin is being set up from gvwin-data.tar.xz here; it starts again on the next boot.\r\n")
+        .map_err(|e| fail(&marker, e))?;
     let read = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let counted = Counted { inner: file, n: read.clone(), buf: vec![0; 1 << 20], at: 0, len: 0 };
     let mut xz = Xz(lzma_rust2::XzReader::new_mem_limit(counted, false, XZ_MEM_LIMIT_KB));
@@ -116,7 +136,7 @@ pub fn unpack(archive: &Path, dir: &Path, mut progress: impl FnMut(u64)) -> Resu
                 return Err(bad("a long-name header is too large"));
             }
             let mut data = vec![0u8; padded as usize];
-            xz.read_exact(&mut data).map_err(|e| fail(archive, e))?;
+            xz.read_exact(&mut data).map_err(|e| bad(&format!("{e}")))?;
             let data = &data[..size as usize];
             long_name = if kind == b'L' {
                 Some(cstr(data))
@@ -155,7 +175,8 @@ pub fn unpack(archive: &Path, dir: &Path, mut progress: impl FnMut(u64)) -> Resu
         let mut data_left = size;
         while left > 0 {
             let n = left.min(buf.len() as u64) as usize;
-            xz.read_exact(&mut buf[..n]).map_err(|e| fail(archive, e))?;
+            // (a read error here is the archive's: the file itself was opened and is being read)
+            xz.read_exact(&mut buf[..n]).map_err(|e| bad(&format!("{e}")))?;
             left -= n as u64;
             let take = data_left.min(n as u64) as usize;
             data_left -= take as u64;
@@ -187,9 +208,11 @@ pub fn unpack(archive: &Path, dir: &Path, mut progress: impl FnMut(u64)) -> Resu
             Sink::Skip | Sink::DiskOrFile(..) => {}
         }
         if done {
+            // (nothing is there: find_ci said so; UEFI's rename refuses an existing target)
             std::fs::rename(dest.join(part_name(leaf)), dest.join(leaf)).map_err(|e| fail(&dest, e))?;
         }
     }
+    std::fs::remove_file(&marker).map_err(|e| fail(&marker, e))?;
     Ok(written)
 }
 
@@ -328,6 +351,10 @@ mod tests {
         // cut in the middle of the file's data: truncated
         std::fs::write(&archive, xz(&whole[..2048])).unwrap();
         assert!(unpack(&archive, &tmp.join("T"), |_| {}).unwrap_err().contains("damaged"));
+        // the compressed stream cut short (a copy that did not finish)
+        let packed = xz(&whole);
+        std::fs::write(&archive, &packed[..packed.len() / 2]).unwrap();
+        assert!(unpack(&archive, &tmp.join("X"), |_| {}).unwrap_err().contains("damaged"));
         // a header byte changed: the checksum catches it
         let mut bad = whole.clone();
         bad[130] = b'7';
@@ -336,6 +363,37 @@ mod tests {
         // the whole archive is fine
         std::fs::write(&archive, xz(&whole)).unwrap();
         assert_eq!(unpack(&archive, &tmp.join("OK"), |_| {}).unwrap(), 1);
+        // a directory an archive was cut short in is not an installation, until a whole
+        // archive has been unpacked into it
+        // (the last file does not compress and spans several LZMA2 chunks, so that cutting
+        // the archive cuts it and leaves the first files decodable)
+        let mut x = 0x2545_f491u32;
+        let noise: Vec<u8> = (0..400_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let mut t = tar::Builder::new(Vec::new());
+        for (name, data) in [("config.toml", &b"[machine]\ndisk = \"D.DSK\"\n"[..]), ("D.DSK", &[0u8; 1024][..]), ("Z.TXT", &noise[..])] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            t.append_data(&mut h, name, data).unwrap();
+        }
+        let full = t.into_inner().unwrap();
+        let packed = xz(&full);
+        let d = tmp.join("R");
+        std::fs::write(&archive, &packed[..packed.len() * 3 / 4]).unwrap();
+        assert!(unpack(&archive, &d, |_| {}).is_err());
+        assert!(d.join("config.toml").exists() && !installed(&d));
+        std::fs::write(&archive, &packed).unwrap();
+        unpack(&archive, &d, |_| {}).unwrap();
+        assert!(installed(&d));
+        assert_eq!(std::fs::read(d.join("Z.TXT")).unwrap(), noise);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

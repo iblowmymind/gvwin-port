@@ -1,5 +1,5 @@
-//! A small IPv4 stack over an Ethernet link, enough for one TCP connection to Dodo's NetHub:
-//! ARP, DHCP (or a static address), ICMP echo replies and a TCP client. The firmware's own
+//! A small IPv4 stack over an Ethernet link, enough for Dodo's NetHub and network printers:
+//! ARP, DHCP (or a static address), ICMP echo replies and TCP client connections. The firmware's own
 //! TCP/IP is often absent (OVMF builds without it, PCs whose "network stack" setup option is
 //! off), while the network card's Simple Network Protocol is there.
 //!
@@ -58,6 +58,15 @@ fn ip4(b: &[u8], o: usize) -> [u8; 4] {
     [b[o], b[o + 1], b[o + 2], b[o + 3]]
 }
 
+/// "a.b.c.d".
+pub fn parse_ip(s: &str) -> Option<[u8; 4]> {
+    let v: Vec<u8> = s.trim().split('.').map(|p| p.trim().parse().ok()).collect::<Option<_>>()?;
+    v.try_into().ok()
+}
+
+/// A stack shared by its users (the NetHub connection, network printing).
+pub type Shared = std::rc::Rc<std::cell::RefCell<Stack>>;
+
 pub fn ip_text(a: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])
 }
@@ -99,7 +108,14 @@ struct Tcp {
     /// retransmissions (or SYNs, ARP requests) since the peer last made progress
     retries: u32,
     why: String,
+    /// FIN after the queued data (finish), and the peer's FIN
+    fin: bool,
+    peer_fin: bool,
 }
+
+/// A TCP connection of a stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sock(usize);
 
 impl Tcp {
     fn close(&mut self, why: &str) {
@@ -114,7 +130,7 @@ pub struct Stack {
     pub config: Option<Ipv4Config>,
     arp: Vec<([u8; 4], [u8; 6])>,
     dhcp: Option<Dhcp>,
-    tcp: Option<Tcp>,
+    tcp: Vec<Option<Tcp>>,
     ip_id: u16,
     seed: u32,
     /// the DHCP lease: server, when it was granted, its length (renewed at half time)
@@ -150,7 +166,7 @@ impl Stack {
             config,
             arp: Vec::new(),
             dhcp: None,
-            tcp: None,
+            tcp: Vec::new(),
             ip_id: seed as u16,
             seed: seed | 1,
             lease: None,
@@ -246,7 +262,7 @@ impl Stack {
                 if spa != [0; 4] {
                     self.arp.retain(|e| e.0 != spa);
                     self.arp.push((spa, sha));
-                    if let Some(t) = self.tcp.as_mut().filter(|t| t.state == TcpState::Resolving && t.hop == spa) {
+                    for t in self.tcp.iter_mut().flatten().filter(|t| t.state == TcpState::Resolving && t.hop == spa) {
                         t.last_tx = Instant::now() - Duration::from_secs(10);
                     }
                 }
@@ -445,8 +461,8 @@ impl Stack {
 
     // -------------------------------------------------------------------------------- TCP
 
-    fn tcp_send(&mut self, flags: u8, seq: u32, data: &[u8], mss_option: bool) {
-        let Some(t) = self.tcp.as_ref() else { return };
+    fn tcp_send(&mut self, sock: Sock, flags: u8, seq: u32, data: &[u8], mss_option: bool) {
+        let Some(t) = self.tcp.get(sock.0).and_then(|t| t.as_ref()) else { return };
         let (remote, rmac, lport, rport, ack) =
             (t.remote, t.remote_mac, t.lport, t.rport, t.rcv_nxt);
         let hl = if mss_option { 24 } else { 20 };
@@ -469,12 +485,25 @@ impl Stack {
         self.ipv4(rmac, remote, 6, &s);
     }
 
+    fn sock(&self, sock: Sock) -> Option<&Tcp> {
+        self.tcp.get(sock.0).and_then(|t| t.as_ref())
+    }
+
+    fn sock_mut(&mut self, sock: Sock) -> Option<&mut Tcp> {
+        self.tcp.get_mut(sock.0).and_then(|t| t.as_mut())
+    }
+
     /// Start opening a TCP connection (ARP, then SYN, as the stack is polled).
-    pub fn open(&mut self, remote: [u8; 4], port: u16) -> Result<(), String> {
+    pub fn open(&mut self, remote: [u8; 4], port: u16) -> Result<Sock, String> {
         let hop = self.next_hop(remote).ok_or("no route (no gateway for that address)")?;
         let iss = self.random();
-        let lport = 49152 + (self.random() % 16000) as u16;
-        self.tcp = Some(Tcp {
+        let lport = loop {
+            let p = 49152 + (self.random() % 16000) as u16;
+            if !self.tcp.iter().flatten().any(|t| t.lport == p) {
+                break p;
+            }
+        };
+        let t = Tcp {
             remote,
             hop,
             remote_mac: [0; 6],
@@ -493,40 +522,62 @@ impl Stack {
             rto: Duration::from_secs(1),
             retries: 0,
             why: String::new(),
-        });
+            fin: false,
+            peer_fin: false,
+        };
+        let sock = match self.tcp.iter().position(|t| t.is_none()) {
+            Some(i) => {
+                self.tcp[i] = Some(t);
+                Sock(i)
+            }
+            None => {
+                self.tcp.push(Some(t));
+                Sock(self.tcp.len() - 1)
+            }
+        };
         self.timers();
-        Ok(())
+        Ok(sock)
     }
 
     /// Open a TCP connection, waiting up to `timeout`.
-    pub fn connect(&mut self, remote: [u8; 4], port: u16, timeout: Duration) -> Result<(), String> {
-        self.open(remote, port)?;
+    pub fn connect(&mut self, remote: [u8; 4], port: u16, timeout: Duration) -> Result<Sock, String> {
+        let sock = self.open(remote, port)?;
         let t = Instant::now();
         while t.elapsed() < timeout {
             self.poll();
-            match self.tcp.as_ref().map(|t| t.state) {
-                Some(TcpState::Established) => return Ok(()),
-                Some(TcpState::Closed) => {
-                    let why = self.tcp.take().map(|t| t.why).unwrap_or_default();
-                    return Err(why);
-                }
-                _ => {}
+            if self.established(sock) {
+                return Ok(sock);
+            }
+            if let Some(why) = self.closed(sock) {
+                self.release(sock);
+                return Err(why);
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let what = match self.tcp.as_ref().map(|t| t.state) {
-            Some(TcpState::Resolving) => format!("{} does not answer ARP", ip_text(self.tcp.as_ref().unwrap().hop)),
-            _ => "no answer to the connection request".to_string(),
-        };
-        self.tcp = None;
+        let what = self.pending(sock).unwrap_or_else(|| "no answer to the connection request".into());
+        self.release(sock);
         Err(what)
     }
 
-    fn tcp_segment(&mut self, src: [u8; 4], s: &[u8]) {
-        let Some(t) = self.tcp.as_mut() else { return };
-        if src != t.remote || be16(s, 0) != t.rport || be16(s, 2) != t.lport {
-            return;
+    /// What an unfinished connection attempt is waiting for.
+    pub fn pending(&self, sock: Sock) -> Option<String> {
+        match self.sock(sock) {
+            Some(t) if t.state == TcpState::Resolving => Some(format!("{} does not answer ARP", ip_text(t.hop))),
+            Some(t) if t.state == TcpState::SynSent => Some("no answer to the connection request".into()),
+            _ => None,
         }
+    }
+
+    fn tcp_segment(&mut self, src: [u8; 4], s: &[u8]) {
+        let Some(i) = self
+            .tcp
+            .iter()
+            .position(|t| t.as_ref().is_some_and(|t| src == t.remote && be16(s, 0) == t.rport && be16(s, 2) == t.lport))
+        else {
+            return;
+        };
+        let sock = Sock(i);
+        let t = self.tcp[i].as_mut().unwrap();
         let (seq, ack, flags) = (be32(s, 4), be32(s, 8), s[13]);
         let off = ((s[12] >> 4) as usize * 4).min(s.len());
         let data = &s[off..];
@@ -565,7 +616,8 @@ impl Stack {
                     }
                     t.state = TcpState::Established;
                     let n = t.snd_nxt;
-                    self.tcp_send(ACK, n, &[], false);
+                    self.tcp_send(sock, ACK, n, &[], false);
+                    self.tcp_output(sock);
                 }
             }
             TcpState::Established => {
@@ -573,7 +625,9 @@ impl Stack {
                     let acked = ack.wrapping_sub(t.snd_una);
                     let in_flight = t.snd_nxt.wrapping_sub(t.snd_una);
                     if acked > 0 && acked <= in_flight {
-                        t.out.drain(..acked as usize);
+                        // (the last byte may be our FIN, which is not in `out`)
+                        let n = (acked as usize).min(t.out.len());
+                        t.out.drain(..n);
                         t.snd_una = ack;
                         t.rto = Duration::from_secs(1);
                         t.retries = 0;
@@ -591,29 +645,45 @@ impl Stack {
                 }
                 if flags & FIN != 0 && seq.wrapping_add(data.len() as u32) == t.rcv_nxt {
                     t.rcv_nxt = t.rcv_nxt.wrapping_add(1);
-                    t.close("closed by the peer");
+                    t.peer_fin = true;
                     reply = true;
+                }
+                // closed: by the peer, or both ways after our own FIN was acknowledged
+                let delivered = t.fin && t.out.is_empty() && t.snd_una == t.snd_nxt;
+                if t.peer_fin && (!t.fin || delivered) {
+                    t.close(if t.fin { "finished" } else { "closed by the peer" });
                 }
                 if reply {
                     let n = t.snd_nxt;
-                    self.tcp_send(ACK, n, &[], false);
+                    self.tcp_send(sock, ACK, n, &[], false);
                 }
-                self.tcp_output();
+                self.tcp_output(sock);
             }
             TcpState::Resolving | TcpState::Closed => {}
         }
     }
 
-    /// Send what the peer's window allows.
-    fn tcp_output(&mut self) {
+    /// Send what the peer's window allows, then our FIN once everything is out.
+    fn tcp_output(&mut self, sock: Sock) {
         loop {
-            let Some(t) = self.tcp.as_mut() else { return };
+            let Some(t) = self.sock_mut(sock) else { return };
             if t.state != TcpState::Established {
                 return;
             }
             let sent = t.snd_nxt.wrapping_sub(t.snd_una) as usize;
             let window = (t.peer_window as usize).max(1).min(64 * 1024);
-            if sent >= t.out.len() || sent >= window {
+            if sent >= t.out.len() {
+                if t.fin && sent == t.out.len() {
+                    let seq = t.snd_nxt;
+                    if sent == 0 {
+                        t.last_tx = Instant::now();
+                    }
+                    t.snd_nxt = t.snd_nxt.wrapping_add(1);
+                    self.tcp_send(sock, FIN | ACK, seq, &[], false);
+                }
+                return;
+            }
+            if sent >= window {
                 return;
             }
             let n = (t.out.len() - sent).min(t.peer_mss).min(window - sent);
@@ -623,7 +693,7 @@ impl Stack {
                 t.last_tx = Instant::now();
             }
             t.snd_nxt = t.snd_nxt.wrapping_add(n as u32);
-            self.tcp_send(ACK | PSH, seq, &chunk, false);
+            self.tcp_send(sock, ACK | PSH, seq, &chunk, false);
         }
     }
 
@@ -646,7 +716,13 @@ impl Stack {
                 }
             }
         }
-        let Some(t) = self.tcp.as_mut() else { return };
+        for i in 0..self.tcp.len() {
+            self.tcp_timer(Sock(i));
+        }
+    }
+
+    fn tcp_timer(&mut self, sock: Sock) {
+        let Some(t) = self.sock_mut(sock) else { return };
         if t.last_tx.elapsed() < t.rto {
             return;
         }
@@ -663,12 +739,12 @@ impl Stack {
                 let hop = t.hop;
                 match self.arp_lookup(hop) {
                     Some(mac) => {
-                        let t = self.tcp.as_mut().unwrap();
+                        let t = self.sock_mut(sock).unwrap();
                         t.remote_mac = mac;
                         t.state = TcpState::SynSent;
                         t.retries = 0;
                         let iss = t.iss;
-                        self.tcp_send(SYN, iss, &[], true);
+                        self.tcp_send(sock, SYN, iss, &[], true);
                     }
                     None => self.arp(1, [0; 6], hop, BROADCAST),
                 }
@@ -682,7 +758,7 @@ impl Stack {
                     return;
                 }
                 let iss = t.iss;
-                self.tcp_send(SYN, iss, &[], true);
+                self.tcp_send(sock, SYN, iss, &[], true);
             }
             TcpState::Established if t.snd_nxt != t.snd_una => {
                 t.retries += 1;
@@ -693,7 +769,7 @@ impl Stack {
                 // go back to the first unacknowledged byte
                 t.snd_nxt = t.snd_una;
                 t.rto = (t.rto * 2).min(Duration::from_secs(8));
-                self.tcp_output();
+                self.tcp_output(sock);
             }
             _ => {}
         }
@@ -701,51 +777,71 @@ impl Stack {
 
     /// Queue data on the connection; false when it is closed, or when the peer has left too
     /// much unread (the data is then dropped, as a busy Ethernet drops frames).
-    pub fn write(&mut self, data: &[u8]) -> bool {
-        match self.tcp.as_mut() {
-            Some(t) if t.state == TcpState::Established && t.out.len() + data.len() > MAX_QUEUED => false,
-            Some(t) if t.state == TcpState::Established => {
+    pub fn write(&mut self, sock: Sock, data: &[u8]) -> bool {
+        match self.sock_mut(sock) {
+            Some(t) if t.state == TcpState::Established && !t.fin && t.out.len() + data.len() <= MAX_QUEUED => {
                 t.out.extend_from_slice(data);
-                self.tcp_output();
+                self.tcp_output(sock);
                 true
             }
             _ => false,
         }
     }
 
-    /// Data that arrived on the connection.
-    pub fn read(&mut self) -> Vec<u8> {
-        self.tcp
-            .as_mut()
-            .map(|t| std::mem::take(&mut t.rx))
-            .unwrap_or_default()
+    /// How much more `write` takes now (0 until the connection is open).
+    pub fn room(&self, sock: Sock) -> usize {
+        match self.sock(sock) {
+            Some(t) if t.state == TcpState::Established && !t.fin => MAX_QUEUED - t.out.len().min(MAX_QUEUED),
+            _ => 0,
+        }
+    }
+
+    /// Data that arrived on the connection (also after it closed).
+    pub fn read(&mut self, sock: Sock) -> Vec<u8> {
+        self.sock_mut(sock).map(|t| std::mem::take(&mut t.rx)).unwrap_or_default()
     }
 
     /// The connection is open.
-    pub fn established(&self) -> bool {
-        self.tcp.as_ref().is_some_and(|t| t.state == TcpState::Established)
+    pub fn established(&self, sock: Sock) -> bool {
+        self.sock(sock).is_some_and(|t| t.state == TcpState::Established)
     }
 
     /// Why the connection is closed, if it is.
-    pub fn closed(&self) -> Option<String> {
-        match &self.tcp {
+    pub fn closed(&self, sock: Sock) -> Option<String> {
+        match self.sock(sock) {
             Some(t) if t.state == TcpState::Closed => Some(t.why.clone()),
             None => Some("not connected".into()),
             _ => None,
         }
     }
 
-    /// Reset the connection (when GlobalView ends).
-    pub fn abort(&mut self) {
-        if self
-            .tcp
-            .as_ref()
-            .is_some_and(|t| t.state == TcpState::Established)
-        {
-            let n = self.tcp.as_ref().unwrap().snd_nxt;
-            self.tcp_send(RST | ACK, n, &[], false);
+    /// Send FIN after the queued data (no more is written; the peer may still send).
+    pub fn finish(&mut self, sock: Sock) {
+        if let Some(t) = self.sock_mut(sock) {
+            t.fin = true;
         }
-        self.tcp = None;
+        self.tcp_output(sock);
+    }
+
+    /// Everything written, and the FIN after it, has been acknowledged.
+    pub fn delivered(&self, sock: Sock) -> bool {
+        self.sock(sock).is_some_and(|t| t.fin && t.out.is_empty() && t.snd_una == t.snd_nxt && t.state != TcpState::Resolving && t.state != TcpState::SynSent)
+    }
+
+    /// Reset the connection if it is open, and forget it.
+    pub fn abort(&mut self, sock: Sock) {
+        if self.established(sock) {
+            let n = self.sock(sock).unwrap().snd_nxt;
+            self.tcp_send(sock, RST | ACK, n, &[], false);
+        }
+        self.release(sock);
+    }
+
+    /// Forget the connection (closed, or given up).
+    pub fn release(&mut self, sock: Sock) {
+        if let Some(t) = self.tcp.get_mut(sock.0) {
+            *t = None;
+        }
     }
 }
 
@@ -784,8 +880,18 @@ mod tests {
         );
     }
 
-    /// A tiny peer: answers ARP, accepts one connection on port 3333 and echoes data.
-    fn peer(stack_ip: [u8; 4], wire: &mut Wire, rx: &mut Vec<u8>, state: &mut (u32, u32)) {
+    /// One connection as the tiny peer sees it (by the stack's local port).
+    #[derive(Default)]
+    struct Conn {
+        my_seq: u32,
+        their: u32,
+        rx: Vec<u8>,
+        fin: bool,
+    }
+
+    /// A tiny peer: answers ARP, accepts connections on any port and echoes data; on a FIN it
+    /// acknowledges and closes its side too. `rx` gathers what every connection received.
+    fn peer(stack_ip: [u8; 4], wire: &mut Wire, rx: &mut Vec<u8>, conns: &mut std::collections::HashMap<u16, Conn>) {
         let me_mac = [2, 0, 0, 0, 0, 2];
         let me_ip = [10, 0, 0, 2];
         while let Some(f) = wire.recv() {
@@ -805,13 +911,13 @@ mod tests {
                 }
                 ETH_IP if f[14 + 9] == 6 => {
                     let s = &f[34..14 + be16(&f, 16) as usize];
-                    let (seq, flags) = (be32(s, 4), s[13]);
+                    let (seq, flags, lport, rport) = (be32(s, 4), s[13], be16(s, 0), be16(s, 2));
                     let data = &s[((s[12] >> 4) as usize * 4)..];
-                    let (my_seq, their) = state;
+                    let c = conns.entry(lport).or_default();
                     let mut reply = |fl: u8, seq: u32, ack: u32, payload: &[u8]| {
                         let mut t = vec![0u8; 20];
-                        t[0..2].copy_from_slice(&3333u16.to_be_bytes());
-                        t[2..4].copy_from_slice(&be16(s, 0).to_be_bytes());
+                        t[0..2].copy_from_slice(&rport.to_be_bytes());
+                        t[2..4].copy_from_slice(&lport.to_be_bytes());
                         t[4..8].copy_from_slice(&seq.to_be_bytes());
                         t[8..12].copy_from_slice(&ack.to_be_bytes());
                         t[12] = 5 << 4;
@@ -834,16 +940,26 @@ mod tests {
                         wire.send(&fr);
                     };
                     if flags & SYN != 0 {
-                        *their = seq.wrapping_add(1);
-                        *my_seq = 5000;
-                        reply(SYN | ACK, 4999, *their, &[]);
-                    } else if !data.is_empty() && seq == *their {
-                        *their = their.wrapping_add(data.len() as u32);
+                        c.their = seq.wrapping_add(1);
+                        c.my_seq = 5000;
+                        reply(SYN | ACK, 4999, c.their, &[]);
+                        continue;
+                    }
+                    if !data.is_empty() && seq == c.their {
+                        c.their = c.their.wrapping_add(data.len() as u32);
                         rx.extend_from_slice(data);
+                        c.rx.extend_from_slice(data);
                         // acknowledge and echo
                         let echo = data.to_vec();
-                        reply(ACK | PSH, *my_seq, *their, &echo);
-                        *my_seq = my_seq.wrapping_add(echo.len() as u32);
+                        reply(ACK | PSH, c.my_seq, c.their, &echo);
+                        c.my_seq = c.my_seq.wrapping_add(echo.len() as u32);
+                    }
+                    if flags & FIN != 0 && seq.wrapping_add(data.len() as u32) == c.their && !c.fin {
+                        // acknowledge the FIN and close this side as well
+                        c.fin = true;
+                        c.their = c.their.wrapping_add(1);
+                        reply(FIN | ACK, c.my_seq, c.their, &[]);
+                        c.my_seq = c.my_seq.wrapping_add(1);
                     }
                 }
                 _ => {}
@@ -858,20 +974,20 @@ mod tests {
         let cfg = Ipv4Config { address: [10, 0, 0, 1], mask: [255, 255, 255, 0], gateway: None };
         let mut s = Stack::new(Box::new(w.clone()), [2, 0, 0, 0, 0, 1], Some(cfg), 12345);
         s.configure(Duration::from_millis(10)).unwrap();
-        let (mut got, mut st) = (Vec::new(), (0, 0));
-        s.open([10, 0, 0, 2], 3333).unwrap();
+        let (mut got, mut st) = (Vec::new(), std::collections::HashMap::new());
+        let k = s.open([10, 0, 0, 2], 3333).unwrap();
         for _ in 0..20 {
             peer(cfg.address, &mut far, &mut got, &mut st);
             s.poll();
         }
-        assert_eq!(s.closed(), None);
-        assert!(s.write(b"\x00\x03abc"));
+        assert_eq!(s.closed(k), None);
+        assert!(s.write(k, b"\x00\x03abc"));
         for _ in 0..10 {
             peer(cfg.address, &mut far, &mut got, &mut st);
             s.poll();
         }
         assert_eq!(got, b"\x00\x03abc");
-        assert_eq!(s.read(), b"\x00\x03abc");
+        assert_eq!(s.read(k), b"\x00\x03abc");
         // no route off the local network without a gateway
         assert!(s.open([192, 168, 1, 1], 1).is_err());
     }
@@ -882,15 +998,15 @@ mod tests {
         let mut far = Wire(w.0.clone(), true);
         let cfg = Ipv4Config { address: [10, 0, 0, 1], mask: [255, 255, 255, 0], gateway: None };
         let mut s = Stack::new(Box::new(w.clone()), [2, 0, 0, 0, 0, 1], Some(cfg), 777);
-        let (mut got, mut st) = (Vec::new(), (0, 0));
-        s.open([10, 0, 0, 2], 3333).unwrap();
+        let (mut got, mut st) = (Vec::new(), std::collections::HashMap::new());
+        let k = s.open([10, 0, 0, 2], 3333).unwrap();
         for _ in 0..20 {
             peer(cfg.address, &mut far, &mut got, &mut st);
             s.poll();
         }
-        assert!(s.established());
+        assert!(s.established(k));
         let (lport, rcv_nxt) = {
-            let t = s.tcp.as_ref().unwrap();
+            let t = s.sock(k).unwrap();
             (t.lport, t.rcv_nxt)
         };
         // a reset far outside the window (a stale or forged one) is ignored
@@ -908,10 +1024,10 @@ mod tests {
             t
         };
         s.tcp_segment([10, 0, 0, 2], &seg(rcv_nxt.wrapping_add(1 << 20), RST, true));
-        assert!(s.established());
+        assert!(s.established(k));
         // one in the window closes it
         s.tcp_segment([10, 0, 0, 2], &seg(rcv_nxt, RST, true));
-        assert!(!s.established());
+        assert!(!s.established(k));
     }
 
     #[test]
@@ -962,26 +1078,69 @@ mod tests {
         let mut far = Wire(w.0.clone(), true);
         let cfg = Ipv4Config { address: [10, 0, 0, 1], mask: [255, 255, 255, 0], gateway: None };
         let mut s = Stack::new(Box::new(w.clone()), [2, 0, 0, 0, 0, 1], Some(cfg), 99);
-        let (mut got, mut st) = (Vec::new(), (0, 0));
-        s.open([10, 0, 0, 2], 3333).unwrap();
+        let (mut got, mut st) = (Vec::new(), std::collections::HashMap::new());
+        let k = s.open([10, 0, 0, 2], 3333).unwrap();
         for _ in 0..20 {
             peer(cfg.address, &mut far, &mut got, &mut st);
             s.poll();
         }
-        assert!(s.write(b"lost"));
+        assert!(s.write(k, b"lost"));
         // the peer is gone: every retransmission times out at once
         for _ in 0..=MAX_RETRANSMITS {
-            s.tcp.as_mut().unwrap().last_tx = Instant::now() - Duration::from_secs(60);
+            s.sock_mut(k).unwrap().last_tx = Instant::now() - Duration::from_secs(60);
             s.poll();
         }
-        assert!(s.closed().is_some_and(|w| w.contains("stopped answering")));
+        assert!(s.closed(k).is_some_and(|w| w.contains("stopped answering")));
         // and too much unread data is refused rather than queued for ever
         let mut s2 = Stack::new(Box::new(Wire::default()), [2, 0, 0, 0, 0, 1], Some(cfg), 5);
-        s2.tcp = s.tcp.take();
-        let t = s2.tcp.as_mut().unwrap();
+        s2.tcp = std::mem::take(&mut s.tcp);
+        let t = s2.sock_mut(k).unwrap();
         t.state = TcpState::Established;
         t.peer_window = 0;
         t.out = vec![0; MAX_QUEUED];
-        assert!(!s2.write(b"x"));
+        assert!(!s2.write(k, b"x"));
+        assert_eq!(s2.room(k), 0);
+    }
+
+    #[test]
+    fn two_connections_and_a_graceful_close() {
+        let w = Wire::default();
+        let mut far = Wire(w.0.clone(), true);
+        let cfg = Ipv4Config { address: [10, 0, 0, 1], mask: [255, 255, 255, 0], gateway: None };
+        let mut s = Stack::new(Box::new(w.clone()), [2, 0, 0, 0, 0, 1], Some(cfg), 31337);
+        let (mut got, mut st) = (Vec::new(), std::collections::HashMap::new());
+        let hub = s.open([10, 0, 0, 2], 3333).unwrap();
+        let printer = s.open([10, 0, 0, 2], 9100).unwrap();
+        assert_ne!(hub, printer);
+        let mut pump = |s: &mut Stack| {
+            for _ in 0..30 {
+                peer(cfg.address, &mut far, &mut got, &mut st);
+                s.poll();
+            }
+        };
+        pump(&mut s);
+        assert!(s.established(hub) && s.established(printer));
+        assert!(s.room(printer) > 100_000);
+        // a job larger than the peer's window (1000 bytes) goes out in pieces, then FIN
+        let job: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        assert!(s.write(printer, &job));
+        assert!(s.write(hub, b"\x00\x02hi"));
+        s.finish(printer);
+        assert!(!s.write(printer, b"more"));
+        for _ in 0..40 {
+            pump(&mut s);
+        }
+        assert!(s.delivered(printer));
+        assert_eq!(s.closed(printer).as_deref(), Some("finished"));
+        let lp = s.sock(printer).unwrap().lport;
+        assert_eq!(st[&lp].rx, job);
+        // the other connection is untouched
+        assert!(s.established(hub));
+        assert_eq!(s.read(hub), b"\x00\x02hi");
+        // a released slot is reused
+        s.release(printer);
+        assert_eq!(s.closed(printer).as_deref(), Some("not connected"));
+        let again = s.open([10, 0, 0, 2], 631).unwrap();
+        assert_eq!(again, printer);
     }
 }

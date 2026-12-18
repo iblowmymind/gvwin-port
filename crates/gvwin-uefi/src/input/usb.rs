@@ -46,6 +46,8 @@ const MAX_RECOVERIES: u32 = 5;
 /// The management timer's period (20 ms) and the wait before a failed transfer is resubmitted.
 const TICK_100NS: u64 = 200_000;
 const RECOVERY_TICKS: u32 = 50;
+/// How often to look for boot-protocol interfaces no driver was connected to.
+const RESCAN: std::time::Duration = std::time::Duration::from_secs(1);
 /// The driver binding's version: above any firmware driver's, for devices plugged in later.
 const VERSION: u32 = 0xffff_fff0;
 
@@ -517,6 +519,9 @@ pub struct Usb {
     keyboards: bool,
     mice: bool,
     overflows: u32,
+    /// boot-protocol interfaces already offered to the driver, and when the next look is due
+    offered: Vec<Handle>,
+    rescan: Option<mesa::clock::Instant>,
 }
 
 impl Usb {
@@ -526,6 +531,8 @@ impl Usb {
             keyboards: false,
             mice: false,
             overflows: 0,
+            offered: Vec::new(),
+            rescan: None,
         }
     }
 
@@ -575,9 +582,39 @@ impl Usb {
                 efi::reconnect(h);
             }
         }
+        usb.offered = efi::handles(&efi::USB_IO_GUID);
+        usb.rescan = Some(mesa::clock::Instant::now() + RESCAN);
         usb.update();
         crate::checkpoints::cp(0x0b01);
         usb
+    }
+
+    /// Devices plugged in later: the firmware's USB bus driver connects drivers only to the
+    /// classes its platform asked for (OVMF: keyboards), so a mouse plugged in while the
+    /// program runs would be left without one. Every boot-protocol interface that has
+    /// appeared since the last look is offered to this driver (one that a firmware driver
+    /// already holds refuses it: BY_DRIVER, not EXCLUSIVE).
+    fn rescan(&mut self) {
+        let Some(due) = self.rescan else { return };
+        if mesa::clock::Instant::now() < due || SHUT.load(Ordering::Acquire) {
+            return;
+        }
+        self.rescan = Some(mesa::clock::Instant::now() + RESCAN);
+        let now = efi::handles(&efi::USB_IO_GUID);
+        for &h in &now {
+            if self.offered.contains(&h) {
+                continue;
+            }
+            let Some(io) = efi::protocol::<UsbIo>(h, &efi::USB_IO_GUID) else { continue };
+            if describe(io.as_ptr()).is_none() {
+                continue;
+            }
+            let mut list = [image(), null_mut()];
+            // SAFETY: ConnectController with a NULL-terminated driver image list.
+            unsafe { (efi::boot_services().connect_controller)(h, list.as_mut_ptr(), null_mut(), false) };
+        }
+        // a handle that has gone may come back as another device
+        self.offered = now;
     }
 
     /// New and removed devices.
@@ -590,6 +627,7 @@ impl Usb {
                         continue;
                     }
                     let keyboard = s.keyboard.load(Ordering::Relaxed);
+                    eprintln!("usb: device {i}: {}", if keyboard { "keyboard" } else { "mouse" });
                     if keyboard {
                         self.keyboards = true;
                     } else {
@@ -664,6 +702,7 @@ impl Usb {
             }
         }
         self.update();
+        self.rescan();
         // the log: recoveries, give-ups, overflows
         for (i, s) in SLOTS.iter().enumerate() {
             let Some(d) = self.decoders[i].as_mut() else { continue };

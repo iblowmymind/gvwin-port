@@ -24,7 +24,7 @@ Copy `EFI` and `gvwin-data.tar.xz` to the root of an ESP (or any FAT32 partition
 and boot it: when there is no installation in `\GVWIN` yet, the program unpacks the archive
 there first (a damaged or incomplete archive stops with a message instead of leaving a partial
 installation; files already unpacked are kept, so copying the archive again and rebooting
-finishes the job), as the desktop packages unpack it into the user's data directory. The virtual
+finishes the job; `\GVWIN\UNPACKING.TXT` marks an installation still being unpacked), as the desktop packages unpack it into the user's data directory. The virtual
 disk is written as a GVWDSK container (only blocks with data take space), and `display.width` / `height` are
 left unset in config.toml so that the workspace fills the screen. Allow about 150 MB of free space. Files already in `\GVWIN` are kept.
 
@@ -102,7 +102,8 @@ so devices are driven directly where possible:
 * USB keyboards and mice in HID boot protocol (practically all of them): the program installs
   a UEFI driver of its own for them and binds it in place of the firmware's USB keyboard /
   mouse drivers, reading the interrupt endpoints through the USB I/O protocol (devices plugged
-  in later are taken too, and unplugging is handled);
+  in later are taken too, mice included, which firmware such as OVMF connects no driver to
+  on its own; unplugging is handled);
 * the PS/2 controller (i8042) when the firmware describes a PS/2 keyboard or mouse (QEMU,
   older PCs, many laptops' built-in keyboards): polled, scan code set 1;
 * otherwise the firmware's console: keys are pressed and released at once (Shift, Ctrl, Alt
@@ -138,11 +139,34 @@ second after it stops writing (the firmware's FAT driver caches writes until the
   directory on the boot volume). With `auto = true` (the default) the volumes no letter names
   get the free letters from D:.
 * LaserJet printing: each job is converted to PDF in `\GVWIN\SPOOL` (`print.spool_dir`).
+  With NetHub (below) the jobs can go to a printer on the network instead: `print.mode =
+  "direct"` and `print.printer` an address (there is no name lookup):
+  * `ipp://a.b.c.d/printers/NAME`: IPP (Print-Job over HTTP, port 631) to a CUPS queue, or
+    `ipp://a.b.c.d/ipp/print` to a printer's own IPP. The PDF is sent; CUPS converts it for
+    the printer. `?format=pcl` sends GlobalView's PCL as it is (as
+    `application/octet-stream`, which CUPS and printers recognise) for a PCL printer.
+    `ipps://` (TLS) is not supported: use plain IPP (CUPS shares a queue on 631 without TLS).
+  * `socket://a.b.c.d` (`jetdirect://`, `raw://`): the PCL, between PJL `ENTER LANGUAGE`
+    commands, to port 9100, as Windows' Standard TCP/IP port does: for printers that speak
+    PCL 5 (LaserJet 4 and most office LaserJets). `?format=pdf` sends the PDF for printers
+    that print PDF directly.
+
+  The jobs are sent in the background while GlobalView runs; on leaving, the ones still under
+  way are finished first (up to two minutes, shown on the console). A job the printer
+  refuses or cannot be reached for is saved as a PDF in the spool directory, and a message
+  says why. GDI printers that take only PCLm or URF raster, such as the LaserJet Pro
+  M130/M130a/M130nw (whose port 9100 refuses PCL 5 and PostScript; the M130a has USB only),
+  need a computer to convert: share it as a CUPS queue (hplip's `hpcups` driver) and print
+  with `ipp://`. `BOOTX64.EFI --printtest URI` (from the UEFI shell) gets an address by DHCP and
+  prints a test page there (`--printtest URI FILE.PCL`: that file), then tells whether the
+  printer took it.
 * Cut & Paste: a clipboard in memory (there is no other program to exchange with).
 * Beeps: the PC speaker.
 * XNS directly on the Ethernet card (`network.type = "ethernet"`): the first network interface's Simple Network Protocol carries GlobalView's
   frames, as GVWin's NDIS driver did (and the desktop builds' PCap). The interface with a link
-  is preferred when there are several; the firmware's own network stack (PXE / HTTP boot) is
+  is preferred when there are several; when there is none, the firmware's drivers are first
+  connected to the PCI network controllers (a fast boot leaves cards it does not boot from
+  without them); the firmware's own network stack (PXE / HTTP boot) is
   detached from it while GVWin runs and reattached afterwards. The interface takes the
   workstation's processor ID as its address when it can, else it receives promiscuously;
   without `machine.processor_id` the processor ID is the card's own address, as GVWin did.
@@ -177,9 +201,18 @@ would and shows every event (key, motion, button, wheel) on the console, with th
 diagnostics below switched on; Esc three times ends it. It needs no GlobalView files.
 
 `BOOTX64.EFI --nettest a.b.c.d:port` opens the Ethernet interface as GlobalView would,
-gets an address by DHCP, connects to the NetHub at that address, sends it a frame and counts
-the frames that come back for five seconds, then gives the interface back to the firmware
-(without an address: the interface only).
+gets an address by DHCP, connects to the NetHub at that address, sends it a frame every
+second and counts the frames that come back for five seconds (`--nettest a.b.c.d:port 60`: a
+minute), then gives the interface back to the firmware (without an address: the interface
+only).
+
+`scripts/uefi-matrix.py` runs these in QEMU across many machines: USB host controllers
+(xHCI, EHCI, UHCI, OHCI), hubs, several keyboards and mice, hot-plugging, event floods,
+processors, memory sizes and display adapters; network cards, a link going down, a hub that
+drops the connection; first boot from complete, truncated and damaged archives; printing to
+a CUPS server of its own (a raw and a filtering queue) and to a JetDirect port (also a slow
+one and one that hangs up). It needs QEMU, OVMF, the iPXE EFI ROMs, mtools and dosfstools,
+and CUPS for the IPP cases (`--list` shows the cases, `--only` picks some).
 
 `[uefi] checkpoints = true` draws, in the screen's top-left corner: the main loop's
 checkpoint code, the USB driver's (`0c00` idle; `0c01` Start, `0c02` Stop, `0c03` recovering a
@@ -188,7 +221,10 @@ reports received, a green square that blinks while the firmware's timer runs, an
 square when the main loop has not come round for two seconds. On a frozen screen: red and
 still blinking means the program is stuck in the section the first code names; no longer
 blinking means the processor is stuck inside the firmware (or SMM) with interrupts off, or
-crashed. `usb = "off"` and `ps2 = "off"` take each kind of device out of the picture.
+crashed. `usb = "off"` and `ps2 = "off"` take each kind of device out of the picture. The
+timer and the USB driver draw straight into the frame buffer, never through the graphics
+driver (which they may have interrupted); on a display without a linear frame buffer
+(virtio-gpu) only the main loop's code is shown.
 
 `BOOTX64.EFI --selftest` (from the UEFI shell) checks document conversion (the Word-for-Word
 filters in the 16-bit Windows machine), LaserJet printing to PDF and the help viewer on the

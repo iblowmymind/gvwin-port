@@ -68,9 +68,50 @@ fn candidates() -> Vec<(efi::Handle, *mut SimpleNetwork)> {
     v.into_iter().map(|c| (c.1, c.2)).collect()
 }
 
+/// The start of EFI_PCI_IO_PROTOCOL, up to configuration-space reads.
+#[repr(C)]
+struct PciIo {
+    _poll_mem: usize,
+    _poll_io: usize,
+    _mem: [usize; 2],
+    _io: [usize; 2],
+    pci_read: unsafe extern "efiapi" fn(*mut PciIo, u32, u32, usize, *mut core::ffi::c_void) -> efi::Status,
+}
+
+/// Connect the firmware's drivers to every PCI network controller (class 02h): a fast boot
+/// connects only what it boots from, so a network card can be there without an interface.
+/// Returns how many controllers there are.
+fn connect_network_controllers() -> usize {
+    let mut n = 0;
+    for h in efi::handles(&efi::PCI_IO_GUID) {
+        let Some(io) = efi::protocol::<PciIo>(h, &efi::PCI_IO_GUID) else { continue };
+        let mut class = [0u8; 4];
+        // SAFETY: a configuration-space read of 4 bytes (revision, interface, subclass, class)
+        // into a buffer of that size.
+        let s = unsafe { ((*io.as_ptr()).pci_read)(io.as_ptr(), 0, 8, 4, class.as_mut_ptr().cast()) };
+        if efi::is_error(s) || class[3] != 0x02 {
+            continue;
+        }
+        n += 1;
+        // SAFETY: ConnectController, recursively, with all drivers.
+        unsafe {
+            (efi::boot_services().connect_controller)(h, core::ptr::null_mut(), core::ptr::null_mut(), true);
+        }
+    }
+    n
+}
+
 /// The best Ethernet interface and its permanent MAC address.
 pub fn open(station: Option<[u8; 6]>) -> Result<(Snp, [u8; 6]), String> {
-    let (handle, mut snp) = candidates().into_iter().next().ok_or("no Ethernet interface")?;
+    let mut found = candidates();
+    if found.is_empty() {
+        let n = connect_network_controllers();
+        if n > 0 {
+            eprintln!("net: no interface yet; the firmware's drivers connected to {n} network controller(s)");
+            found = candidates();
+        }
+    }
+    let (handle, mut snp) = found.into_iter().next().ok_or("no Ethernet interface")?;
     // the firmware's network stack off this interface
     let mut exclusive = false;
     let mut p: *mut core::ffi::c_void = core::ptr::null_mut();

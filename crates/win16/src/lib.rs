@@ -127,7 +127,7 @@ impl Machine {
         let base = name.rsplit(['\\', '/', ':']).next().unwrap_or(name);
         let base = if base.contains('.') { base.to_string() } else { format!("{base}.DLL") };
         for d in &self.dll_dirs {
-            if let Ok(rd) = std::fs::read_dir(d) {
+            if let Ok(rd) = read_dir(d) {
                 for e in rd.flatten() {
                     if e.file_name().to_string_lossy().eq_ignore_ascii_case(&base) {
                         return Some(e.path());
@@ -454,7 +454,7 @@ impl Machine {
                 }
                 continue;
             }
-            let found = std::fs::read_dir(&cur).ok().and_then(|rd| rd.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part)).map(|e| e.file_name()));
+            let found = read_dir(&cur).ok().and_then(|rd| rd.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part)).map(|e| e.file_name()));
             match found {
                 Some(n) => cur.push(n),
                 None => cur.push(if i + 1 == parts.len() { part.to_string() } else { part.to_ascii_uppercase() }),
@@ -465,5 +465,14 @@ impl Machine {
 
     pub(crate) fn sp_frame(&self) -> (u16, u16, u16, u16, u16) {
         (self.cpu.sp(), self.cpu.r[BP] as u16, self.cpu.r[SI] as u16, self.cpu.r[DI] as u16, self.cpu.seg[DS])
+    }
+}
+
+/// `std::fs::read_dir` on an absolute path: on UEFI, std opens a directory only by its full
+/// device path (`PciRoot(..)/\GVWIN`), while files open as `\GVWIN\X` too.
+pub fn read_dir(p: &Path) -> std::io::Result<std::fs::ReadDir> {
+    match std::path::absolute(p) {
+        Ok(a) => std::fs::read_dir(a),
+        Err(_) => std::fs::read_dir(p),
     }
 }

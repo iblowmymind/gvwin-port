@@ -968,7 +968,7 @@ pub fn dos(m: &mut Machine) -> Result<(), String> {
                 let dir = host.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| m.drive_c.clone());
                 let fpat = host.file_name().map(|f| f.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
                 let mut v = Vec::new();
-                if let Ok(rd) = std::fs::read_dir(&dir) {
+                if let Ok(rd) = crate::read_dir(&dir) {
                     for e in rd.flatten() {
                         let n = e.file_name().to_string_lossy().to_ascii_uppercase();
                         if wildcard(&fpat, &n) {

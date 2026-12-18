@@ -9,6 +9,7 @@ mod dialog;
 mod font;
 mod input;
 mod keymap;
+mod netprint;
 mod netstack;
 mod payload;
 mod selftest;

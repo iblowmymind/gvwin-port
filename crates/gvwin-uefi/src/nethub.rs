@@ -6,9 +6,11 @@
 //! The address comes from DHCP, or from config.toml `network.address` ("a.b.c.d/n") and
 //! `network.gateway`. The host in `network.nethub` must be an IPv4 address here (there is no
 //! name lookup).
-use crate::netstack::{ip_text, Ipv4Config, Stack};
+use crate::netstack::{ip_text, Ipv4Config, Shared, Sock, Stack};
 use mesa::agents::NetDevice;
 use mesa::clock::Instant;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 /// The wait between attempts to reach the hub again after the connection was lost.
@@ -22,13 +24,11 @@ pub fn parse_cidr(s: &str) -> Option<([u8; 4], [u8; 4])> {
     Some((parse_ip(a)?, mask.to_be_bytes()))
 }
 
-pub fn parse_ip(s: &str) -> Option<[u8; 4]> {
-    let v: Vec<u8> = s.trim().split('.').map(|p| p.trim().parse().ok()).collect::<Option<_>>()?;
-    v.try_into().ok()
-}
+pub use crate::netstack::parse_ip;
 
 pub struct NetHub {
-    stack: Stack,
+    stack: Shared,
+    sock: Sock,
     input: Vec<u8>,
     host: [u8; 4],
     port: u16,
@@ -47,8 +47,8 @@ fn seed(mac: [u8; 6]) -> u32 {
     (t ^ t >> 32) as u32 ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]])
 }
 
-/// Connect to the hub at `host`:`port` through `link` (whose address is `mac`).
-pub fn connect(link: Box<dyn NetDevice>, mac: [u8; 6], ip: Option<Ipv4Config>, host: [u8; 4], port: u16) -> Result<NetHub, String> {
+/// The stack on `link` (whose address is `mac`), with an address: `ip`, or one by DHCP.
+pub fn start(link: Box<dyn NetDevice>, mac: [u8; 6], ip: Option<Ipv4Config>) -> Result<Shared, String> {
     let mut stack = Stack::new(link, mac, ip, seed(mac));
     let cfg = stack.configure(Duration::from_secs(20)).map_err(|e| format!("{e} (set network.address for a static address)"))?;
     eprintln!(
@@ -58,18 +58,33 @@ pub fn connect(link: Box<dyn NetDevice>, mac: [u8; 6], ip: Option<Ipv4Config>, h
         cfg.gateway.map(|g| format!(" gateway {}", ip_text(g))).unwrap_or_default(),
         if ip.is_some() { "static" } else { "DHCP" }
     );
-    stack.connect(host, port, Duration::from_secs(15)).map_err(|e| format!("NetHub {}:{port}: {e}", ip_text(host)))?;
+    Ok(Rc::new(RefCell::new(stack)))
+}
+
+/// Connect to the hub at `host`:`port` through `link` (whose address is `mac`).
+pub fn connect(link: Box<dyn NetDevice>, mac: [u8; 6], ip: Option<Ipv4Config>, host: [u8; 4], port: u16) -> Result<NetHub, String> {
+    let stack = start(link, mac, ip)?;
+    let sock = stack
+        .borrow_mut()
+        .connect(host, port, Duration::from_secs(15))
+        .map_err(|e| format!("NetHub {}:{port}: {e}", ip_text(host)))?;
     eprintln!("net: connected to NetHub {}:{port}", ip_text(host));
-    Ok(NetHub { stack, input: Vec::new(), host, port, down: None })
+    Ok(NetHub { stack, sock, input: Vec::new(), host, port, down: None })
 }
 
 impl NetHub {
+    /// The stack, for other connections (printing).
+    pub fn stack(&self) -> Shared {
+        self.stack.clone()
+    }
+
     /// Run the stack; when the connection is lost, connect again every few seconds (GlobalView
     /// sees a network that dropped frames meanwhile, as on a real Ethernet).
     fn pump(&mut self) {
-        self.stack.poll();
-        self.input.extend(self.stack.read());
-        let closed = self.stack.closed();
+        let mut stack = self.stack.borrow_mut();
+        stack.poll();
+        self.input.extend(stack.read(self.sock));
+        let closed = stack.closed(self.sock);
         match (closed, self.down) {
             (Some(why), None) => {
                 eprintln!("net: NetHub connection {why}; reconnecting");
@@ -79,11 +94,13 @@ impl NetHub {
             (Some(_), Some(t)) if t.elapsed() >= RECONNECT => {
                 self.down = Some(Instant::now());
                 self.input.clear();
-                if let Err(e) = self.stack.open(self.host, self.port) {
-                    eprintln!("net: NetHub: {e}");
+                stack.release(self.sock);
+                match stack.open(self.host, self.port) {
+                    Ok(s) => self.sock = s,
+                    Err(e) => eprintln!("net: NetHub: {e}"),
                 }
             }
-            (None, Some(_)) if self.stack.established() => {
+            (None, Some(_)) if stack.established(self.sock) => {
                 eprintln!("net: reconnected to NetHub {}:{}", ip_text(self.host), self.port);
                 self.down = None;
             }
@@ -98,7 +115,7 @@ impl NetDevice for NetHub {
         let mut b = Vec::with_capacity(frame.len() + 2);
         b.extend_from_slice(&(frame.len() as u16).to_be_bytes());
         b.extend_from_slice(frame);
-        self.stack.write(&b)
+        self.stack.borrow_mut().write(self.sock, &b)
     }
 
     fn recv(&mut self) -> Option<Vec<u8>> {
@@ -118,6 +135,6 @@ impl NetDevice for NetHub {
 
 impl Drop for NetHub {
     fn drop(&mut self) {
-        self.stack.abort();
+        self.stack.borrow_mut().abort(self.sock);
     }
 }

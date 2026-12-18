@@ -94,7 +94,7 @@ fn printing(spool: &Path) -> Result<String, String> {
 /// The help viewer: GVWIN.HLP's contents page drawn with the Xerox TrueType fonts.
 fn help(dir: &Path) -> Result<String, String> {
     use gvwin::helpview::viewer::{Panel, Viewer};
-    let hlp = std::fs::read_dir(dir)
+    let hlp = crate::payload::dir_entries(dir)
         .map_err(|e| e.to_string())?
         .flatten()
         .map(|e| e.path())

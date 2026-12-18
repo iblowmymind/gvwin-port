@@ -464,7 +464,11 @@ fn run() -> Result<String, String> {
         return input_test();
     }
     if let Some(i) = args.iter().position(|a| a == "--nettest") {
-        return net_test(args.get(i + 1).map(String::as_str));
+        let secs = args.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(5);
+        return net_test(args.get(i + 1).map(String::as_str), secs);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--printtest") {
+        return print_test(args.get(i + 1).map(String::as_str), args.get(i + 2).map(String::as_str));
     }
     let selftest = args.iter().any(|a| a == "--selftest");
     args.retain(|a| a != "--selftest");
@@ -583,6 +587,7 @@ fn run() -> Result<String, String> {
         b
     };
     let mut net: Option<Box<dyn mesa::agents::NetDevice>> = None;
+    let mut net_stack: Option<crate::netstack::Shared> = None;
     let mut processor_id = cfg.processor_id;
     match netcfg.kind {
         NetworkType::Ethernet => match crate::net::open(id_set.then(|| id_bytes(cfg.processor_id))) {
@@ -605,7 +610,10 @@ fn run() -> Result<String, String> {
                 (Ok((host, port)), Ok(ip)) => match crate::nethub::parse_ip(&host) {
                     None => eprintln!("net: network.nethub = \"{host}:{port}\": an IPv4 address is needed on bare metal; running without a network"),
                     Some(addr) => match crate::net::open(None).and_then(|(link, mac)| crate::nethub::connect(Box::new(link), mac, ip, addr, port)) {
-                        Ok(hub) => net = Some(Box::new(hub)),
+                        Ok(hub) => {
+                            net_stack = Some(hub.stack());
+                            net = Some(Box::new(hub));
+                        }
                         Err(e) => eprintln!("net: {e}; running without a network"),
                     },
                 },
@@ -613,6 +621,7 @@ fn run() -> Result<String, String> {
         }
         NetworkType::None => {}
     }
+    let printer = net_printer(&cfg, net_stack);
     let acfg = AgentConfig {
         disk_path: cfg.disk_path.clone(),
         processor_id,
@@ -714,13 +723,21 @@ fn run() -> Result<String, String> {
         help: None,
         about: None,
         left_down: false,
+        printer,
+        jobs: 0,
     };
     let result = ui.run(&cfg, &mut m, &gop, &mut inputs.borrow_mut());
     agents(&mut m).disk.flush();
     speaker(0);
     set_cleanup(None);
     inputs.borrow_mut().close();
-    flush_print_jobs(&cfg, &ui.shared);
+    ui.flush_print_jobs(&cfg);
+    if let Some(p) = ui.printer.as_mut().filter(|p| p.busy()) {
+        console_message(&format!("GlobalView: sending the print jobs to {} ...", p.target.describe()));
+        for o in p.drain(Duration::from_secs(120)) {
+            print_outcome(&cfg, o);
+        }
+    }
     result.map(|()| settings.on_exit)
 }
 
@@ -756,10 +773,11 @@ fn input_test() -> Result<String, String> {
     Ok("firmware".into())
 }
 
-/// `--nettest [a.b.c.d:port]` (from the UEFI shell): the Ethernet interface as GlobalView
-/// would use it, and with a NetHub address DHCP and the connection to the hub, reported on
-/// the console; the interface is given back to the firmware afterwards.
-fn net_test(hub: Option<&str>) -> Result<String, String> {
+/// `--nettest [a.b.c.d:port [seconds]]` (from the UEFI shell): the Ethernet interface as
+/// GlobalView would use it, and with a NetHub address DHCP and the connection to the hub (a
+/// frame sent every second for `seconds`, default 5, counting the frames that come back),
+/// reported on the console; the interface is given back to the firmware afterwards.
+fn net_test(hub: Option<&str>, secs: u64) -> Result<String, String> {
     let report = |m: &str| {
         eprintln!("nettest: {m}");
         console_message(m);
@@ -770,17 +788,22 @@ fn net_test(hub: Option<&str>) -> Result<String, String> {
         Some((host, port)) => match crate::nethub::connect(Box::new(link), mac, None, host, port) {
             Ok(mut n) => {
                 use mesa::agents::NetDevice;
-                // a frame to the hub, and whatever comes back for a few seconds
-                n.send(&[0xff; 60]);
+                // a frame to the hub every second, and whatever comes back
                 let t = Instant::now();
-                let mut frames = 0;
-                while t.elapsed() < Duration::from_secs(5) {
+                let (mut sent, mut frames, mut next) = (0u32, 0u32, Duration::ZERO);
+                while t.elapsed() < Duration::from_secs(secs) {
+                    if t.elapsed() >= next {
+                        next += Duration::from_secs(1);
+                        if n.send(&[0xff; 60]) {
+                            sent += 1;
+                        }
+                    }
                     if n.recv().is_some() {
                         frames += 1;
                     }
                     efi::stall(1000);
                 }
-                report(&format!("connected to NetHub; {frames} frame(s) received in 5 s"));
+                report(&format!("connected to NetHub; {sent} frame(s) sent, {frames} received in {secs} s"));
             }
             Err(e) => report(&format!("NetHub: {e}")),
         },
@@ -791,6 +814,53 @@ fn net_test(hub: Option<&str>) -> Result<String, String> {
     }
     report("interface given back to the firmware");
     Ok("firmware".into())
+}
+
+/// `--printtest ipp://... | socket://... [file.pcl]` (from the UEFI shell): a test page (or
+/// the file's PCL) to a network printer as GlobalView would send it, over the program's own
+/// TCP/IP with an address by DHCP; the outcome on the console.
+fn print_test(uri: Option<&str>, file: Option<&str>) -> Result<String, String> {
+    let report = |m: &str| {
+        eprintln!("printtest: {m}");
+        console_message(m);
+    };
+    let target = crate::netprint::Target::parse(uri.ok_or("--printtest needs a printer address: ipp://a.b.c.d/printers/NAME or socket://a.b.c.d")?)?;
+    let pcl = match file {
+        Some(f) => std::fs::read(f).map_err(|e| format!("{f}: {e}"))?,
+        None => test_page(),
+    };
+    let pdf = gvwin::pcl2pdf::convert(&pcl);
+    let (link, mac) = crate::net::open(None)?;
+    let stack = crate::nethub::start(Box::new(link), mac, None)?;
+    let mut p = crate::netprint::NetPrinter::new(stack, target);
+    report(&format!("sending {} bytes of PCL ({} of PDF) to {}", pcl.len(), pdf.len(), p.target.describe()));
+    p.submit(crate::netprint::Job { name: "GVWin test page".into(), pcl, pdf });
+    for o in p.drain(Duration::from_secs(180)) {
+        match o.result {
+            Ok(what) => report(&format!("printed ({what})")),
+            Err(why) => report(&format!("not printed: {why}")),
+        }
+    }
+    drop(p);
+    report("interface given back to the firmware");
+    Ok("firmware".into())
+}
+
+/// A LaserJet test page: text in the printer's default font, a heading in a larger one.
+fn test_page() -> Vec<u8> {
+    let mut v = b"\x1bE\x1b&l0O\x1b&a2R\x1b(s1p18v0s3b4148T".to_vec();
+    v.extend_from_slice(b"GVWin network printing\r\n\x1b(s0p10h12v0s0b3T\r\n");
+    for line in [
+        "This page came from GlobalView for UEFI, sent over the network",
+        "by the program's own TCP/IP stack.",
+        "",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789",
+    ] {
+        v.extend_from_slice(line.as_bytes());
+        v.extend_from_slice(b"\r\n");
+    }
+    v.extend_from_slice(b"\x0c\x1bE");
+    v
 }
 
 /// What a dialog is for.
@@ -821,6 +891,10 @@ struct Ui {
     dialog: Option<(Dialog, Purpose)>,
     /// a dialog was opened: GlobalView no longer gets input, so nothing stays held down
     dialog_opened: bool,
+    /// print.mode = "direct" with a printer address: jobs go there (else to the spool)
+    printer: Option<crate::netprint::NetPrinter>,
+    /// print jobs so far (their names)
+    jobs: u32,
     /// the help viewer, over the workspace
     help: Option<gvwin::helpview::viewer::Panel>,
     about: Option<gvwin::helpview::about::About>,
@@ -941,7 +1015,14 @@ impl Ui {
             if let Some(f) = self.shared.borrow_mut().beep.take() {
                 speaker(f);
             }
-            flush_print_jobs(cfg, &self.shared);
+            self.flush_print_jobs(cfg);
+            if let Some(p) = self.printer.as_mut() {
+                for o in p.pump() {
+                    if let Some(why) = print_outcome(cfg, o) {
+                        self.open_dialog(Dialog::new("Printing", &why, vec!["OK"]), Purpose::Message);
+                    }
+                }
+            }
             // the screen: the display bitmap's changed rows about 30 times a second, the
             // pointer whenever it moves (the loop comes round every few milliseconds)
             let cursor = self.cursor(m);
@@ -1280,15 +1361,68 @@ fn open_notifications(m: &mut Machine, shared: &Rc<RefCell<Shared>>) {
     }
 }
 
-/// LaserJet jobs: PCL -> PDF files in the spool directory (print.spool_dir, default
-/// \GVWIN\SPOOL on the ESP), for printing elsewhere.
-fn flush_print_jobs(cfg: &Config, shared: &Rc<RefCell<Shared>>) {
-    let jobs = std::mem::take(&mut shared.borrow_mut().jobs);
-    for job in jobs {
-        let pdf = gvwin::pcl2pdf::convert_on(&job, cfg.paper);
-        match gvwin::frontend::hostprint::spool(&pdf, &cfg.spool_dir) {
-            Ok(p) => eprintln!("print job: {} bytes of PCL -> {}", job.len(), p.display()),
-            Err(e) => eprintln!("print: {e}"),
+/// The network printer (print.mode = "direct" and print.printer an ipp:// or socket://
+/// address), when the network is up through NetHub.
+fn net_printer(cfg: &Config, stack: Option<crate::netstack::Shared>) -> Option<crate::netprint::NetPrinter> {
+    use gvwin::frontend::settings::PrintMode;
+    let p = &cfg.settings.print;
+    if p.mode != PrintMode::Direct {
+        return None;
+    }
+    let Some(uri) = p.printer.as_deref().filter(|u| u.contains("://")) else {
+        eprintln!("print: print.printer must be a printer address on bare metal (ipp://a.b.c.d/printers/NAME or socket://a.b.c.d); the jobs are saved as PDFs");
+        return None;
+    };
+    let target = match crate::netprint::Target::parse(uri) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("print: {e}; the jobs are saved as PDFs");
+            return None;
+        }
+    };
+    let Some(stack) = stack else {
+        eprintln!("print: printing to {uri} needs the network (network.type = \"nethub\", connected); the jobs are saved as PDFs");
+        return None;
+    };
+    eprintln!("print: jobs go to {}", target.describe());
+    Some(crate::netprint::NetPrinter::new(stack, target))
+}
+
+/// How a network print job ended, in the log; a job that failed is saved as a PDF instead.
+/// Returns the message for the user when it failed.
+fn print_outcome(cfg: &Config, o: crate::netprint::Outcome) -> Option<String> {
+    match o.result {
+        Ok(what) => {
+            eprintln!("print: {} printed ({what})", o.job.name);
+            None
+        }
+        Err(why) => {
+            eprintln!("print: {}: {why}", o.job.name);
+            let saved = match gvwin::frontend::hostprint::spool(&o.job.pdf, &cfg.spool_dir) {
+                Ok(p) => format!("It was saved as {}.", p.display()),
+                Err(e) => format!("It could not be saved either: {e}."),
+            };
+            eprintln!("print: {saved}");
+            Some(format!("{} could not be printed:\n{why}\n\n{saved}", o.job.name))
+        }
+    }
+}
+
+impl Ui {
+    /// LaserJet jobs: PCL -> PDF, to the network printer, else a file in the spool directory
+    /// (print.spool_dir, default \GVWIN\SPOOL).
+    fn flush_print_jobs(&mut self, cfg: &Config) {
+        let jobs = std::mem::take(&mut self.shared.borrow_mut().jobs);
+        for job in jobs {
+            let pdf = gvwin::pcl2pdf::convert_on(&job, cfg.paper);
+            self.jobs += 1;
+            match self.printer.as_mut() {
+                Some(p) => p.submit(crate::netprint::Job { name: format!("GlobalView job {}", self.jobs), pcl: job, pdf }),
+                None => match gvwin::frontend::hostprint::spool(&pdf, &cfg.spool_dir) {
+                    Ok(p) => eprintln!("print job: {} bytes of PCL -> {}", job.len(), p.display()),
+                    Err(e) => eprintln!("print: {e}"),
+                },
+            }
         }
     }
 }

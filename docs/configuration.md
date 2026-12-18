@@ -106,8 +106,8 @@ Every LaserJet job becomes a PDF in the spool directory.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `mode` | `"dialog"` | `"dialog"`: hand the PDF to the host's print dialog; `"direct"`: print it on the default printer (or `printer`); `"file"`: only keep the PDF. Bare metal always keeps the PDF only. |
-| `printer` | unset | With `"direct"`: the host printer to use. |
+| `mode` | `"dialog"` | `"dialog"`: hand the PDF to the host's print dialog; `"direct"`: print it on the default printer (or `printer`); `"file"`: only keep the PDF. Bare metal keeps the PDF, except with `"direct"` and a network printer (below). |
+| `printer` | unset | With `"direct"`: the host printer to use. On bare metal, with `network.type = "nethub"`: a printer on the network, `ipp://a.b.c.d[:631]/printers/NAME` (a CUPS queue; `/ipp/print` and other paths for a printer's own IPP) or `socket://a.b.c.d[:9100]` (JetDirect, raw port 9100); `?format=pdf` or `?format=pcl` chooses what is sent (IPP: PDF; socket: PCL). |
 | `paper` | `"Letter"` | `Letter`, `Legal`, `A4`, `A5`, `A3` or `Executive`: the paper for jobs that do not name one (GlobalView formats for the size on its print sheet but sends none). |
 | `spool_dir` | `SPOOL` in the GVWin directory | Where the PDFs go. |
 
