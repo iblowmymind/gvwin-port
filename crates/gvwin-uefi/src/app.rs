@@ -222,8 +222,9 @@ impl Settings {
             },
             usb: match u.usb {
                 ConfigUsbMode::Off => UsbMode::Off,
-                // synchronous polling is gone: every mode reads the devices asynchronously
-                ConfigUsbMode::Auto | ConfigUsbMode::Async | ConfigUsbMode::Poll => UsbMode::On,
+                ConfigUsbMode::Async => UsbMode::Async,
+                ConfigUsbMode::Poll => UsbMode::Poll,
+                ConfigUsbMode::Auto => crate::input::usb::auto_mode(),
             },
             force_ps2: u.ps2 == Ps2::Force,
             no_ps2: u.ps2 == Ps2::Off,
@@ -377,6 +378,14 @@ fn emergency_stop() {
 
 static mut LOG_PATH: Option<PathBuf> = None;
 
+/// A step of starting up: its code in the corner (with checkpoints on) and in the log, and
+/// the log saved, so that a freeze before the workspace shows where it happened.
+fn stage(code: u16) {
+    crate::checkpoints::cp(code);
+    eprintln!("stage {code:04x}");
+    save_log();
+}
+
 /// Append what was logged since the last call to GVWIN.LOG.
 fn save_log() {
     // SAFETY: LOG_PATH is set once before the emulator starts; single-threaded.
@@ -421,7 +430,7 @@ pub fn main() {
         console_message(&format!("GlobalView stopped: {info}"));
         wait_key(30);
     }));
-    eprintln!("GVWin for UEFI {}", env!("CARGO_PKG_VERSION"));
+    eprintln!("GVWin for UEFI {} ({})", env!("CARGO_PKG_VERSION"), env!("GVWIN_BUILD"));
     let result = run();
     emergency_stop();
     save_log();
@@ -483,9 +492,6 @@ fn run() -> Result<String, String> {
         eprintln!("settings: {w}");
     }
     let settings = Settings::from(&cfg);
-    if cfg.settings.uefi.usb == gvwin::frontend::settings::UsbMode::Poll {
-        eprintln!("settings: uefi.usb = \"poll\" is no longer offered; USB devices are read asynchronously");
-    }
     if selftest {
         crate::selftest::run(&cfg.gvwin_dir, &cfg.spool_dir);
         save_log();
@@ -501,6 +507,7 @@ fn run() -> Result<String, String> {
     // (GVWin's default) unless the settings or --size give one
     let mut gop = Gop::open().ok_or("no graphics output (GOP)")?;
     crate::checkpoints::install(gop.as_ptr(), cfg.settings.uefi.checkpoints);
+    stage(0x0001);
     // display.scale: a whole number, or auto (2 on 4K screens: about 1920x1080 or more of
     // workspace at each step)
     let auto_scale = cfg.settings.display.scale == gvwin::frontend::settings::Scale::Auto;
@@ -528,6 +535,8 @@ fn run() -> Result<String, String> {
         }
     }
     let (sw, sh) = gop.size();
+    crate::checkpoints::describe();
+    stage(0x0002);
     if auto_scale {
         scale = (sw / 1600).min(sh / 900).max(1);
     }
@@ -554,6 +563,7 @@ fn run() -> Result<String, String> {
         io_region_pages(),
     ));
     let shared = Rc::new(RefCell::new(Shared::default()));
+    stage(0x0003);
     // PC File Access: C: is the boot volume, the other volumes as [drives] says
     let drives = {
         let vols = crate::volumes::list();
@@ -586,6 +596,7 @@ fn run() -> Result<String, String> {
         }
         b
     };
+    stage(0x0004);
     let mut net: Option<Box<dyn mesa::agents::NetDevice>> = None;
     let mut net_stack: Option<crate::netstack::Shared> = None;
     let mut processor_id = cfg.processor_id;
@@ -644,6 +655,7 @@ fn run() -> Result<String, String> {
             a
         },
     };
+    stage(0x0005);
     let mut ga = GuamAgents::new(&mut m, &acfg, Box::new(host))
         .map_err(|e| format!("{}: {e}", cfg.disk_path.display()))?;
     if let Some(n) = net {
@@ -651,6 +663,7 @@ fn run() -> Result<String, String> {
     }
     m.agents = Some(Box::new(ga));
     m.display_type = display_type;
+    stage(0x0006);
     if !resume(&cfg, &mut m, ww, wh) {
         m.load_germ(&germ)?;
         let dev = match cfg.boot_from.as_str() {
@@ -681,6 +694,7 @@ fn run() -> Result<String, String> {
         .map(|t| KeyTable::parse(&t))
         .unwrap_or_else(|_| KeyTable::builtin());
 
+    stage(0x0007);
     let font = Font::from_firmware().unwrap_or_else(|| {
         eprintln!("font: no firmware font; dialogs without text");
         Font::blank()
@@ -692,7 +706,9 @@ fn run() -> Result<String, String> {
     } else {
         None
     };
+    stage(0x0008);
     let inputs = Inputs::open(settings.input, ps2, settings.usb);
+    stage(0x0009);
     let inputs = Rc::new(RefCell::new(inputs));
     {
         let i = inputs.clone();
@@ -747,10 +763,11 @@ fn run() -> Result<String, String> {
 fn input_test() -> Result<String, String> {
     if let Some(gop) = Gop::open() {
         crate::checkpoints::install(gop.as_ptr(), true);
+        crate::checkpoints::describe();
     }
     console_message("Input test: press keys, move and click the mice. Esc three times ends it.");
     // on a panic the USB devices go back to the firmware through emergency_stop
-    let mut inputs = Inputs::open(Policy::Auto, None, UsbMode::On);
+    let mut inputs = Inputs::open(Policy::Auto, None, crate::input::usb::auto_mode());
     inputs.set_leds(false, false, true);
     let mut events = Vec::new();
     let (mut escapes, mut last) = (0, Instant::now());
@@ -1072,7 +1089,7 @@ impl Ui {
                 flushed_writes = w;
                 last_flush = Instant::now();
             }
-            if last_log.elapsed() > Duration::from_secs(5) {
+            if last_log.elapsed() > Duration::from_secs(2) {
                 last_log = Instant::now();
                 save_log();
             }

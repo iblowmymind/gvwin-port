@@ -307,12 +307,13 @@ pub enum InputPolicy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UsbMode {
-    /// drive USB keyboards and mice directly
+    /// drive USB keyboards and mice directly: polled on Insyde firmware, asynchronous
+    /// transfers elsewhere
     #[default]
     Auto,
-    /// the same as auto (kept so that older config.toml files load)
+    /// asynchronous interrupt transfers (each report hands itself over)
     Async,
-    /// the same as auto (synchronous polling was removed; kept so that older files load)
+    /// polled from the main loop (firmware that runs asynchronous transfers in SMM)
     Poll,
     /// do not take over USB input devices (diagnostic)
     Off,

@@ -123,7 +123,7 @@ Every LaserJet job becomes a PDF in the spool directory.
 | --- | --- | --- |
 | `screen` | the firmware's mode | The graphics mode, `"1920x1080"`; GVWIN.LOG lists the modes there are. |
 | `input` | `"auto"` | `"auto"`: USB and PS/2 keyboards and mice directly, the firmware's console otherwise; `"firmware"`: the firmware's console only. |
-| `usb` | `"auto"` | With `input = "auto"`: `"auto"` drives USB keyboards and mice directly; `"off"` leaves them to the firmware (diagnostic). `"async"` and `"poll"` from earlier versions are read as `"auto"`. |
+| `usb` | `"auto"` | With `input = "auto"`, USB keyboards and mice are driven directly. `"async"`: their reports arrive by asynchronous interrupt transfers; `"poll"`: the program polls them (keyboards by GET_REPORT, mice by synchronous interrupt transfers); `"auto"`: polling on Insyde firmware (whose asynchronous transfers freeze the machine when the callback is not the firmware's own), asynchronous elsewhere; `"off"` leaves them to the firmware (diagnostic). |
 | `checkpoints` | `false` | `true` draws freeze diagnostics in the screen's top-left corner: the main loop's and the USB driver's checkpoint codes, a count of USB reports, and a watchdog (docs/baremetal.md). |
 | `ps2` | `"auto"` | `"auto"`: the PS/2 controller when the firmware lists a PS/2 device; `"force"`; `"off"`. |
 | `mouse_speed` | `100` | Relative pointer speed in percent, 10–1000. |

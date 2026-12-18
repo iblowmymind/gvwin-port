@@ -3,8 +3,10 @@
 //! callbacks draw is written into the linear frame buffer, never through the graphics
 //! driver: they interrupt the program, and a driver that is interrupted in the middle of a
 //! Blt and entered again can hang (virtio-gpu's waits for a completion that has already gone
-//! by). On a display without a linear frame buffer only the main loop's code is drawn (by
-//! Blt, from the main loop).
+//! by). The console's graphics output is often the firmware's console splitter, which has no
+//! frame buffer when there are two outputs or more (a laptop's panel and its HDMI port, two
+//! GPUs): the corner is then drawn into the frame buffer of every graphics output that has
+//! one. Only without any is it drawn by Blt, from the main loop only.
 //!
 //! * the main loop's checkpoint (four hex digits): the code goes up before a section that
 //!   might freeze and changes when it comes back, so a frozen screen shows the last section
@@ -22,8 +24,11 @@
 //!
 //! Main loop codes: 01xx heartbeat (xx counts up while healthy), 02xx run_slice entered / 03xx
 //! back, 0400 USB reports drained / 0500 done, 07xx PS/2 poll entered / 08xx back, 09xx event
-//! x handled / 0a00 done, 0b00 USB open / 0b01 done. USB codes: 0c01 Start, 0c02 Stop, 0c03
-//! recovery (cancel + clear halt), 0c04 resubmit, 0c05 keyboard lights.
+//! x handled / 0a00 done, 0b00 USB open / 0b01 done, 0600 USB management (lights, recovery)
+//! entered / 0601 back, 0610 USB devices polled / 0611 back, 0001-0009 the stages of
+//! starting up (graphics, screen, volumes, network, agents, the germ, font, input). USB codes:
+//! 0c01 Start, 0c02 Stop, 0c03 recovery (cancel + clear halt), 0c04 resubmit, 0c05 keyboard
+//! lights.
 #[cfg(target_os = "uefi")]
 use crate::efi::{self, GraphicsOutput};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -35,6 +40,9 @@ static LAST_USB: AtomicU32 = AtomicU32::new(u32::MAX);
 static HEARTBEAT: AtomicU32 = AtomicU32::new(0);
 #[cfg(target_os = "uefi")]
 static mut GOP: *mut GraphicsOutput = core::ptr::null_mut();
+/// Every graphics output in the system (the console's first), for their frame buffers.
+#[cfg(target_os = "uefi")]
+static mut OUTPUTS: [*mut GraphicsOutput; 8] = [core::ptr::null_mut(); 8];
 #[cfg(target_os = "uefi")]
 static WATCHDOG: core::sync::atomic::AtomicPtr<core::ffi::c_void> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
@@ -63,15 +71,73 @@ const FONT: [[u8; 5]; 16] = [
 /// config.
 #[cfg(target_os = "uefi")]
 pub fn install(gop: *mut GraphicsOutput, on: bool) {
-    // SAFETY: set once, before anything draws.
-    unsafe { GOP = gop };
+    let mut outs = [core::ptr::null_mut(); 8];
+    outs[0] = gop;
+    let mut n = 1;
+    for h in efi::handles(&efi::GRAPHICS_OUTPUT_GUID) {
+        if let Some(p) = efi::protocol::<GraphicsOutput>(h, &efi::GRAPHICS_OUTPUT_GUID) {
+            if n < outs.len() && !outs[..n].contains(&p.as_ptr()) {
+                outs[n] = p.as_ptr();
+                n += 1;
+            }
+        }
+    }
+    // SAFETY: set before the watchdog starts; the timer and callbacks only read them.
+    unsafe {
+        GOP = gop;
+        OUTPUTS = outs;
+    }
     ON.store(on, Ordering::Relaxed);
-    if on {
+    if on && WATCHDOG.load(Ordering::Acquire).is_null() {
         eprintln!("checkpoints: freeze diagnostics in the top-left corner");
         // a quarter of a second
         match efi::periodic_timer(efi::TPL_NOTIFY, watchdog, 2_500_000) {
             Some(t) => WATCHDOG.store(t, Ordering::Release),
             None => eprintln!("checkpoints: no timer for the watchdog"),
+        }
+    }
+}
+
+/// The graphics outputs in the log (after the mode is set): which have a frame buffer.
+#[cfg(target_os = "uefi")]
+pub fn describe() {
+    // SAFETY: read of the pointers set in install(); the mode structures are the drivers'.
+    let outs = unsafe { OUTPUTS };
+    for (i, &g) in outs.iter().enumerate().filter(|(_, g)| !g.is_null()) {
+        unsafe {
+            let m = (*g).mode;
+            if m.is_null() || (*m).info.is_null() {
+                continue;
+            }
+            let info = *(*m).info;
+            eprintln!(
+                "gop {i}{}: {}x{} format {} frame buffer {:#x} ({} bytes, {} pixels a line)",
+                if i == 0 { " (console)" } else { "" },
+                info.horizontal_resolution,
+                info.vertical_resolution,
+                info.pixel_format,
+                (*m).frame_buffer_base,
+                (*m).frame_buffer_size,
+                info.pixels_per_scan_line
+            );
+        }
+    }
+}
+
+/// Draw everything again (after the main loop wrote over the corner).
+pub fn redraw() {
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(target_os = "uefi")]
+    {
+        let main = LAST.load(Ordering::Relaxed);
+        if main != u32::MAX {
+            draw_code(2, main as u16, false);
+        }
+        let usb = LAST_USB.load(Ordering::Relaxed);
+        if usb != u32::MAX {
+            draw_code(42, usb as u16, false);
         }
     }
 }
@@ -109,55 +175,64 @@ unsafe extern "efiapi" fn watchdog(_ev: efi::Event, _ctx: *mut core::ffi::c_void
 /// or a driver callback, which may have interrupted the graphics driver).
 #[cfg(target_os = "uefi")]
 fn fill(x: usize, y: usize, w: usize, h: usize, rgb: u32, interrupting: bool) {
-    // SAFETY: read of a pointer set once in install().
-    let gop = unsafe { GOP };
+    // SAFETY: reads of pointers set once in install().
+    let (gop, outs) = unsafe { (GOP, OUTPUTS) };
     if gop.is_null() {
         return;
     }
-    // SAFETY: the mode structure is the driver's and valid while the protocol is installed;
-    // only read here (it changes with a mode set, which the program does before drawing).
-    let fb = unsafe {
-        let m = (*gop).mode;
-        if m.is_null() || (*m).info.is_null() {
-            None
-        } else {
-            let i = *(*m).info;
-            let px = match i.pixel_format {
-                efi::PIXEL_BGRX => Some(rgb),
-                efi::PIXEL_RGBX => Some((rgb & 0xff) << 16 | (rgb & 0xff00) | (rgb >> 16 & 0xff)),
-                efi::PIXEL_BITMASK => {
-                    let b = i.pixel_information;
-                    let put = |v: u32, mask: u32| if mask == 0 { 0 } else { (v * (mask >> mask.trailing_zeros()) / 255) << mask.trailing_zeros() & mask };
-                    Some(put(rgb >> 16 & 0xff, b.red) | put(rgb >> 8 & 0xff, b.green) | put(rgb & 0xff, b.blue))
-                }
-                _ => None,
-            };
-            px.filter(|_| (*m).frame_buffer_base != 0).map(|px| {
-                ((*m).frame_buffer_base as usize as *mut u32, (*m).frame_buffer_size / 4, i.pixels_per_scan_line as usize, px)
-            })
+    let mut drawn = false;
+    let mut seen: [usize; 8] = [0; 8];
+    for (i, &g) in outs.iter().enumerate() {
+        if g.is_null() {
+            continue;
         }
-    };
-    match fb {
-        Some((base, len, stride, px)) => {
-            for row in y..y + h {
-                for col in x..x + w {
-                    let at = row * stride + col;
-                    if at < len {
-                        // SAFETY: within the frame buffer the mode describes.
-                        unsafe { base.add(at).write_volatile(px) };
-                    }
+        // SAFETY: the mode structure is the driver's and valid while the protocol is
+        // installed; only read here.
+        let Some((base, len, stride, px)) = (unsafe { frame_buffer(g, rgb) }) else { continue };
+        // the console splitter with one output shares that output's frame buffer
+        if seen[..i].contains(&(base as usize)) {
+            continue;
+        }
+        seen[i] = base as usize;
+        for row in y..y + h {
+            for col in x..x + w {
+                let at = row * stride + col;
+                if at < len {
+                    // SAFETY: within the frame buffer the mode describes.
+                    unsafe { base.add(at).write_volatile(px) };
                 }
             }
         }
-        None if !interrupting => {
-            let mut v = rgb;
-            // SAFETY: a video fill reads one pixel.
-            unsafe {
-                ((*gop).blt)(gop, &mut v, efi::BLT_VIDEO_FILL, 0, 0, x, y, w, h, 0);
-            }
-        }
-        None => {}
+        drawn = true;
     }
+    if !drawn && !interrupting {
+        let mut v = rgb;
+        // SAFETY: a video fill reads one pixel.
+        unsafe {
+            ((*gop).blt)(gop, &mut v, efi::BLT_VIDEO_FILL, 0, 0, x, y, w, h, 0);
+        }
+    }
+}
+
+/// An output's frame buffer: (base, length in pixels, pixels a line, `rgb` in its format).
+#[cfg(target_os = "uefi")]
+unsafe fn frame_buffer(gop: *mut GraphicsOutput, rgb: u32) -> Option<(*mut u32, usize, usize, u32)> {
+    let m = (*gop).mode;
+    if m.is_null() || (*m).info.is_null() || (*m).frame_buffer_base == 0 {
+        return None;
+    }
+    let i = *(*m).info;
+    let px = match i.pixel_format {
+        efi::PIXEL_BGRX => rgb,
+        efi::PIXEL_RGBX => (rgb & 0xff) << 16 | (rgb & 0xff00) | (rgb >> 16 & 0xff),
+        efi::PIXEL_BITMASK => {
+            let b = i.pixel_information;
+            let put = |v: u32, mask: u32| if mask == 0 { 0 } else { (v * (mask >> mask.trailing_zeros()) / 255) << mask.trailing_zeros() & mask };
+            put(rgb >> 16 & 0xff, b.red) | put(rgb >> 8 & 0xff, b.green) | put(rgb & 0xff, b.blue)
+        }
+        _ => return None,
+    };
+    Some(((*m).frame_buffer_base as usize as *mut u32, (*m).frame_buffer_size / 4, i.pixels_per_scan_line as usize, px))
 }
 
 /// Four digits, each 3x5 doubled to 6x10 with a one-pixel black halo, at (x0, 2).

@@ -470,6 +470,74 @@ for hc, (dev, bus) in USB_HC.items():
             run_input(vm, ["k1"], ["m1"], mark_logs=[r"usb: keyboard on endpoint", r"usb: mouse on endpoint"])
 
 
+# polling (uefi.usb = "poll", what "auto" chooses on Insyde firmware) on each controller
+for hc, (dev, bus) in USB_HC.items():
+    if hc == "ohci":
+        continue
+    @case(f"input/poll/{hc}")
+    def _(vm_for, hc=hc, dev=dev, bus=bus):
+        vm = vm_for(["-device", f"{dev},id=hc", "-device", f"usb-kbd,id=k1,bus={bus}",
+                     "-device", f"usb-mouse,id=m1,bus={bus}"],
+                    ["set GVWIN_USB poll", "gvwin.efi --inputtest"])
+        run_input(vm, ["k1"], ["m1"], mark_logs=[r"usb: reports polled", r"usb: keyboard on endpoint", r"usb: mouse on endpoint"])
+
+
+@case("input/poll/hub-tree-and-hotplug")
+def _(vm_for):
+    vm = vm_for(["-device", "qemu-xhci,id=hc", "-device", "usb-hub,id=h1,bus=hc.0,port=1",
+                 "-device", "usb-kbd,id=k1,bus=hc.0,port=1.2", "-device", "usb-mouse,id=m1,bus=hc.0,port=1.3",
+                 "-device", "usb-kbd,id=k2,bus=hc.0,port=2",
+                 # a display for the keyboard plugged in later to send its keys through
+                 "-device", "secondary-vga,id=vga2"],
+                ["set GVWIN_USB poll", "gvwin.efi --inputtest"])
+    vm.start()
+    vm.wait("Input test:", 300)
+    vm.wait(r"usb: reports polled", 30)
+    time.sleep(1.5)
+    expect_keys(vm, KEYSET, "k1")
+    expect_keys(vm, KEYSET, "k2")
+    expect_mouse(vm, "m1")
+    # a mouse and a keyboard plugged in while it runs, then one pulled
+    mark = len(vm.text())
+    vm.add("usb-mouse", "m2", bus="hc.0", port="3")
+    vm.add("usb-kbd", "k3", bus="hc.0", port="4")
+    vm.wait(r"usb: device \d+: mouse", 60, mark)
+    time.sleep(3)
+    expect_mouse(vm, "m2")
+    expect_keys(vm, ["a", "b"], "k3")
+    mark = len(vm.text())
+    vm.remove("k2")
+    vm.wait(r"usb: device \d+ removed", 60, mark)
+    expect_keys(vm, ["c"], "k1")
+    finish_input_test(vm, "k1")
+
+
+@case("input/poll/typing")
+def _(vm_for):
+    # brisk typing (40 ms a key), and shortcuts with modifiers held, all through polling
+    vm = vm_for(["-device", "qemu-xhci,id=hc", "-device", "usb-kbd,id=k1,bus=hc.0", "-device", "usb-mouse,id=m1,bus=hc.0"],
+                ["set GVWIN_USB poll", "gvwin.efi --inputtest"])
+    vm.start()
+    vm.wait("Input test:", 300)
+    time.sleep(1.5)
+    rng = random.Random(11)
+    seq = [rng.choice(["a", "b", "c", "q", "z", "1", "0", "up", "kp_enter"]) for _ in range(120)]
+    expect_keys(vm, seq, "k1", settle=10, hold=0.04)
+    # Ctrl+Alt+C: each modifier pressed, the key, released in reverse
+    mark = len(vm.text())
+    k = lambda q, d: {"type": "key", "data": {"down": d, "key": {"type": "qcode", "data": q}}}
+    for q in ["ctrl", "alt", "c"]:
+        vm.ev([k(q, True)], "k1"); time.sleep(0.05)
+    time.sleep(0.2)
+    for q in ["c", "alt", "ctrl"]:
+        vm.ev([k(q, False)], "k1"); time.sleep(0.05)
+    time.sleep(2 * SLOW)
+    got = key_events(events(vm.text(), mark))
+    want = [(SCANS[q][0], SCANS[q][1], True) for q in ["ctrl", "alt", "c"]] + [(SCANS[q][0], SCANS[q][1], False) for q in ["c", "alt", "ctrl"]]
+    check(got == want, f"Ctrl+Alt+C: got {fmt(got)}")
+    finish_input_test(vm, "k1")
+
+
 @case("input/xhci-hub-tree")
 def _(vm_for):
     # keyboards and mice behind two levels of hubs, plus one on the root
@@ -562,6 +630,30 @@ for vga in ["VGA", "virtio-vga", "cirrus-vga", "qxl-vga", "bochs-display", "ramf
                             "-device", "usb-mouse,id=m1,bus=hc.0"],
                     ["gvwin.efi --inputtest"])
         run_input(vm, ["k1"], ["m1"], screenshots=vga in ("VGA", "virtio-vga", "bochs-display"))
+
+
+@case("input/display-two-adapters")
+def _(vm_for):
+    # two graphics outputs (a laptop's panel and HDMI port, two GPUs): the firmware's console
+    # splitter then has no frame buffer, and the diagnostics must still be drawn
+    disp = ["-vga", "none", "-device", "VGA,id=vga0", "-device", "secondary-vga,id=vga1"]
+    vm = vm_for(disp + ["-device", "qemu-xhci,id=hc", "-device", "usb-kbd,id=k1,bus=hc.0",
+                        "-device", "usb-mouse,id=m1,bus=hc.0"],
+                ["gvwin.efi --inputtest"])
+    run_input(vm, ["k1"], ["m1"], screenshots=True)
+    gops = re.findall(r"gop \d+.*", vm.text())
+    vm.log(" / ".join(gops))
+
+
+@case("input/display-console-splitter")
+def _(vm_for):
+    # the program given the console splitter (no frame buffer), as some firmwares do
+    disp = ["-vga", "none", "-device", "VGA,id=vga0", "-device", "secondary-vga,id=vga1"]
+    vm = vm_for(disp + ["-device", "qemu-xhci,id=hc", "-device", "usb-kbd,id=k1,bus=hc.0",
+                        "-device", "usb-mouse,id=m1,bus=hc.0"],
+                ["set GVWIN_GOP bltonly", "gvwin.efi --inputtest"])
+    run_input(vm, ["k1"], ["m1"], screenshots=True)
+    check("GVWIN_GOP=bltonly" in vm.text(), "the splitter was not used")
 
 
 @case("input/hotplug-cycles")

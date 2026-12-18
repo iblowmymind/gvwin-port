@@ -9,14 +9,22 @@
 //!   reconnect) and start a second transfer on the same endpoint, and the firmware tells it
 //!   through Stop() before a device goes away. Devices plugged in while GVWin runs are taken
 //!   as well (the driver's version outranks the firmware's).
-//! * USB I/O is only called where the firmware's own drivers call it: in Start() and Stop()
-//!   (run at TPL_CALLBACK) and in this module's periodic TPL_CALLBACK timer, which does the
-//!   error recovery and the keyboard lights. Those cannot preempt one another. The main loop
-//!   never calls USB I/O: no transfer can stall it, and it can never race a device's removal.
+//! * Control transfers are made at TPL_CALLBACK, never from inside a timer notification: in
+//!   Start() and Stop(), and for the error recovery and the keyboard lights from the main
+//!   loop's poll with the TPL raised to TPL_CALLBACK (so the USB bus driver's hot-plug work,
+//!   Stop among it, cannot run in the middle of one). An HP laptop's Insyde firmware hangs
+//!   for good, spinning, when a control transfer is made from a TPL_CALLBACK timer
+//!   notification (the first keyboard-lights request did it).
 //! * Reports arrive through persistent asynchronous interrupt transfers, as the firmware's
 //!   keyboard driver reads keyboards. The completion callback runs in the host controller
-//!   driver's timer and only copies the report into a ring (at TPL_HIGH_LEVEL, so callbacks of
-//!   several host controllers cannot interleave); the main loop drains the ring.
+//!   driver's timer and only copies the report into a lock-free ring, calling no firmware
+//!   service (not even RaiseTPL: some firmwares call it with interrupts off); the main loop
+//!   drains the ring.
+//! * Or the devices are polled (`UsbMode::Poll`, what "auto" picks on Insyde firmware): the
+//!   main loop reads keyboards by GET_REPORT and mice by synchronous interrupt transfers, at
+//!   TPL_CALLBACK like the rest. Insyde runs asynchronous transfers in SMM and calls their
+//!   callbacks from there; a callback outside the firmware's own drivers freezes the machine
+//!   (see `auto_mode`).
 //! * A failed transfer is recovered as edk2's USB keyboard driver does it: cancelled, the
 //!   endpoint's halt cleared, resubmitted a second later; after a few attempts the device is
 //!   left alone instead of being retried for ever.
@@ -34,6 +42,18 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::time::Duration;
+
+/// EFI_USB_ERR_STALL / EFI_USB_ERR_TIMEOUT in a transfer's USB status.
+const USB_ERR_STALL: u32 = 0x02;
+const USB_ERR_TIMEOUT: u32 = 0x40;
+
+fn name(m: Method) -> &'static str {
+    match m {
+        Method::GetReport => "GET_REPORT",
+        Method::Interrupt => "interrupt transfers",
+    }
+}
 
 /// Devices driven at once.
 const MAX: usize = 16;
@@ -43,8 +63,7 @@ const RING: usize = 256;
 const REPORT: usize = 64;
 /// Recovery attempts per device before it is left alone.
 const MAX_RECOVERIES: u32 = 5;
-/// The management timer's period (20 ms) and the wait before a failed transfer is resubmitted.
-const TICK_100NS: u64 = 200_000;
+/// The wait before a failed transfer is resubmitted, in the management's 20 ms ticks.
 const RECOVERY_TICKS: u32 = 50;
 /// How often to look for boot-protocol interfaces no driver was connected to.
 const RESCAN: std::time::Duration = std::time::Duration::from_secs(1);
@@ -112,22 +131,28 @@ impl Slot {
 
 static SLOTS: [Slot; MAX] = [const { Slot::new() }; MAX];
 
-/// Reports from the callbacks to the main loop: (slot, generation, length, bytes). Producers
-/// push at TPL_HIGH_LEVEL, so they never interleave; the main loop is the only consumer.
+/// Reports from the callbacks to the main loop: (slot, generation, length, bytes). The
+/// callback calls no firmware service at all (not even RaiseTPL; it may run with
+/// interrupts off): a producer claims an entry by compare-and-swap on `head`, fills it and
+/// marks it `ready`; the main loop, the only consumer, takes ready entries at `tail`.
 struct Ring {
     entries: [UnsafeCell<(u8, u32, u8, [u8; REPORT])>; RING],
+    ready: [AtomicBool; RING],
     head: AtomicUsize,
     tail: AtomicUsize,
 }
 
-// SAFETY: entries are handed over through head / tail (serialised producers, one consumer).
+// SAFETY: an entry belongs to the producer that claimed it until `ready`, then to the consumer
+// until it moves `tail` on.
 unsafe impl Sync for Ring {}
 
 static REPORTS: Ring = Ring {
     entries: [const { UnsafeCell::new((0, 0, 0, [0; REPORT])) }; RING],
+    ready: [const { AtomicBool::new(false) }; RING],
     head: AtomicUsize::new(0),
     tail: AtomicUsize::new(0),
 };
+
 /// Reports dropped because the ring was full.
 static OVERFLOWS: AtomicU32 = AtomicU32::new(0);
 /// Callbacks seen (any status), for the checkpoints display.
@@ -137,7 +162,8 @@ static CALLBACKS: AtomicU32 = AtomicU32::new(0);
 static ACCEPT: AtomicBool = AtomicBool::new(false);
 /// The driver binding is installed on the image handle.
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-static TIMER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+/// Reports are read by polling from the main loop, not by interrupt transfers.
+static POLLED: AtomicBool = AtomicBool::new(false);
 static TICKS: AtomicU32 = AtomicU32::new(0);
 /// The keyboard lights the main loop wants (bit 7: set at all).
 static LEDS: AtomicU8 = AtomicU8::new(0);
@@ -159,10 +185,11 @@ fn binding() -> *mut DriverBinding {
     &raw mut BINDING
 }
 
-/// Reports the host controller driver hands over. Only copies.
+/// Reports the host controller driver hands over (async mode). Only copies, and calls no
+/// firmware service.
 unsafe extern "efiapi" fn on_report(data: *mut c_void, len: usize, ctx: *mut c_void, status: u32) -> Status {
     CALLBACKS.fetch_add(1, Ordering::Relaxed);
-    let index = ctx as usize;
+    let index = (ctx as usize).wrapping_sub(1);
     let Some(slot) = SLOTS.get(index) else {
         return efi::SUCCESS;
     };
@@ -175,25 +202,34 @@ unsafe extern "efiapi" fn on_report(data: *mut c_void, len: usize, ctx: *mut c_v
     }
     let generation = slot.generation.load(Ordering::Acquire);
     slot.reports.fetch_add(1, Ordering::Relaxed);
-    efi::at_tpl(efi::TPL_HIGH_LEVEL, || {
-        let head = REPORTS.head.load(Ordering::Relaxed);
-        if head.wrapping_sub(REPORTS.tail.load(Ordering::Acquire)) >= RING {
+    let n = len.min(REPORT);
+    push_report(index, generation, data as *const u8, n);
+    efi::SUCCESS
+}
+
+/// A report into the ring (from the callback, or from polling).
+fn push_report(index: usize, generation: u32, data: *const u8, n: usize) {
+    // claim an entry
+    let head = loop {
+        let h = REPORTS.head.load(Ordering::Acquire);
+        if h.wrapping_sub(REPORTS.tail.load(Ordering::Acquire)) >= RING || REPORTS.ready[h % RING].load(Ordering::Acquire) {
             OVERFLOWS.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let n = len.min(REPORT);
-        // SAFETY: entry `head` belongs to the producers until head moves on (producers are
-        // serialised by TPL_HIGH_LEVEL); data has len bytes.
-        unsafe {
-            let e = &mut *REPORTS.entries[head % RING].get();
-            e.0 = index as u8;
-            e.1 = generation;
-            e.2 = n as u8;
-            e.3[..n].copy_from_slice(core::slice::from_raw_parts(data as *const u8, n));
+        if REPORTS.head.compare_exchange(h, h.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            break h;
         }
-        REPORTS.head.store(head.wrapping_add(1), Ordering::Release);
-    });
-    efi::SUCCESS
+    };
+    // SAFETY: entry `head` was claimed above and is this producer's until marked ready; data
+    // has len bytes.
+    unsafe {
+        let e = &mut *REPORTS.entries[head % RING].get();
+        e.0 = index as u8;
+        e.1 = generation;
+        e.2 = n as u8;
+        e.3[..n].copy_from_slice(core::slice::from_raw_parts(data, n));
+    }
+    REPORTS.ready[head % RING].store(true, Ordering::Release);
 }
 
 fn control(io: *mut UsbIo, request_type: u8, request: u8, value: u16, index: u16, data: &mut [u8]) -> bool {
@@ -206,6 +242,8 @@ fn control(io: *mut UsbIo, request_type: u8, request: u8, value: u16, index: u16
     };
     let (dir, ptr) = if data.is_empty() {
         (efi::USB_NO_DATA, null_mut())
+    } else if request_type & 0x80 != 0 {
+        (efi::USB_DATA_IN, data.as_mut_ptr().cast())
     } else {
         (efi::USB_DATA_OUT, data.as_mut_ptr().cast())
     };
@@ -259,7 +297,8 @@ fn transfer(index: usize, on: bool) -> bool {
                 s.interval.load(Ordering::Relaxed).max(1) as usize,
                 s.len.load(Ordering::Relaxed) as usize,
                 Some(on_report),
-                index as *mut c_void,
+                // index + 1: a null context is avoided (some drivers may take it for none)
+                (index + 1) as *mut c_void,
             )
         } else {
             ((*io).async_interrupt_transfer)(io, ep, false, 0, 0, None, null_mut())
@@ -274,6 +313,11 @@ fn image() -> Handle {
 }
 
 unsafe extern "efiapi" fn supported(_this: *mut DriverBinding, controller: Handle, _rest: *mut c_void) -> Status {
+    let r = supported_inner(controller);
+    r
+}
+
+fn supported_inner(controller: Handle) -> Status {
     if !ACCEPT.load(Ordering::Acquire) || SHUT.load(Ordering::Acquire) {
         return efi::ERR_UNSUPPORTED;
     }
@@ -351,7 +395,8 @@ fn start_inner(controller: Handle) -> Status {
     // device that refuses either still works
     control(io, 0x21, 0x0b, 0, iface as u16, &mut []);
     control(io, 0x21, 0x0a, 0, iface as u16, &mut []);
-    if !transfer(index, true) {
+    // polled devices get no interrupt transfer: the main loop reads them
+    if !POLLED.load(Ordering::Acquire) && !transfer(index, true) {
         s.io.store(null_mut(), Ordering::Relaxed);
         s.state.store(FREE, Ordering::Release);
         close();
@@ -399,12 +444,14 @@ fn remember(h: Handle) {
     }
 }
 
-/// The management timer (TPL_CALLBACK): recovery of failed transfers, keyboard lights.
-unsafe extern "efiapi" fn on_tick(_ev: efi::Event, _ctx: *mut c_void) {
+/// Recovery of failed transfers and the keyboard lights, `now` in 20 ms ticks. Runs at
+/// TPL_CALLBACK, called from the main loop (as Start and Stop are called): the USB bus
+/// driver's own work (hot-plug, Stop) cannot run in the middle of it, and it is never
+/// inside a timer notification.
+fn manage(now: u32) {
     if SHUT.load(Ordering::Acquire) {
         return;
     }
-    let now = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let want = LEDS.load(Ordering::Acquire);
     for (i, s) in SLOTS.iter().enumerate() {
         if s.state.load(Ordering::Acquire) != ACTIVE {
@@ -425,6 +472,7 @@ unsafe extern "efiapi" fn on_tick(_ev: efi::Event, _ctx: *mut c_void) {
             continue;
         }
         if !s.running.load(Ordering::Acquire)
+            && !POLLED.load(Ordering::Acquire)
             && s.recoveries.load(Ordering::Acquire) <= MAX_RECOVERIES
             && now.wrapping_sub(s.retry_at.load(Ordering::Relaxed)) < u32::MAX / 2
         {
@@ -455,18 +503,12 @@ pub fn shutdown() {
         return;
     }
     ACCEPT.store(false, Ordering::Release);
-    let t = TIMER.swap(null_mut(), Ordering::AcqRel);
-    if !t.is_null() {
-        efi::close_timer(t);
-    }
     // the devices to Stop (it cancels the transfers); then whatever is still running, by hand
     for s in &SLOTS {
         if matches!(s.state.load(Ordering::Acquire), STARTING | ACTIVE) {
             let h = s.handle.load(Ordering::Relaxed);
             // SAFETY: disconnects this image's driver from a handle it manages.
-            unsafe {
-                (efi::boot_services().disconnect_controller)(h, image(), null_mut());
-            }
+            unsafe { (efi::boot_services().disconnect_controller)(h, image(), null_mut()) };
         }
     }
     efi::at_tpl(efi::TPL_CALLBACK, || {
@@ -479,9 +521,7 @@ pub fn shutdown() {
     });
     if INSTALLED.swap(false, Ordering::AcqRel) {
         // SAFETY: removes what open() installed.
-        unsafe {
-            (efi::boot_services().uninstall_protocol_interface)(image(), &efi::DRIVER_BINDING_GUID, binding().cast());
-        }
+        unsafe { (efi::boot_services().uninstall_protocol_interface)(image(), &efi::DRIVER_BINDING_GUID, binding().cast()) };
     }
     for t in &TAKEN {
         let h = t.swap(null_mut(), Ordering::AcqRel);
@@ -494,8 +534,11 @@ pub fn shutdown() {
 /// How USB input is used (config.toml `uefi.usb`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsbMode {
-    /// drive keyboards and mice directly
-    On,
+    /// drive keyboards and mice directly, reports by asynchronous interrupt transfers
+    Async,
+    /// drive them directly, polled from the main loop (firmwares that run asynchronous
+    /// transfers' callbacks in SMM, Insyde's: a callback outside the firmware freezes them)
+    Poll,
     /// leave them to the firmware (diagnostic)
     Off,
 }
@@ -522,7 +565,34 @@ pub struct Usb {
     /// boot-protocol interfaces already offered to the driver, and when the next look is due
     offered: Vec<Handle>,
     rescan: Option<mesa::clock::Instant>,
+    /// when the management last ran (it counts 20 ms ticks)
+    managed: Option<mesa::clock::Instant>,
+    /// polling: each slot's reading method and when it is next due
+    polls: [Poll; MAX],
 }
+
+/// How a polled device is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Method {
+    /// HID GET_REPORT on the control pipe: the current state (keyboards)
+    GetReport,
+    /// a synchronous interrupt transfer: the next report, waiting up to the device's interval
+    /// (mice: their reports carry motion)
+    Interrupt,
+}
+
+#[derive(Clone, Copy)]
+struct Poll {
+    generation: u32,
+    method: Method,
+    due: Option<mesa::clock::Instant>,
+    /// failures in a row (the other method is tried after a few)
+    errors: u32,
+}
+
+const POLL_IDLE: Duration = Duration::from_millis(10);
+/// A mouse whose last poll timed out waits this long (the wait costs the main loop time).
+const POLL_MOUSE_IDLE: Duration = Duration::from_millis(25);
 
 impl Usb {
     pub fn empty() -> Usb {
@@ -533,6 +603,8 @@ impl Usb {
             overflows: 0,
             offered: Vec::new(),
             rescan: None,
+            managed: None,
+            polls: [Poll { generation: 0, method: Method::GetReport, due: None, errors: 0 }; MAX],
         }
     }
 
@@ -544,6 +616,8 @@ impl Usb {
             return usb;
         }
         crate::checkpoints::cp(0x0b00);
+        POLLED.store(mode == UsbMode::Poll, Ordering::Release);
+        eprintln!("usb: reports {}", if mode == UsbMode::Poll { "polled from the main loop" } else { "by asynchronous interrupt transfers" });
         // SAFETY: the binding is a static with this image's handle.
         unsafe {
             let b = binding();
@@ -558,10 +632,6 @@ impl Usb {
         }
         INSTALLED.store(true, Ordering::Release);
         ACCEPT.store(true, Ordering::Release);
-        match efi::periodic_timer(efi::TPL_CALLBACK, on_tick, TICK_100NS) {
-            Some(t) => TIMER.store(t, Ordering::Release),
-            None => eprintln!("usb: no timer: failed transfers are not recovered, the keyboard lights stay off"),
-        }
         for h in efi::handles(&efi::USB_IO_GUID) {
             let Some(io) = efi::protocol::<UsbIo>(h, &efi::USB_IO_GUID) else { continue };
             let Some((keyboard, _, ep, max_packet, interval)) = describe(io.as_ptr()) else { continue };
@@ -669,12 +739,13 @@ impl Usb {
         // reports first: those of a device that has just gone still count
         loop {
             let tail = REPORTS.tail.load(Ordering::Relaxed);
-            if tail == REPORTS.head.load(Ordering::Acquire) {
+            if tail == REPORTS.head.load(Ordering::Acquire) || !REPORTS.ready[tail % RING].load(Ordering::Acquire) {
                 break;
             }
             // SAFETY: entries between tail and head are complete and not written until the
             // tail moves on.
             let (i, g, n, data) = unsafe { *REPORTS.entries[tail % RING].get() };
+            REPORTS.ready[tail % RING].store(false, Ordering::Release);
             REPORTS.tail.store(tail.wrapping_add(1), Ordering::Release);
             let Some(Some(d)) = self.decoders.get_mut(i as usize) else { continue };
             if d.generation != g {
@@ -703,6 +774,8 @@ impl Usb {
         }
         self.update();
         self.rescan();
+        self.manage();
+        self.poll_devices();
         // the log: recoveries, give-ups, overflows
         for (i, s) in SLOTS.iter().enumerate() {
             let Some(d) = self.decoders[i].as_mut() else { continue };
@@ -725,7 +798,101 @@ impl Usb {
         crate::checkpoints::cp(0x0500);
     }
 
-    /// Keyboard lights (applied by the timer).
+    /// Polling (`UsbMode::Poll`): each device read from the main loop at TPL_CALLBACK (as
+    /// Start runs, so the USB bus driver cannot remove it in the middle), keyboards about
+    /// every 10 ms by GET_REPORT, mice by a synchronous interrupt transfer that waits for
+    /// their next report. A device that keeps failing one way is tried the other way.
+    fn poll_devices(&mut self) {
+        if !POLLED.load(Ordering::Acquire) {
+            return;
+        }
+        let now = mesa::clock::Instant::now();
+        crate::checkpoints::cp(0x0610);
+        for (i, s) in SLOTS.iter().enumerate() {
+            if s.state.load(Ordering::Acquire) != ACTIVE {
+                continue;
+            }
+            let generation = s.generation.load(Ordering::Acquire);
+            let keyboard = s.keyboard.load(Ordering::Relaxed);
+            let p = &mut self.polls[i];
+            if p.generation != generation {
+                *p = Poll { generation, method: if keyboard { Method::GetReport } else { Method::Interrupt }, due: None, errors: 0 };
+            }
+            if p.due.is_some_and(|d| now < d) {
+                continue;
+            }
+            let io = s.io.load(Ordering::Relaxed);
+            let len = s.len.load(Ordering::Relaxed) as usize;
+            let mut buf = [0u8; REPORT];
+            let method = p.method;
+            let (r, n, status) = efi::at_tpl(efi::TPL_CALLBACK, || {
+                let mut status = 0u32;
+                if method == Method::GetReport {
+                    // GET_REPORT, input report 0
+                    let mut req = UsbDeviceRequest { request_type: 0xa1, request: 0x01, value: 0x0100, index: s.interface.load(Ordering::Relaxed) as u16, length: len as u16 };
+                    // SAFETY: a request to the slot's interface into a buffer of `len` bytes.
+                    let r = unsafe { ((*io).control_transfer)(io, &mut req, efi::USB_DATA_IN, 50, buf.as_mut_ptr().cast(), len, &mut status) };
+                    (r, len, status)
+                } else {
+                    let mut n = len;
+                    // the device's polling interval (in ms for these devices), and a little
+                    let wait = s.interval.load(Ordering::Relaxed).clamp(1, 32) as usize + 2;
+                    // SAFETY: a synchronous interrupt transfer on the slot's endpoint into `buf`.
+                    let r = unsafe { ((*io).sync_interrupt_transfer)(io, s.endpoint.load(Ordering::Relaxed), buf.as_mut_ptr().cast(), &mut n, wait, &mut status) };
+                    (r, n, status)
+                }
+            });
+            let timed_out = efi::is_error(r) && status & USB_ERR_TIMEOUT != 0;
+            let p = &mut self.polls[i];
+            if !efi::is_error(r) {
+                p.errors = 0;
+                if n > 0 {
+                    push_report(i, generation, buf.as_ptr(), n.min(REPORT));
+                }
+                p.due = Some(now + POLL_IDLE);
+            } else if timed_out && method == Method::Interrupt {
+                // nothing to report: an idle mouse
+                p.due = Some(now + POLL_MOUSE_IDLE);
+            } else {
+                p.errors += 1;
+                s.last_error.store(status, Ordering::Relaxed);
+                if status & USB_ERR_STALL != 0 {
+                    // CLEAR_FEATURE(ENDPOINT_HALT) (a stalled GET_REPORT clears by itself)
+                    if method == Method::Interrupt {
+                        efi::at_tpl(efi::TPL_CALLBACK, || control(io, 0x02, 0x01, 0, s.endpoint.load(Ordering::Relaxed) as u16, &mut []));
+                    }
+                }
+                if p.errors == 3 {
+                    p.method = if method == Method::GetReport { Method::Interrupt } else { Method::GetReport };
+                    eprintln!("usb: device {i}: polling by {} failed ({r:#x}, USB status {status:#x}); trying {}", name(method), name(p.method));
+                } else if p.errors == 50 {
+                    eprintln!("usb: device {i}: still failing ({r:#x}, USB status {status:#x}); polled once a second");
+                }
+                p.due = Some(now + if p.errors >= 50 { Duration::from_secs(1) } else { POLL_IDLE });
+            }
+        }
+        crate::checkpoints::cp(0x0611);
+    }
+
+    /// The management, at most every 20 ms.
+    fn manage(&mut self) {
+        let now = mesa::clock::Instant::now();
+        let Some(last) = self.managed else {
+            self.managed = Some(now);
+            return;
+        };
+        let ticks = (now.duration_since(last).as_millis() / 20) as u32;
+        if ticks == 0 {
+            return;
+        }
+        self.managed = Some(last + std::time::Duration::from_millis(20 * ticks as u64));
+        let t = TICKS.fetch_add(ticks, Ordering::Relaxed).wrapping_add(ticks);
+        crate::checkpoints::cp(0x0600);
+        efi::at_tpl(efi::TPL_CALLBACK, || manage(t));
+        crate::checkpoints::cp(0x0601);
+    }
+
+    /// Keyboard lights (applied by the management).
     pub fn set_leds(&mut self, scroll: bool, num: bool, caps: bool) {
         LEDS.store(0x80 | num as u8 | (caps as u8) << 1 | (scroll as u8) << 2, Ordering::Release);
     }
@@ -733,6 +900,26 @@ impl Usb {
     /// Give the devices back to the firmware's drivers.
     pub fn close(&mut self) {
         shutdown();
+    }
+}
+
+/// `uefi.usb = "auto"`: polling on Insyde firmware, asynchronous transfers elsewhere. Insyde's
+/// USB stack runs asynchronous transfers in SMM: each report raises an SMI, and the SMM copy
+/// of its xHCI driver calls the transfer's callback from there. It translates the callbacks
+/// of the firmware's own drivers to their SMM copies, but a program's callback keeps its
+/// address outside SMRAM, which SMM may not execute: every processor stays in SMM, and the
+/// machine freezes at the first key press (an HP laptop, BIOS F.65, disassembled).
+pub fn auto_mode() -> UsbMode {
+    // GVWIN_USB=poll / async (UEFI shell variable): either way regardless (for testing)
+    match std::env::var("GVWIN_USB").as_deref() {
+        Ok("poll") => return UsbMode::Poll,
+        Ok("async") => return UsbMode::Async,
+        _ => {}
+    }
+    if efi::firmware_vendor().to_ascii_lowercase().contains("insyde") {
+        UsbMode::Poll
+    } else {
+        UsbMode::Async
     }
 }
 

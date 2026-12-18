@@ -16,6 +16,19 @@ impl Gop {
     /// The console's graphics output (the screen the firmware shows its console on), else the
     /// first one there is.
     pub fn open() -> Option<Gop> {
+        // GVWIN_GOP=bltonly (UEFI shell variable, for testing): an output without a frame
+        // buffer, such as the console splitter some firmwares give as the console's
+        if std::env::var("GVWIN_GOP").is_ok_and(|v| v == "bltonly") {
+            for h in efi::handles(&efi::GRAPHICS_OUTPUT_GUID) {
+                if let Some(g) = efi::protocol::<GraphicsOutput>(h, &efi::GRAPHICS_OUTPUT_GUID) {
+                    // SAFETY: the driver's mode structure.
+                    if unsafe { (*(*g.as_ptr()).mode).frame_buffer_base == 0 } {
+                        eprintln!("gop: GVWIN_GOP=bltonly");
+                        return Some(Gop { gop: g.as_ptr() });
+                    }
+                }
+            }
+        }
         // SAFETY: the system table's console output handle.
         let h = unsafe { (*efi::system_table()).console_out_handle };
         let gop = efi::protocol::<GraphicsOutput>(h, &efi::GRAPHICS_OUTPUT_GUID)
@@ -108,6 +121,10 @@ impl Gop {
                 h,
                 stride * 4,
             );
+        }
+        // the freeze diagnostics' corner, if this wrote over it
+        if dy < 16 && dx < 192 {
+            crate::checkpoints::redraw();
         }
     }
 

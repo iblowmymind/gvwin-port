@@ -103,7 +103,12 @@ so devices are driven directly where possible:
   a UEFI driver of its own for them and binds it in place of the firmware's USB keyboard /
   mouse drivers, reading the interrupt endpoints through the USB I/O protocol (devices plugged
   in later are taken too, mice included, which firmware such as OVMF connects no driver to
-  on its own; unplugging is handled);
+  on its own; unplugging is handled). Reports arrive by asynchronous interrupt transfers, or,
+  on Insyde firmware (`[uefi] usb = "auto"`, the default), are polled from the main loop:
+  keyboards by GET_REPORT about every 10 ms, mice by synchronous interrupt transfers. Insyde
+  runs asynchronous transfers in SMM and calls their callbacks from there; a callback of a
+  program (rather than of the firmware's own drivers) freezes the machine at the first key
+  press. `usb = "async"` or `"poll"` chooses either way on any firmware;
 * the PS/2 controller (i8042) when the firmware describes a PS/2 keyboard or mouse (QEMU,
   older PCs, many laptops' built-in keyboards): polled, scan code set 1;
 * otherwise the firmware's console: keys are pressed and released at once (Shift, Ctrl, Alt
@@ -217,14 +222,17 @@ and CUPS for the IPP cases (`--list` shows the cases, `--only` picks some).
 `[uefi] checkpoints = true` draws, in the screen's top-left corner: the main loop's
 checkpoint code, the USB driver's (`0c00` idle; `0c01` Start, `0c02` Stop, `0c03` recovering a
 failed transfer, `0c04` resubmitting it, `0c05` setting the keyboard lights), the number of USB
-reports received, a green square that blinks while the firmware's timer runs, and a red
+report callbacks received (asynchronous mode), a green square that blinks while the firmware's timer runs, and a red
 square when the main loop has not come round for two seconds. On a frozen screen: red and
 still blinking means the program is stuck in the section the first code names; no longer
 blinking means the processor is stuck inside the firmware (or SMM) with interrupts off, or
-crashed. `usb = "off"` and `ps2 = "off"` take each kind of device out of the picture. The
-timer and the USB driver draw straight into the frame buffer, never through the graphics
-driver (which they may have interrupted); on a display without a linear frame buffer
-(virtio-gpu) only the main loop's code is shown.
+crashed. While starting, the code is the stage reached (`0001` graphics … `0009` input
+open), and the log is written at each stage. `usb = "off"` and `ps2 = "off"` take each kind
+of device out of the picture. The timer and the USB driver draw straight into the frame
+buffer of every graphics output that has one (the console's own may be the firmware's
+splitter, which has none), never through the graphics driver (which they may have
+interrupted); with no frame buffer at all (virtio-gpu) only the main loop's code is shown.
+The log's first line names the commit the program was built from.
 
 `BOOTX64.EFI --selftest` (from the UEFI shell) checks document conversion (the Word-for-Word
 filters in the 16-bit Windows machine), LaserJet printing to PDF and the help viewer on the
