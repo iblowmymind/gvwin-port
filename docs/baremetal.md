@@ -104,11 +104,21 @@ so devices are driven directly where possible:
   mouse drivers, reading the interrupt endpoints through the USB I/O protocol (devices plugged
   in later are taken too, mice included, which firmware such as OVMF connects no driver to
   on its own; unplugging is handled). Reports arrive by asynchronous interrupt transfers, or,
-  on Insyde firmware (`[uefi] usb = "auto"`, the default), are polled from the main loop:
-  keyboards by GET_REPORT about every 10 ms, mice by synchronous interrupt transfers. Insyde
-  runs asynchronous transfers in SMM and calls their callbacks from there; a callback of a
-  program (rather than of the firmware's own drivers) freezes the machine at the first key
-  press. `usb = "async"` or `"poll"` chooses either way on any firmware;
+  on Insyde firmware (`[uefi] usb = "auto"`, the default), are polled from the main loop by
+  synchronous interrupt transfers. Insyde runs asynchronous transfers in SMM and calls their
+  callbacks from there; a callback of a program (rather than of the firmware's own drivers)
+  freezes the machine at the first key press. `usb = "async"` or `"poll"` chooses either way
+  on any firmware. A polled read blocks until the device answers or its polling interval has
+  passed, so the program reads each device as often as its use calls for (a moving mouse and
+  a keyboard being typed on in every pass of the main loop, idle devices about sixty times a
+  second, devices never touched a few times a second) and leaves the bus alone for about half
+  of the time. It also asks the devices to repeat their report every 8 ms (HID SET_IDLE):
+  one that does always has a report ready, which makes its reads short and keeps a report
+  from arriving just as a read gives up (the firmware then drops it); `usb =
+  "poll-on-change"` polls without that request. GVWIN.LOG says how polling went: a line per
+  device after ten seconds, then every minute and at the end (polls, reports, repeats, idle
+  reads, errors, how long a read took, the longest pause between reads), each failed read
+  at first, and every report rescued from a read that had given up;
 * the PS/2 controller (i8042) when the firmware describes a PS/2 keyboard or mouse (QEMU,
   older PCs, many laptops' built-in keyboards): polled, scan code set 1;
 * otherwise the firmware's console: keys are pressed and released at once (Shift, Ctrl, Alt
@@ -212,12 +222,18 @@ minute), then gives the interface back to the firmware (without an address: the 
 only).
 
 `scripts/uefi-matrix.py` runs these in QEMU across many machines: USB host controllers
-(xHCI, EHCI, UHCI, OHCI), hubs, several keyboards and mice, hot-plugging, event floods,
+(xHCI, EHCI, UHCI, OHCI), asynchronous and polled, hubs, several keyboards and mice,
+hot-plugging, event floods, held keys and rollover, a mouse moved while keys are typed,
 processors, memory sizes and display adapters; network cards, a link going down, a hub that
 drops the connection; first boot from complete, truncated and damaged archives; printing to
 a CUPS server of its own (a raw and a filtering queue) and to a JetDirect port (also a slow
 one and one that hangs up). It needs QEMU, OVMF, the iPXE EFI ROMs, mtools and dosfstools,
 and CUPS for the IPP cases (`--list` shows the cases, `--only` picks some).
+
+The UEFI shell variables `GVWIN_USB` (`async`, `poll`, `poll-on-change`: that way whatever
+the firmware and the configuration) and `GVWIN_USBTRACE` (any value: every polled read in the
+log, with its time, result and bytes) are for testing: `set GVWIN_USBTRACE 1` before
+`BOOTX64.EFI --inputtest`.
 
 `[uefi] checkpoints = true` draws, in the screen's top-left corner: the main loop's
 checkpoint code, the USB driver's (`0c00` idle; `0c01` Start, `0c02` Stop, `0c03` recovering a

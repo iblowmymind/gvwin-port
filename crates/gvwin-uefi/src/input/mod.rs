@@ -6,6 +6,7 @@
 //!   laptops whose internal keyboard is behind an embedded controller);
 //! * the firmware's console input and pointers (`firmware`) for anything else.
 pub mod decode;
+pub mod polling;
 #[cfg(target_os = "uefi")]
 pub mod firmware;
 #[cfg(target_os = "uefi")]

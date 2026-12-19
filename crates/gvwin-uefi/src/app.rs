@@ -224,6 +224,7 @@ impl Settings {
                 ConfigUsbMode::Off => UsbMode::Off,
                 ConfigUsbMode::Async => UsbMode::Async,
                 ConfigUsbMode::Poll => UsbMode::Poll,
+                ConfigUsbMode::PollOnChange => UsbMode::PollOnChange,
                 ConfigUsbMode::Auto => crate::input::usb::auto_mode(),
             },
             force_ps2: u.ps2 == Ps2::Force,
@@ -933,6 +934,7 @@ impl Ui {
         let mut last_frame = Instant::now();
         let mut last_flush = Instant::now();
         let mut last_log = Instant::now();
+        let mut last_input = Instant::now();
         let mut flushed_writes = 0u64;
         let mut last_writes = (0u64, Instant::now());
         let mut last_cursor: Option<(Cursor, i32, i32)> = None;
@@ -948,6 +950,9 @@ impl Ui {
             crate::checkpoints::cp(0x0300);
             events.clear();
             inputs.poll(&mut events);
+            if !events.is_empty() {
+                last_input = Instant::now();
+            }
             for (ei, &e) in events.iter().enumerate() {
                 crate::checkpoints::cp(0x0900 + ei.min(0xff) as u16);
                 match self.event(m, e, inputs) {
@@ -1076,20 +1081,24 @@ impl Ui {
                 last_cursor = Some(cursor);
             }
             // the disk to the medium a moment after GlobalView stops writing (the firmware's
-            // FAT driver keeps written data in its cache until then)
+            // FAT driver keeps written data in its cache until then). Writing to the medium
+            // stops everything for a while (a tenth of a second for a line of the log on a
+            // USB stick), so both this and the log wait for a pause in the input, within
+            // limits: the pointer does not stop in the middle of a movement
+            let quiet = last_input.elapsed() > Duration::from_millis(300);
             let w = agents(m).disk.writes;
             if w != last_writes.0 {
                 last_writes = (w, Instant::now());
             }
             if w != flushed_writes
-                && (last_writes.1.elapsed() > Duration::from_secs(1)
+                && ((last_writes.1.elapsed() > Duration::from_secs(1) && (quiet || last_writes.1.elapsed() > Duration::from_secs(4)))
                     || last_flush.elapsed() > Duration::from_secs(10))
             {
                 agents(m).disk.flush();
                 flushed_writes = w;
                 last_flush = Instant::now();
             }
-            if last_log.elapsed() > Duration::from_secs(2) {
+            if last_log.elapsed() > Duration::from_secs(2) && (quiet || last_log.elapsed() > Duration::from_secs(10)) {
                 last_log = Instant::now();
                 save_log();
             }

@@ -315,6 +315,10 @@ pub enum UsbMode {
     Async,
     /// polled from the main loop (firmware that runs asynchronous transfers in SMM)
     Poll,
+    /// polled, without asking the devices to repeat their reports at a short interval (for a
+    /// device that does not take that well)
+    #[serde(rename = "poll-on-change")]
+    PollOnChange,
     /// do not take over USB input devices (diagnostic)
     Off,
 }
@@ -604,6 +608,7 @@ pub fn render(s: &Settings) -> String {
         UsbMode::Auto => "auto",
         UsbMode::Async => "async",
         UsbMode::Poll => "poll",
+        UsbMode::PollOnChange => "poll-on-change",
         UsbMode::Off => "off",
     };
     o.entry(&format!("usb = {}", q(usb)), "\"auto\", \"off\" (leave USB keyboards and mice to the firmware)");

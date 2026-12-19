@@ -21,10 +21,15 @@
 //!   service (not even RaiseTPL: some firmwares call it with interrupts off); the main loop
 //!   drains the ring.
 //! * Or the devices are polled (`UsbMode::Poll`, what "auto" picks on Insyde firmware): the
-//!   main loop reads keyboards by GET_REPORT and mice by synchronous interrupt transfers, at
-//!   TPL_CALLBACK like the rest. Insyde runs asynchronous transfers in SMM and calls their
-//!   callbacks from there; a callback outside the firmware's own drivers freezes the machine
-//!   (see `auto_mode`).
+//!   main loop reads every device by synchronous interrupt transfers, at TPL_CALLBACK like the
+//!   rest, on the schedule of `polling` (a blocking read of an idle device costs its whole
+//!   polling interval). Insyde runs asynchronous transfers in SMM and calls their callbacks
+//!   from there; a callback outside the firmware's own drivers freezes the machine (see
+//!   `auto_mode`). Keyboards are not read by HID GET_REPORT, cheap as it would be: plenty of
+//!   keyboards answer it with a stall or with an empty report whatever is held down. Polled
+//!   devices are asked to repeat their reports every few milliseconds (SET_IDLE), so that a
+//!   read finds one ready instead of waiting for the end of its time; and a report that
+//!   arrives just as a read gives up is taken from the buffer (see `poll_devices`).
 //! * A failed transfer is recovered as edk2's USB keyboard driver does it: cancelled, the
 //!   endpoint's halt cleared, resubmitted a second later; after a few attempts the device is
 //!   left alone instead of being retried for ever.
@@ -33,6 +38,7 @@
 //!   and out-of-memory paths run it before the image is unloaded. (A firmware calling into an
 //!   unloaded image hangs the machine on the next key press.)
 use super::decode::{HidKeyboard, HidMouse};
+use super::polling::{self, Note, Outcome, Schedule, USB_ERR_STALL};
 use super::Event;
 use crate::efi::{
     self, DriverBinding, Handle, Status, UsbDeviceRequest, UsbEndpointDescriptor,
@@ -42,21 +48,9 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU8, AtomicUsize, Ordering};
-use std::time::Duration;
-
-/// EFI_USB_ERR_STALL / EFI_USB_ERR_TIMEOUT in a transfer's USB status.
-const USB_ERR_STALL: u32 = 0x02;
-const USB_ERR_TIMEOUT: u32 = 0x40;
-
-fn name(m: Method) -> &'static str {
-    match m {
-        Method::GetReport => "GET_REPORT",
-        Method::Interrupt => "interrupt transfers",
-    }
-}
 
 /// Devices driven at once.
-const MAX: usize = 16;
+const MAX: usize = polling::MAX;
 /// Reports buffered between main-loop passes.
 const RING: usize = 256;
 /// The largest transfer (the endpoint's packet size, as the firmware's drivers use, up to this).
@@ -104,6 +98,11 @@ struct Slot {
     leds: AtomicU8,
     /// reports received (for the log and the checkpoints display)
     reports: AtomicU32,
+    /// the device took the idle rate asked of it (polling)
+    repeats: AtomicBool,
+    /// the lights request failed: the firmware's status (its low bits) and the USB status,
+    /// with bit 31 set (for the log)
+    leds_error: AtomicU32,
 }
 
 impl Slot {
@@ -125,6 +124,8 @@ impl Slot {
             last_error: AtomicU32::new(0),
             leds: AtomicU8::new(0x80),
             reports: AtomicU32::new(0),
+            leds_error: AtomicU32::new(0),
+            repeats: AtomicBool::new(false),
         }
     }
 }
@@ -164,6 +165,10 @@ static ACCEPT: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Reports are read by polling from the main loop, not by interrupt transfers.
 static POLLED: AtomicBool = AtomicBool::new(false);
+/// The idle rate asked of polled devices, in the HID request's units of 4 ms (0: none).
+static IDLE_RATE: AtomicU8 = AtomicU8::new(0);
+/// The idle rate for polled devices: a report every 8 ms, changed or not (see `polling`).
+const POLLED_IDLE_RATE: u8 = 2;
 static TICKS: AtomicU32 = AtomicU32::new(0);
 /// The keyboard lights the main loop wants (bit 7: set at all).
 static LEDS: AtomicU8 = AtomicU8::new(0);
@@ -233,6 +238,11 @@ fn push_report(index: usize, generation: u32, data: *const u8, n: usize) {
 }
 
 fn control(io: *mut UsbIo, request_type: u8, request: u8, value: u16, index: u16, data: &mut [u8]) -> bool {
+    !efi::is_error(control_status(io, request_type, request, value, index, data).0)
+}
+
+/// A control transfer: the firmware's status and the USB status.
+fn control_status(io: *mut UsbIo, request_type: u8, request: u8, value: u16, index: u16, data: &mut [u8]) -> (Status, u32) {
     let mut req = UsbDeviceRequest {
         request_type,
         request,
@@ -250,7 +260,21 @@ fn control(io: *mut UsbIo, request_type: u8, request: u8, value: u16, index: u16
     let mut status = 0u32;
     // SAFETY: a request to our own interface or endpoint; data outlives the synchronous call.
     let s = unsafe { ((*io).control_transfer)(io, &mut req, dir, 100, ptr, data.len(), &mut status) };
-    !efi::is_error(s)
+    (s, status)
+}
+
+/// SET_PROTOCOL (boot) and SET_IDLE, as the firmware's drivers do; a device that refuses
+/// either still works. `rate` is the idle rate in units of 4 ms: 0, reports on change only,
+/// for devices read by asynchronous transfers; polled devices are asked to repeat their report
+/// at a short interval instead (it keeps their reads from running into the end of the wait).
+/// Returns whether the device took a rate other than 0; one that refuses is set to 0.
+fn set_up(io: *mut UsbIo, iface: u8, rate: u8) -> bool {
+    control(io, 0x21, 0x0b, 0, iface as u16, &mut []);
+    let repeats = rate != 0 && control(io, 0x21, 0x0a, (rate as u16) << 8, iface as u16, &mut []);
+    if !repeats {
+        control(io, 0x21, 0x0a, 0, iface as u16, &mut []);
+    }
+    repeats
 }
 
 /// A HID boot keyboard (true) or mouse (false) interface: (keyboard, interface, endpoint,
@@ -391,10 +415,13 @@ fn start_inner(controller: Handle) -> Status {
     s.last_error.store(0, Ordering::Relaxed);
     s.leds.store(0x80, Ordering::Relaxed);
     s.reports.store(0, Ordering::Relaxed);
-    // SET_PROTOCOL (boot), SET_IDLE (report only on change), as the firmware's drivers do; a
-    // device that refuses either still works
-    control(io, 0x21, 0x0b, 0, iface as u16, &mut []);
-    control(io, 0x21, 0x0a, 0, iface as u16, &mut []);
+    s.repeats.store(false, Ordering::Relaxed);
+    // polled devices are set up by the main loop before it first reads them (`set_up`): Start
+    // may be running inside the firmware's hot-plug timer, where this driver makes no
+    // transfers of its own
+    if !POLLED.load(Ordering::Acquire) {
+        set_up(io, iface, 0);
+    }
     // polled devices get no interrupt transfer: the main loop reads them
     if !POLLED.load(Ordering::Acquire) && !transfer(index, true) {
         s.io.store(null_mut(), Ordering::Relaxed);
@@ -489,7 +516,11 @@ fn manage(now: u32) {
             crate::checkpoints::cp_usb(0x0c05);
             // SET_REPORT, output report 0: Num, Caps, Scroll Lock
             let io = s.io.load(Ordering::Relaxed);
-            control(io, 0x21, 0x09, 0x0200, s.interface.load(Ordering::Relaxed) as u16, &mut [want & 7]);
+            // (the request of edk2's keyboard driver, byte for byte)
+            let (r, status) = control_status(io, 0x21, 0x09, 0x0200, s.interface.load(Ordering::Relaxed) as u16, &mut [want & 7]);
+            if efi::is_error(r) {
+                s.leds_error.store(1 << 31 | (r as u32 & 0xff) << 16 | (status & 0xffff), Ordering::Release);
+            }
             crate::checkpoints::cp_usb(0x0c00);
         }
     }
@@ -503,6 +534,17 @@ pub fn shutdown() {
         return;
     }
     ACCEPT.store(false, Ordering::Release);
+    // devices that were asked to repeat their reports: back to reporting on change, as the
+    // firmware's drivers expect them (here, not in Stop, which the firmware also calls for a
+    // device that has been pulled)
+    efi::at_tpl(efi::TPL_CALLBACK, || {
+        for s in &SLOTS {
+            let io = s.io.load(Ordering::Relaxed);
+            if s.state.load(Ordering::Acquire) == ACTIVE && !io.is_null() && s.repeats.swap(false, Ordering::AcqRel) {
+                control(io, 0x21, 0x0a, 0, s.interface.load(Ordering::Relaxed) as u16, &mut []);
+            }
+        }
+    });
     // the devices to Stop (it cancels the transfers); then whatever is still running, by hand
     for s in &SLOTS {
         if matches!(s.state.load(Ordering::Acquire), STARTING | ACTIVE) {
@@ -539,6 +581,8 @@ pub enum UsbMode {
     /// drive them directly, polled from the main loop (firmwares that run asynchronous
     /// transfers' callbacks in SMM, Insyde's: a callback outside the firmware freezes them)
     Poll,
+    /// polled, the devices left to report on change only (not asked to repeat their reports)
+    PollOnChange,
     /// leave them to the firmware (diagnostic)
     Off,
 }
@@ -555,6 +599,7 @@ struct Decoder {
     /// what was last logged: reports seen, recoveries
     logged_reports: bool,
     logged_recoveries: u32,
+    logged_leds: bool,
 }
 
 pub struct Usb {
@@ -567,32 +612,28 @@ pub struct Usb {
     rescan: Option<mesa::clock::Instant>,
     /// when the management last ran (it counts 20 ms ticks)
     managed: Option<mesa::clock::Instant>,
-    /// polling: each slot's reading method and when it is next due
-    polls: [Poll; MAX],
+    /// polling: who is read when, and the statistics for the log
+    schedule: Schedule,
+    /// each slot's generation as the schedule knows it (0: not in it)
+    scheduled: [u32; MAX],
+    /// the clock's origin for the schedule's times
+    epoch: mesa::clock::Instant,
+    /// failures logged in detail so far (the summaries count the rest)
+    error_lines: u32,
+    /// GVWIN_USBTRACE (UEFI shell variable): every poll's result in the log
+    trace: bool,
+    /// timeouts that left the buffer as it was, and reports found in it after a timeout
+    untouched: u32,
+    late: u32,
 }
 
-/// How a polled device is read.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Method {
-    /// HID GET_REPORT on the control pipe: the current state (keyboards)
-    GetReport,
-    /// a synchronous interrupt transfer: the next report, waiting up to the device's interval
-    /// (mice: their reports carry motion)
-    Interrupt,
-}
+/// What the buffer of a polled transfer is filled with beforehand, and how many timeouts must
+/// have left it alone before bytes in it after a timeout are taken for a report.
+const UNTOUCHED: u8 = 0xa5;
+const UNTOUCHED_TIMEOUTS: u32 = 20;
 
-#[derive(Clone, Copy)]
-struct Poll {
-    generation: u32,
-    method: Method,
-    due: Option<mesa::clock::Instant>,
-    /// failures in a row (the other method is tried after a few)
-    errors: u32,
-}
-
-const POLL_IDLE: Duration = Duration::from_millis(10);
-/// A mouse whose last poll timed out waits this long (the wait costs the main loop time).
-const POLL_MOUSE_IDLE: Duration = Duration::from_millis(25);
+/// Failures logged one by one before only the summaries mention them.
+const ERROR_LINES: u32 = 40;
 
 impl Usb {
     pub fn empty() -> Usb {
@@ -604,7 +645,13 @@ impl Usb {
             offered: Vec::new(),
             rescan: None,
             managed: None,
-            polls: [Poll { generation: 0, method: Method::GetReport, due: None, errors: 0 }; MAX],
+            schedule: Schedule::new(),
+            scheduled: [0; MAX],
+            epoch: mesa::clock::Instant::now(),
+            error_lines: 0,
+            trace: std::env::var("GVWIN_USBTRACE").is_ok(),
+            untouched: 0,
+            late: 0,
         }
     }
 
@@ -616,8 +663,17 @@ impl Usb {
             return usb;
         }
         crate::checkpoints::cp(0x0b00);
-        POLLED.store(mode == UsbMode::Poll, Ordering::Release);
-        eprintln!("usb: reports {}", if mode == UsbMode::Poll { "polled from the main loop" } else { "by asynchronous interrupt transfers" });
+        let polled = mode != UsbMode::Async;
+        POLLED.store(polled, Ordering::Release);
+        IDLE_RATE.store(if mode == UsbMode::Poll { POLLED_IDLE_RATE } else { 0 }, Ordering::Release);
+        eprintln!(
+            "usb: reports {}",
+            match mode {
+                UsbMode::Poll => "polled from the main loop",
+                UsbMode::PollOnChange => "polled from the main loop, the devices reporting on change only",
+                _ => "by asynchronous interrupt transfers",
+            }
+        );
         // SAFETY: the binding is a static with this image's handle.
         unsafe {
             let b = binding();
@@ -654,7 +710,7 @@ impl Usb {
         }
         usb.offered = efi::handles(&efi::USB_IO_GUID);
         usb.rescan = Some(mesa::clock::Instant::now() + RESCAN);
-        usb.update();
+        usb.adopt();
         crate::checkpoints::cp(0x0b01);
         usb
     }
@@ -687,42 +743,52 @@ impl Usb {
         self.offered = now;
     }
 
-    /// New and removed devices.
-    fn update(&mut self) {
+    /// Devices taken since the last look get their decoders.
+    fn adopt(&mut self) {
         for (i, s) in SLOTS.iter().enumerate() {
-            match s.state.load(Ordering::Acquire) {
-                ACTIVE => {
-                    let g = s.generation.load(Ordering::Acquire);
-                    if self.decoders[i].as_ref().is_some_and(|d| d.generation == g) {
-                        continue;
-                    }
-                    let keyboard = s.keyboard.load(Ordering::Relaxed);
-                    eprintln!("usb: device {i}: {}", if keyboard { "keyboard" } else { "mouse" });
-                    if keyboard {
-                        self.keyboards = true;
-                    } else {
-                        self.mice = true;
-                    }
-                    self.decoders[i] = Some(Decoder {
-                        generation: g,
-                        kind: if keyboard {
-                            Kind::Keyboard(HidKeyboard::default())
-                        } else {
-                            Kind::Mouse(HidMouse::default())
-                        },
-                        logged_reports: false,
-                        logged_recoveries: 0,
-                    });
-                }
-                GONE => {
-                    if self.decoders[i].is_some() {
-                        eprintln!("usb: device {i} removed");
-                    }
-                    self.decoders[i] = None;
-                    s.state.store(FREE, Ordering::Release);
-                }
-                _ => {}
+            if s.state.load(Ordering::Acquire) != ACTIVE {
+                continue;
             }
+            let g = s.generation.load(Ordering::Acquire);
+            if self.decoders[i].as_ref().is_some_and(|d| d.generation == g) {
+                continue;
+            }
+            let keyboard = s.keyboard.load(Ordering::Relaxed);
+            eprintln!("usb: device {i}: {}", if keyboard { "keyboard" } else { "mouse" });
+            if keyboard {
+                self.keyboards = true;
+            } else {
+                self.mice = true;
+            }
+            self.decoders[i] = Some(Decoder {
+                generation: g,
+                kind: if keyboard {
+                    Kind::Keyboard(HidKeyboard::default())
+                } else {
+                    Kind::Mouse(HidMouse::default())
+                },
+                logged_reports: false,
+                logged_recoveries: 0,
+                logged_leds: false,
+            });
+        }
+    }
+
+    /// Devices gone: what they held is released, and their slots are free again.
+    fn reap(&mut self, out: &mut Vec<Event>) {
+        for (i, s) in SLOTS.iter().enumerate() {
+            if s.state.load(Ordering::Acquire) != GONE {
+                continue;
+            }
+            if let Some(d) = self.decoders[i].as_mut() {
+                match &mut d.kind {
+                    Kind::Keyboard(k) => k.release(out),
+                    Kind::Mouse(m) => m.release(out),
+                }
+                eprintln!("usb: device {i} removed");
+            }
+            self.decoders[i] = None;
+            s.state.store(FREE, Ordering::Release);
         }
     }
 
@@ -736,7 +802,11 @@ impl Usb {
 
     pub fn poll(&mut self, out: &mut Vec<Event>) {
         crate::checkpoints::cp(0x0400);
-        // reports first: those of a device that has just gone still count
+        // new devices first, so that their first reports find a decoder; then the polled
+        // devices are read, and what they report goes through the ring in this same pass
+        self.adopt();
+        self.poll_devices();
+        // the reports: those of a device that has just gone still count
         loop {
             let tail = REPORTS.tail.load(Ordering::Relaxed);
             if tail == REPORTS.head.load(Ordering::Acquire) || !REPORTS.ready[tail % RING].load(Ordering::Acquire) {
@@ -754,28 +824,18 @@ impl Usb {
             let r = &data[..n as usize];
             if !d.logged_reports {
                 d.logged_reports = true;
-                eprintln!("usb: device {i}: first report, {n} bytes");
+                // the bytes too: a device that does not speak the boot protocol after all
+                // shows here
+                eprintln!("usb: device {i}: first report, {n} bytes: {:02x?}", &r[..r.len().min(12)]);
             }
             match &mut d.kind {
                 Kind::Keyboard(k) => k.report(r, out),
                 Kind::Mouse(m) => m.report(r, out),
             }
         }
-        // devices gone: release what they held
-        for (i, s) in SLOTS.iter().enumerate() {
-            if s.state.load(Ordering::Acquire) == GONE {
-                if let Some(d) = self.decoders[i].as_mut() {
-                    match &mut d.kind {
-                        Kind::Keyboard(k) => k.release(out),
-                        Kind::Mouse(m) => m.release(out),
-                    }
-                }
-            }
-        }
-        self.update();
+        self.reap(out);
         self.rescan();
         self.manage();
-        self.poll_devices();
         // the log: recoveries, give-ups, overflows
         for (i, s) in SLOTS.iter().enumerate() {
             let Some(d) = self.decoders[i].as_mut() else { continue };
@@ -789,6 +849,13 @@ impl Usb {
                     eprintln!("usb: device {i}: transfer error {e:#x}; recovering ({r})");
                 }
             }
+            let e = s.leds_error.swap(0, Ordering::AcqRel);
+            if e != 0 && !d.logged_leds {
+                // once: QEMU's keyboard, for one, takes the request and sets its lights, but
+                // acknowledges no data, which edk2's xHCI driver calls a device error
+                d.logged_leds = true;
+                eprintln!("usb: device {i}: the keyboard lights request came back with an error (status {:#x}, USB status {:#x})", e >> 16 & 0xff, e & 0xffff);
+            }
         }
         let o = OVERFLOWS.load(Ordering::Relaxed);
         if o != self.overflows {
@@ -798,78 +865,161 @@ impl Usb {
         crate::checkpoints::cp(0x0500);
     }
 
-    /// Polling (`UsbMode::Poll`): each device read from the main loop at TPL_CALLBACK (as
-    /// Start runs, so the USB bus driver cannot remove it in the middle), keyboards about
-    /// every 10 ms by GET_REPORT, mice by a synchronous interrupt transfer that waits for
-    /// their next report. A device that keeps failing one way is tried the other way.
+    /// Microseconds since the driver was opened (the schedule's clock).
+    fn now(&self) -> u64 {
+        mesa::clock::Instant::now().duration_since(self.epoch).as_micros() as u64
+    }
+
+    /// Polling (`UsbMode::Poll`, `PollOnChange`): the devices the schedule names are read by synchronous
+    /// interrupt transfers from the main loop, at TPL_CALLBACK (as Start runs, so the USB bus
+    /// driver cannot remove a device in the middle). A transfer waits for the device's next
+    /// report for as long as its polling interval: an idle device is not an error. A device
+    /// that fails has its endpoint's halt cleared and is read less often, for as long as it
+    /// is there; there is no other way to read it to fall back to.
     fn poll_devices(&mut self) {
         if !POLLED.load(Ordering::Acquire) {
             return;
         }
-        let now = mesa::clock::Instant::now();
         crate::checkpoints::cp(0x0610);
+        let now = self.now();
+        // the schedule follows the slots
         for (i, s) in SLOTS.iter().enumerate() {
-            if s.state.load(Ordering::Acquire) != ACTIVE {
-                continue;
-            }
-            let generation = s.generation.load(Ordering::Acquire);
-            let keyboard = s.keyboard.load(Ordering::Relaxed);
-            let p = &mut self.polls[i];
-            if p.generation != generation {
-                *p = Poll { generation, method: if keyboard { Method::GetReport } else { Method::Interrupt }, due: None, errors: 0 };
-            }
-            if p.due.is_some_and(|d| now < d) {
-                continue;
-            }
-            let io = s.io.load(Ordering::Relaxed);
-            let len = s.len.load(Ordering::Relaxed) as usize;
-            let mut buf = [0u8; REPORT];
-            let method = p.method;
-            let (r, n, status) = efi::at_tpl(efi::TPL_CALLBACK, || {
-                let mut status = 0u32;
-                if method == Method::GetReport {
-                    // GET_REPORT, input report 0
-                    let mut req = UsbDeviceRequest { request_type: 0xa1, request: 0x01, value: 0x0100, index: s.interface.load(Ordering::Relaxed) as u16, length: len as u16 };
-                    // SAFETY: a request to the slot's interface into a buffer of `len` bytes.
-                    let r = unsafe { ((*io).control_transfer)(io, &mut req, efi::USB_DATA_IN, 50, buf.as_mut_ptr().cast(), len, &mut status) };
-                    (r, len, status)
-                } else {
-                    let mut n = len;
-                    // the device's polling interval (in ms for these devices), and a little
-                    let wait = s.interval.load(Ordering::Relaxed).clamp(1, 32) as usize + 2;
-                    // SAFETY: a synchronous interrupt transfer on the slot's endpoint into `buf`.
-                    let r = unsafe { ((*io).sync_interrupt_transfer)(io, s.endpoint.load(Ordering::Relaxed), buf.as_mut_ptr().cast(), &mut n, wait, &mut status) };
-                    (r, n, status)
-                }
-            });
-            let timed_out = efi::is_error(r) && status & USB_ERR_TIMEOUT != 0;
-            let p = &mut self.polls[i];
-            if !efi::is_error(r) {
-                p.errors = 0;
-                if n > 0 {
-                    push_report(i, generation, buf.as_ptr(), n.min(REPORT));
-                }
-                p.due = Some(now + POLL_IDLE);
-            } else if timed_out && method == Method::Interrupt {
-                // nothing to report: an idle mouse
-                p.due = Some(now + POLL_MOUSE_IDLE);
-            } else {
-                p.errors += 1;
-                s.last_error.store(status, Ordering::Relaxed);
-                if status & USB_ERR_STALL != 0 {
-                    // CLEAR_FEATURE(ENDPOINT_HALT) (a stalled GET_REPORT clears by itself)
-                    if method == Method::Interrupt {
-                        efi::at_tpl(efi::TPL_CALLBACK, || control(io, 0x02, 0x01, 0, s.endpoint.load(Ordering::Relaxed) as u16, &mut []));
+            let g = if s.state.load(Ordering::Acquire) == ACTIVE { s.generation.load(Ordering::Acquire) } else { 0 };
+            if self.scheduled[i] != g {
+                if g != 0 {
+                    // a device taken since the last pass: set up here, in the main loop
+                    let rate = IDLE_RATE.load(Ordering::Acquire);
+                    let repeats = efi::at_tpl(efi::TPL_CALLBACK, || {
+                        let io = s.io.load(Ordering::Relaxed);
+                        if s.state.load(Ordering::Acquire) != ACTIVE || io.is_null() {
+                            return false;
+                        }
+                        let repeats = set_up(io, s.interface.load(Ordering::Relaxed), rate);
+                        s.repeats.store(repeats, Ordering::Relaxed);
+                        repeats
+                    });
+                    if rate != 0 {
+                        eprintln!(
+                            "usb: device {i}: {}",
+                            if repeats { "asked to repeat its reports, and takes that" } else { "asked to repeat its reports, but refuses: it reports on change only" }
+                        );
                     }
+                    self.schedule.add(i, s.keyboard.load(Ordering::Relaxed), s.interval.load(Ordering::Relaxed), self.now());
+                } else {
+                    self.schedule.remove(i);
                 }
-                if p.errors == 3 {
-                    p.method = if method == Method::GetReport { Method::Interrupt } else { Method::GetReport };
-                    eprintln!("usb: device {i}: polling by {} failed ({r:#x}, USB status {status:#x}); trying {}", name(method), name(p.method));
-                } else if p.errors == 50 {
-                    eprintln!("usb: device {i}: still failing ({r:#x}, USB status {status:#x}); polled once a second");
-                }
-                p.due = Some(now + if p.errors >= 50 { Duration::from_secs(1) } else { POLL_IDLE });
+                self.scheduled[i] = g;
             }
+        }
+        self.schedule.begin(now);
+        loop {
+            let start = self.now();
+            let Some(i) = self.schedule.pick(start) else { break };
+            let s = &SLOTS[i];
+            let wait = self.schedule.wait_ms(i);
+            // filled with a pattern: a report that arrives just as the wait ends is in the
+            // buffer although the firmware calls the transfer timed out (see below)
+            let mut buf = [UNTOUCHED; REPORT];
+            let read = efi::at_tpl(efi::TPL_CALLBACK, || {
+                // the firmware may have stopped the device since the look above
+                let io = s.io.load(Ordering::Relaxed);
+                if s.state.load(Ordering::Acquire) != ACTIVE || io.is_null() {
+                    return None;
+                }
+                let mut n = s.len.load(Ordering::Relaxed) as usize;
+                let mut status = 0u32;
+                // SAFETY: a synchronous interrupt transfer on the slot's endpoint into `buf`,
+                // which has room for `n` bytes.
+                let r = unsafe {
+                    ((*io).sync_interrupt_transfer)(io, s.endpoint.load(Ordering::Relaxed), buf.as_mut_ptr().cast(), &mut n, wait as usize, &mut status)
+                };
+                Some((r, n, status))
+            });
+            let Some((r, n, status)) = read else {
+                self.schedule.remove(i);
+                self.scheduled[i] = 0;
+                continue;
+            };
+            let end = self.now();
+            let took = end.saturating_sub(start);
+            let mut outcome = polling::classify(efi::is_error(r), r == efi::TIMEOUT, status, took, wait);
+            if outcome == Outcome::Report && n == 0 {
+                outcome = Outcome::Idle;
+            }
+            let mut n = n.min(REPORT);
+            if outcome == Outcome::Idle {
+                // The firmware gives up on the transfer when the wait ends, the device does
+                // not know: a report sent at that moment is acknowledged by the host
+                // controller and written to the buffer, and no later transfer brings it
+                // again (a key press or a click would be lost). Only edk2's xHCI driver
+                // looks again after stopping the endpoint. So the buffer is looked at: bytes
+                // in it are the report, once the firmware has shown, by many timeouts that
+                // left the buffer alone, that it does not write there otherwise.
+                let len = s.len.load(Ordering::Relaxed) as usize;
+                match buf[..len].iter().rposition(|&b| b != UNTOUCHED) {
+                    None => self.untouched = self.untouched.saturating_add(1),
+                    Some(last) if self.untouched >= UNTOUCHED_TIMEOUTS => {
+                        n = (last + 1).max(if s.keyboard.load(Ordering::Relaxed) { 8 } else { 3 }).min(len);
+                        outcome = Outcome::Report;
+                        self.late = self.late.wrapping_add(1);
+                        if self.late <= 10 || self.late % 100 == 0 {
+                            eprintln!("usb: device {i}: a report arrived as the wait ended; kept ({} so far)", self.late);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            if self.trace {
+                eprintln!("usb: trace: device {i} at {start} us: {outcome:?} in {took} us ({r:#x}, USB status {status:#x}) {:02x?}", &buf[..n.min(8)]);
+            }
+            if outcome == Outcome::Report {
+                s.reports.fetch_add(1, Ordering::Relaxed);
+                push_report(i, self.scheduled[i], buf.as_ptr(), n);
+            }
+            let note = self.schedule.done(i, start, end, outcome, &buf[..n]);
+            if note == Note::Failing(polling::ERRORS_SLOW) {
+                // nothing is known of a device that keeps failing: its keys and buttons are
+                // not left down meanwhile (all released: the same report for both kinds)
+                push_report(i, self.scheduled[i], [0u8; 8].as_ptr(), 8);
+            }
+            if outcome == Outcome::Error {
+                s.last_error.store(status, Ordering::Relaxed);
+                // CLEAR_FEATURE(ENDPOINT_HALT) after a stall, and when the failures go on
+                // (the host controller driver resets its side of a halted endpoint itself)
+                if status & USB_ERR_STALL != 0 || matches!(note, Note::Failing(n) if n > 1) {
+                    efi::at_tpl(efi::TPL_CALLBACK, || {
+                        let io = s.io.load(Ordering::Relaxed);
+                        if s.state.load(Ordering::Acquire) == ACTIVE && !io.is_null() {
+                            control(io, 0x02, 0x01, 0, s.endpoint.load(Ordering::Relaxed) as u16, &mut []);
+                        }
+                    });
+                }
+            }
+            if note != Note::None && self.error_lines < ERROR_LINES {
+                self.error_lines += 1;
+                match note {
+                    Note::Failing(count) => eprintln!(
+                        "usb: device {i}: poll failed after {}.{} ms ({r:#x}, USB status {status:#x}){}",
+                        took / 1000,
+                        took % 1000 / 100,
+                        match count {
+                            1 => "",
+                            polling::ERRORS_RARE => "; still failing, read once a second from now on",
+                            _ => "; failing, read ten times a second from now on",
+                        }
+                    ),
+                    Note::Recovered(count) => eprintln!("usb: device {i}: works again after {count} failed polls"),
+                    Note::None => {}
+                }
+                if self.error_lines == ERROR_LINES {
+                    eprintln!("usb: further failures are only counted (see the statistics)");
+                }
+            }
+        }
+        let now = self.now();
+        self.schedule.end(now);
+        for line in self.schedule.summary(now, false) {
+            eprintln!("{line}");
         }
         crate::checkpoints::cp(0x0611);
     }
@@ -899,6 +1049,11 @@ impl Usb {
 
     /// Give the devices back to the firmware's drivers.
     pub fn close(&mut self) {
+        // what polling came to, for the log
+        let now = self.now();
+        for line in self.schedule.summary(now, true) {
+            eprintln!("{line}");
+        }
         shutdown();
     }
 }
@@ -910,9 +1065,11 @@ impl Usb {
 /// address outside SMRAM, which SMM may not execute: every processor stays in SMM, and the
 /// machine freezes at the first key press (an HP laptop, BIOS F.65, disassembled).
 pub fn auto_mode() -> UsbMode {
-    // GVWIN_USB=poll / async (UEFI shell variable): either way regardless (for testing)
+    // GVWIN_USB=poll / poll-on-change / async (UEFI shell variable): that way regardless (for
+    // testing)
     match std::env::var("GVWIN_USB").as_deref() {
         Ok("poll") => return UsbMode::Poll,
+        Ok("poll-on-change") => return UsbMode::PollOnChange,
         Ok("async") => return UsbMode::Async,
         _ => {}
     }

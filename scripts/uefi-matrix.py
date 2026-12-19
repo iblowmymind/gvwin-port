@@ -470,16 +470,45 @@ for hc, (dev, bus) in USB_HC.items():
             run_input(vm, ["k1"], ["m1"], mark_logs=[r"usb: keyboard on endpoint", r"usb: mouse on endpoint"])
 
 
-# polling (uefi.usb = "poll", what "auto" chooses on Insyde firmware) on each controller
+# polling (uefi.usb = "poll", what "auto" chooses on Insyde firmware) on each controller, with
+# devices that repeat their reports at the idle rate asked of them (QEMU's do) and, as
+# "poll-on-change", devices that report on change only, like those that refuse the idle rate:
+# every read of an idle one then ends in a timeout
+POLL = {"poll": ["set GVWIN_USB poll"], "poll-on-change": ["set GVWIN_USB poll-on-change"]}
+
 for hc, (dev, bus) in USB_HC.items():
     if hc == "ohci":
         continue
-    @case(f"input/poll/{hc}")
-    def _(vm_for, hc=hc, dev=dev, bus=bus):
-        vm = vm_for(["-device", f"{dev},id=hc", "-device", f"usb-kbd,id=k1,bus={bus}",
-                     "-device", f"usb-mouse,id=m1,bus={bus}"],
-                    ["set GVWIN_USB poll", "gvwin.efi --inputtest"])
-        run_input(vm, ["k1"], ["m1"], mark_logs=[r"usb: reports polled", r"usb: keyboard on endpoint", r"usb: mouse on endpoint"])
+    for mode, setup in POLL.items():
+        if mode == "poll-on-change" and "xhci" not in hc:
+            # A report that the device sends just as a read's wait ends is lost where the
+            # firmware does not look again after giving up (only edk2's xHCI driver does).
+            # QEMU's UHCI and EHCI make that moment long: they keep the cancelled transfer
+            # alive for some frames and throw away what it still receives, so an event is
+            # lost every few seconds here. On hardware the moment is a millisecond or less;
+            # devices that repeat their reports (above) do not have it at all.
+            continue
+        @case(f"input/{mode}/{hc}")
+        def _(vm_for, hc=hc, dev=dev, bus=bus, mode=mode, setup=setup):
+            vm = vm_for(["-device", f"{dev},id=hc", "-device", f"usb-kbd,id=k1,bus={bus}",
+                         "-device", f"usb-mouse,id=m1,bus={bus}"],
+                        setup + ["gvwin.efi --inputtest"])
+            vm.start()
+            vm.wait("Input test:", 300)
+            for m in [r"usb: reports polled", r"usb: keyboard on endpoint", r"usb: mouse on endpoint"]:
+                vm.wait(m, 30)
+            time.sleep(1)
+            takes = len(re.findall(r"asked to repeat its reports, and takes that", vm.text()))
+            check(takes == (2 if mode == "poll" else 0), f"{takes} devices repeat their reports")
+            time.sleep(1.5)
+            # several rounds: a report lost now and then would show
+            for _ in range(3):
+                expect_keys(vm, KEYSET, "k1")
+                expect_mouse(vm, "m1")
+                time.sleep(0.7)
+            finish_input_test(vm, "k1")
+            check("panicked" not in vm.text(), "panic in the log")
+            poll_health(vm, 2)
 
 
 @case("input/poll/hub-tree-and-hotplug")
@@ -512,11 +541,12 @@ def _(vm_for):
     finish_input_test(vm, "k1")
 
 
-@case("input/poll/typing")
-def _(vm_for):
+@case("input/poll/typing", setup=POLL["poll"])
+@case("input/poll-on-change/typing", setup=POLL["poll-on-change"])
+def _(vm_for, setup):
     # brisk typing (40 ms a key), and shortcuts with modifiers held, all through polling
     vm = vm_for(["-device", "qemu-xhci,id=hc", "-device", "usb-kbd,id=k1,bus=hc.0", "-device", "usb-mouse,id=m1,bus=hc.0"],
-                ["set GVWIN_USB poll", "gvwin.efi --inputtest"])
+                setup + ["gvwin.efi --inputtest"])
     vm.start()
     vm.wait("Input test:", 300)
     time.sleep(1.5)
@@ -536,6 +566,182 @@ def _(vm_for):
     want = [(SCANS[q][0], SCANS[q][1], True) for q in ["ctrl", "alt", "c"]] + [(SCANS[q][0], SCANS[q][1], False) for q in ["c", "alt", "ctrl"]]
     check(got == want, f"Ctrl+Alt+C: got {fmt(got)}")
     finish_input_test(vm, "k1")
+
+
+def poll_health(vm, devices):
+    """What polling came to, from the statistics the program logs when it ends: every device
+    read, none failing, the bus left alone for a good part of the time."""
+    text = vm.text()
+    check("poll failed" not in text, "a poll failed: " + " / ".join(re.findall(r"usb: device \d+: poll failed.*", text)[:3]))
+    check("reports dropped" not in text, "reports dropped")
+    last = {}
+    for m in re.finditer(r"usb: device (\d+) \((\w+), .*?: (\d+) polls in \d+ s: (\d+) reports \(\d+ repeats\), (\d+) idle, (\d+) errors.*?; (\d+) reports and (\d+) errors so far", text):
+        last[int(m.group(1))] = (m.group(2), int(m.group(7)), int(m.group(8)))
+    check(len(last) >= devices, f"statistics of {len(last)} devices, wanted {devices}: {last}")
+    check(all(e == 0 for _, _, e in last.values()), f"polling errors: {last}")
+    shares = [int(x) for x in re.findall(r"usb: polling took (\d+)% of the time", text)]
+    check(shares and max(shares) <= 75, f"polling took {shares}% of the time")
+    vm.log(f"polling: {last}, {shares}% of the time")
+
+
+@case("input/poll/idle-then-use")
+def _(vm_for):
+    # devices that have nothing to say for a while (every read of them ends in a timeout, which
+    # must not count against them), then used, left alone and used again; the boot medium on
+    # the same controller
+    vm = vm_for(["-device", "qemu-xhci,id=hc", "-device", "usb-kbd,id=k1,bus=hc.0", "-device", "usb-mouse,id=m1,bus=hc.0",
+                 "-device", "usb-kbd,id=k2,bus=hc.0", "-device", "usb-mouse,id=m2,bus=hc.0"],
+                ["set GVWIN_USB poll", "gvwin.efi --inputtest"], esp_usb="hc.0")
+    vm.start()
+    vm.wait("Input test:", 300)
+    vm.wait(r"usb: reports polled", 30)
+    time.sleep(8)
+    expect_mouse(vm, "m1")
+    expect_keys(vm, KEYSET, "k1")
+    time.sleep(6)
+    expect_keys(vm, KEYSET[:6], "k2")
+    expect_mouse(vm, "m2")
+    expect_mouse(vm, "m1")
+    time.sleep(4)
+    expect_keys(vm, ["a", "shift", "up"], "k1")
+    finish_input_test(vm, "k1")
+    poll_health(vm, 4)
+
+
+@case("input/poll/motion-while-typing", setup=POLL["poll"])
+@case("input/poll-on-change/motion-while-typing", setup=POLL["poll-on-change"])
+def _(vm_for, setup):
+    # the pointer must keep moving: a mouse moved without a pause for several seconds while
+    # keys are typed and held on the keyboard, a button held through part of it (a drag).
+    # Every count and every event arrives, and the mouse is read without long pauses (the
+    # program's trace of its polls tells)
+    vm = vm_for(["-device", "qemu-xhci,id=hc", "-device", "usb-kbd,id=k1,bus=hc.0", "-device", "usb-mouse,id=m1,bus=hc.0"],
+                setup + ["set GVWIN_USBTRACE 1", "gvwin.efi --inputtest"])
+    vm.start()
+    vm.wait("Input test:", 300)
+    time.sleep(1.5)
+    expect_keys(vm, ["a"], "k1")
+    expect_mouse(vm, "m1", wheel=False)
+    mouse = int(re.search(r"usb: device (\d+): mouse", vm.text()).group(1))
+    mark = len(vm.text())
+    k = lambda q, d: {"type": "key", "data": {"down": d, "key": {"type": "qcode", "data": q}}}
+    typed = []
+    n = 400
+    for i in range(n):
+        vm.rel(2, -1, "m1")
+        if i == 50:
+            vm.ev([k("shift", True)], "k1")
+        if i == 100:
+            vm.btn("left", True, "m1")
+        if i == 250:
+            vm.btn("left", False, "m1")
+        if i == 300:
+            vm.ev([k("shift", False)], "k1")
+        if 60 <= i < 290 and i % 20 == 0:
+            vm.ev([k("b", True)], "k1")
+            typed.append("b")
+        if 60 <= i < 290 and i % 20 == 6:
+            vm.ev([k("b", False)], "k1")
+        time.sleep(0.008)
+    time.sleep(3 * SLOW)
+    evs = events(vm.text(), mark)
+    x = sum(int(f["dx"]) for kind, f in evs if kind == "Move")
+    y = sum(int(f["dy"]) for kind, f in evs if kind == "Move")
+    check((x, y) == (2 * n, -n), f"motion {(x, y)}, wanted {(2 * n, -n)}")
+    b = [(int(f["index"]), f["down"] == "true") for kind, f in evs if kind == "Button"]
+    check(b == [(0, True), (0, False)], f"buttons {b}")
+    keys = key_events(evs)
+    want = [(0x2A, False, True)] + [(0x30, False, d) for _ in typed for d in (True, False)] + [(0x2A, False, False)]
+    check(keys == want, f"keys while moving: {fmt(keys)}")
+    # the drag: motion between the button's press and its release
+    kinds = [kind for kind, _ in evs]
+    down, up = kinds.index("Button"), len(kinds) - 1 - kinds[::-1].index("Button")
+    check(kinds[down:up].count("Move") > 20, "no motion while the button was held")
+    # the mouse's polls while it moved (from its first to its last report with news in it;
+    # reports that only repeat are all zero): no long pauses
+    trace = re.findall(r"usb: trace: device (\d+) at (\d+) us: (\w+) in \d+ us \(.*?\) \[([^\]]*)\]", vm.text()[mark:])
+    polls = [int(t) / 1000 for d, t, o, r in trace if int(d) == mouse]
+    reports = [int(t) / 1000 for d, t, o, r in trace if int(d) == mouse and o == "Report" and r.replace("00", "").strip(", ")]
+    check(len(reports) > 100, f"{len(reports)} mouse reports")
+    moving = [t for t in polls if reports[0] <= t <= reports[-1]]
+    gaps = sorted(b - a for a, b in zip(moving, moving[1:]))
+    vm.log(f"mouse polled {len(moving)} times in {reports[-1] - reports[0]:.0f} ms of motion; longest pause {gaps[-1]:.1f} ms, median {gaps[len(gaps) // 2]:.1f} ms")
+    check(gaps[-1] <= 120 * SLOW, f"the mouse was not read for {gaps[-1]:.0f} ms while it moved")
+    check(gaps[len(gaps) // 2] <= 40 * SLOW, f"the mouse was read every {gaps[len(gaps) // 2]:.0f} ms (median) while it moved")
+    finish_input_test(vm, "k1")
+    poll_health(vm, 2)
+
+
+for mode, setup in [("async", ["set GVWIN_USB async"])] + list(POLL.items()):
+    @case(f"input/hold-and-rollover/{mode}")
+    def _(vm_for, mode=mode, setup=setup):
+        # a key held for two seconds is one press and one release; shortcuts with three
+        # modifiers; more keys down than a boot-protocol report holds (the keyboard then
+        # reports ErrorRollOver): the six it could report are pressed, nothing sticks, and
+        # the keyboard goes on working
+        vm = vm_for(["-device", "qemu-xhci,id=hc", "-device", "usb-kbd,id=k1,bus=hc.0", "-device", "usb-mouse,id=m1,bus=hc.0"],
+                    setup + ["gvwin.efi --inputtest"])
+        vm.start()
+        vm.wait("Input test:", 300)
+        time.sleep(1.5)
+        k = lambda q, d: {"type": "key", "data": {"down": d, "key": {"type": "qcode", "data": q}}}
+        sc = lambda q, d: (SCANS[q][0], SCANS[q][1], d)
+
+        def play(steps, what, want, pause=0.06):
+            mark = len(vm.text())
+            for q, d in steps:
+                if q is None:
+                    time.sleep(d)
+                else:
+                    vm.ev([k(q, d)], "k1")
+                    time.sleep(pause)
+            time.sleep(2 * SLOW)
+            got = key_events(events(vm.text(), mark))
+            check(got == want, f"{what}: got {fmt(got)}\n   wanted {fmt(want)}")
+
+        play([("a", True), (None, 2.0), ("a", False)], "a key held", [sc("a", True), sc("a", False)])
+        chord = ["ctrl", "shift", "alt", "delete"]
+        play([(q, True) for q in chord] + [(None, 0.5)] + [(q, False) for q in reversed(chord)], "Ctrl+Shift+Alt+Delete",
+             [sc(q, True) for q in chord] + [sc(q, False) for q in reversed(chord)])
+        # a modifier held over several keys, released after them
+        play([("shift_r", True), ("a", True), ("a", False), ("b", True), ("b", False), (None, 0.3), ("shift_r", False)], "Shift held over two keys",
+             [sc("shift_r", True), sc("a", True), sc("a", False), sc("b", True), sc("b", False), sc("shift_r", False)])
+        # two keys overlapping, as in fast typing: a down, b down, a up, b up
+        play([("a", True), ("b", True), ("a", False), ("b", False)], "overlapping keys",
+             [sc("a", True), sc("b", True), sc("a", False), sc("b", False)], pause=0.04)
+        many = ["a", "b", "c", "q", "z", "1", "0"]
+        play([(q, True) for q in many] + [(None, 0.5)] + [(q, False) for q in reversed(many)], "seven keys down",
+             [sc(q, True) for q in many[:6]] + [sc(q, False) for q in reversed(many[:6])])
+        expect_keys(vm, KEYSET, "k1")
+        expect_mouse(vm, "m1")
+        finish_input_test(vm, "k1")
+        if mode != "async":
+            poll_health(vm, 2)
+
+
+@case("input/poll/flood", setup=POLL["poll"])
+@case("input/poll-on-change/flood", setup=POLL["poll-on-change"])
+def _(vm_for, setup):
+    # keys faster than anyone types (25 ms a key) and 600 motion events without a pause,
+    # through polling: every one, in order
+    vm = vm_for(["-device", "qemu-xhci,id=hc", "-device", "usb-kbd,id=k1,bus=hc.0", "-device", "usb-mouse,id=m1,bus=hc.0"],
+                setup + ["gvwin.efi --inputtest"])
+    vm.start()
+    vm.wait("Input test:", 300)
+    time.sleep(1.5)
+    rng = random.Random(5)
+    seq = [rng.choice(["a", "b", "c", "q", "z", "1", "0", "shift"]) for _ in range(200)]
+    expect_keys(vm, seq, "k1", settle=15, hold=0.0125)
+    mark = len(vm.text())
+    for _ in range(600):
+        vm.rel(1, -1, "m1")
+    time.sleep(5 * SLOW)
+    evs = events(vm.text(), mark)
+    x = sum(int(f["dx"]) for kind, f in evs if kind == "Move")
+    y = sum(int(f["dy"]) for kind, f in evs if kind == "Move")
+    check((x, y) == (600, -600), f"flood: motion {(x, y)}")
+    finish_input_test(vm, "k1")
+    poll_health(vm, 2)
 
 
 @case("input/xhci-hub-tree")
@@ -1435,6 +1641,9 @@ def run_case(name, f, kw, efi, root, keep):
             a["cups"] = cups
         if "work" in f.__code__.co_varnames[:f.__code__.co_argcount]:
             a["work"] = work
+        if "setup" in kw:
+            # the same case under several settings (UEFI shell lines before the program)
+            a["setup"] = kw["setup"]
         f(vm_for, **a)
         ok, why = True, ""
     except Fail as e:
