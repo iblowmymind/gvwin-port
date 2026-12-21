@@ -243,6 +243,8 @@ pub struct Files {
     pub drop_dir: Option<String>,
     /// where the install agent looks for packages (a DOS path)
     pub package_dir: String,
+    /// PC File Access keeps what GlobalView deletes and replaces in DELETED (GVWin directory)
+    pub keep_deleted: bool,
 }
 
 impl Default for Files {
@@ -250,6 +252,7 @@ impl Default for Files {
         Files {
             drop_dir: None,
             package_dir: "A:\\".into(),
+            keep_deleted: true,
         }
     }
 }
@@ -392,7 +395,7 @@ const KNOWN: &[(&str, &[&str])] = &[
         &["type", "nethub", "device", "address", "gateway"],
     ),
     ("drives", &["auto"]),
-    ("files", &["drop_dir", "package_dir"]),
+    ("files", &["drop_dir", "package_dir", "keep_deleted"]),
     ("print", &["mode", "printer", "paper", "spool_dir"]),
     ("help", &["tutorial"]),
     (
@@ -582,6 +585,7 @@ pub fn render(s: &Settings) -> String {
     o.raw("[files]");
     o.opt("drop_dir", &s.files.drop_dir, "'C:\\DROPPED'", "icons dragged out of GlobalView (unset: the Desktop)");
     o.entry(&format!("package_dir = {}", q(&s.files.package_dir)), "where the install agent looks for packages");
+    o.entry(&format!("keep_deleted = {}", s.files.keep_deleted), "PC files deleted or replaced are kept in DELETED");
     o.raw("");
     o.raw("[print]");
     let mode = match s.print.mode {

@@ -10,6 +10,7 @@ pub mod dospath;
 pub mod dragdrop;
 pub mod help;
 pub mod install;
+pub mod keep;
 pub mod launcher;
 pub mod mslink;
 pub mod pcfile;

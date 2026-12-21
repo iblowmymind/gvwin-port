@@ -99,6 +99,7 @@ or `"LABEL=DATA\\DOCS"` (by label), or `"\\SHARED"` (a directory on the ESP).
 | --- | --- | --- |
 | `drop_dir` | the host's Desktop | Where icons dragged out of GlobalView go, a DOS path on a mapped drive (DRAGDROP's DefaultPath). Without one, dragging out is refused. |
 | `package_dir` | `"A:\\"` | Where the install agent looks for packages (GVWin's Add Package path). GV Admin and the stream boot use the GVWin directory. |
+| `keep_deleted` | `true` | PC files that GlobalView deletes (Delete, or Move out of a PC folder) go to `DELETED/<date>` in the GVWin directory, and files it replaces are copied there first; if that fails, the file is left alone and GlobalView gets an error. `false`: they are deleted for good, as in GVWin. Either way each one is a line of `DELETED/LOG.TXT` (UTC). Nothing empties the directory: remove what you don't need. |
 
 ### `[print]` (LaserJet desktop printing)
 

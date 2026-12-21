@@ -83,6 +83,8 @@ struct UefiHost {
     clipboard: Rc<RefCell<MemoryClipboard>>,
     /// the GVWin directory: the Word-for-Word filter DLLs, and TEMP for their scratch files
     gvwin_dir: PathBuf,
+    /// what PC File Access deletes and replaces
+    keep: hostsvc::keep::Keep,
     /// GVWIN.HLP and GVSYSMSG.HLP
     help_files: (PathBuf, PathBuf),
     /// what the About box shows
@@ -128,6 +130,7 @@ impl Host for UefiHost {
         match server {
             hostsvc::server::PCFILE => Some(Box::new(hostsvc::pcfile::PcFileService::new(
                 self.drives.clone(),
+                self.keep.clone(),
             ))),
             hostsvc::server::CUTPASTE => Some(Box::new(hostsvc::cutpaste::CutPasteService::new(
                 Box::new(SharedClipboard(self.clipboard.clone())),
@@ -649,6 +652,7 @@ fn run() -> Result<String, String> {
         install_file: Default::default(),
         clipboard: Default::default(),
         gvwin_dir: cfg.gvwin_dir.clone(),
+        keep: hostsvc::keep::Keep::new(&cfg.gvwin_dir, cfg.settings.files.keep_deleted),
         help_files: (cfg.help_file.clone(), cfg.help_sysmsg_file.clone()),
         about: {
             let mut a = gvwin::helpview::about::AboutInfo::from_config(&cfg, "bare metal, x86-64 UEFI");
