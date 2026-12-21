@@ -152,7 +152,7 @@ fn open_notifications(m: &mut Machine, shared: &Rc<RefCell<Shared>>) {
     }
 }
 
-struct FrontHost(Rc<RefCell<Shared>>, HelpConfig, hostsvc::dospath::Drives, InstallConfig);
+struct FrontHost(Rc<RefCell<Shared>>, HelpConfig, hostsvc::dospath::Drives, InstallConfig, hostsvc::keep::Keep);
 
 /// The install agent's default directory (INSTALAG `/p=`; GVWin's Add Package path) and the
 /// one file it has open for all connections.
@@ -248,7 +248,7 @@ impl Host for FrontHost {
     fn stream_service(&mut self, server: u32) -> Option<Box<dyn StreamService>> {
         match server {
             hostsvc::server::CUTPASTE => Some(Box::new(hostsvc::cutpaste::CutPasteService::new(Box::new(hostsvc::cutpaste::HostClipboard)))),
-            hostsvc::server::PCFILE => Some(Box::new(hostsvc::pcfile::PcFileService::new(self.2.clone()))),
+            hostsvc::server::PCFILE => Some(Box::new(hostsvc::pcfile::PcFileService::new(self.2.clone(), self.4.clone()))),
             hostsvc::server::LAUNCHER => Some(Box::new(hostsvc::launcher::LauncherService::new(self.2.clone()))),
             hostsvc::server::WINDOW => Some(Box::new(WindowService::new(self.0.borrow().win.clone()))),
             hostsvc::dragdrop::SERVER => Some(Box::new(hostsvc::dragdrop::DragDropService::new(self.0.borrow().drag.clone()))),
@@ -671,7 +671,7 @@ fn run(cfg: Config) -> Result<(), String> {
             cfg.settings.files.package_dir.clone()
         },
         file: Default::default(),
-    })))
+    }, hostsvc::keep::Keep::new(&cfg.gvwin_dir, cfg.settings.files.keep_deleted))))
         .map_err(|e| format!("{}: {e}", cfg.disk_path.display()))?;
     // the Ethernet agent's network (GVWMAIN: EVD.386 over NDIS / ODI)
     let mut ga = ga;
