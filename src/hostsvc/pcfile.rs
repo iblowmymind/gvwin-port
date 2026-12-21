@@ -14,7 +14,7 @@
 //! | 3 | {3} | go to the parent (at a root: 0x1c) |
 //! | 4 | {4, word n, pattern} | list the directory (`*.*` if empty): one entry record each |
 //! | 5 | {5, word n, name} | entry record of one file or directory |
-//! | 6 | entry record | delete the file (LZOpenFile OF_DELETE); here it is kept in `DELETED` ([`super::keep`]) |
+//! | 6 | entry record | delete the file (LZOpenFile OF_DELETE); here it is kept in `DELETED` ([`super::keep`]), and nothing is deleted through a link to a directory |
 //! | 7 | entry record | open the file for reading (LZOpenFile: SZDD-compressed files are read expanded) |
 //! | 0xa | entry record | create (replace) the file for writing, a replaced one is kept as for 6; time and attributes are applied at close |
 //! | 8 | {8} | read the open file: {5, dword size, bytes} as one record |
@@ -369,6 +369,52 @@ impl PcFileService {
         self.drives.host(dos).ok_or(err::BAD_DRIVE)
     }
 
+    /// True if `p` (the host path of `dos`) is a link to a directory, or is reached through a
+    /// link below its drive's root. GlobalView sees such a link as a folder: deleting or moving
+    /// a folder that holds one would empty the directory it points to, which may be anywhere.
+    /// Links on the way to the home folder itself (/home -> /var/home) do not count.
+    fn through_link(&self, dos: &str, p: &std::path::Path) -> bool {
+        let link = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        let root = self.drives.host(&format!("{}\\", &dos[..2.min(dos.len())]));
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if p.is_dir() && link(p) {
+            return true;
+        }
+        p.ancestors()
+            .skip(1)
+            .take_while(|a| root.as_deref() != Some(*a))
+            .any(|a| link(a) && !home.as_ref().is_some_and(|h| h.starts_with(a)))
+    }
+
+    /// A request in words, for the log of deletions.
+    fn describe(&self, r: &[u8]) -> Option<String> {
+        let cmd = r.first().copied()?;
+        let what = match cmd {
+            1 => "set folder",
+            2 => "enter folder",
+            3 => "parent folder",
+            4 | 5 => "list",
+            6 => "delete",
+            7 => "read",
+            0xa => "write",
+            0xb => "data",
+            0xd => "close",
+            0xff => "end",
+            _ => return None,
+        };
+        let arg = match cmd {
+            1 | 2 | 4 | 5 => format!(" {:?}", str_arg(r)),
+            6 | 7 | 0xa => {
+                let (_, size, name, long) = entry_arg(r);
+                let long = long.map(|l| format!(" ({:?})", request_name(&l))).unwrap_or_default();
+                format!(" {:?}{long}, {size} bytes", request_name(&name))
+            }
+            0xb => format!(" {} bytes", r.len().saturating_sub(5)),
+            _ => String::new(),
+        };
+        Some(format!("{cmd:#x} {what}{arg} in {}", self.cwd))
+    }
+
     /// chdir to a drive-absolute path; `unmapped` is the error for a drive that cannot be
     /// selected.
     fn chdir(&mut self, dos: &str, unmapped: u16, failed: u16, root_flag: bool) -> Result<Vec<Vec<u8>>, u16> {
@@ -418,6 +464,9 @@ impl PcFileService {
             if let Ok(m) = std::fs::metadata(e.path()) {
                 out.push((ansi, n, m));
             }
+        }
+        if matches!(pat, "*.*" | "*") {
+            self.keep.listed(&hdir, out.iter().map(|e| e.1.clone()).filter(|n| n != "." && n != "..").collect());
         }
         Some((hdir, out))
     }
@@ -502,8 +551,12 @@ impl PcFileService {
                 if has_drive(&name) && !(name.as_bytes()[0] as char).is_ascii_alphabetic() {
                     return Err(err::BAD_DRIVE);
                 }
-                let p = self.host(&self.join(&name)).map_err(|_| err::NOT_FOUND)?;
+                let dos = self.join(&name);
+                let p = self.host(&dos).map_err(|_| err::NOT_FOUND)?;
                 let meta = std::fs::metadata(&p).map_err(|_| err::NOT_FOUND)?;
+                if self.through_link(&dos, &p) {
+                    return Err(err::NO_ACCESS);
+                }
                 let io = |e: std::io::Error| match e.kind() {
                     std::io::ErrorKind::NotFound => err::NOT_FOUND,
                     std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::DirectoryNotEmpty => err::NO_ACCESS,
@@ -675,9 +728,15 @@ impl StreamService for PcFileService {
         if !matches!(cmd, 1..=0xe | 0x64..=0x65 | 0xff) {
             return Vec::new();
         }
+        if let Some(text) = self.describe(r) {
+            self.keep.request(text);
+        }
         let mut out = match self.handle(r) {
             Ok(v) => v,
-            Err(code) => vec![error(code)],
+            Err(code) => {
+                self.keep.request(format!("  refused: {}", MESSAGES.get(code as usize - 1).copied().unwrap_or("")));
+                vec![error(code)]
+            }
         };
         out.push(vec![0]);
         out
@@ -950,6 +1009,77 @@ mod tests {
         assert_eq!(svc.receive(&back(6, &r), None), vec![vec![0]]);
         let off = tree(&top.join("off"));
         assert!(!dir.join("keep.txt").exists() && off.len() == 1 && off.keys().all(|p| p.ends_with("LOG.TXT")));
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// A folder holding a link to a directory elsewhere, deleted as GlobalView does it (every
+    /// file, entering what is listed as a folder): what the link points to stays.
+    #[cfg(unix)]
+    #[test]
+    fn links_are_not_followed_by_deletes() {
+        use std::os::unix::fs::symlink;
+        let top = std::env::temp_dir().join(format!("gvpclink{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let (real, drive, outside) = (top.join("real"), top.join("drive"), top.join("outside"));
+        std::fs::create_dir_all(real.join("Tool")).unwrap();
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        for f in ["a.txt", "b.txt", "deep/c.txt"] {
+            std::fs::write(outside.join(f), f).unwrap();
+        }
+        std::fs::write(real.join("Tool/own.txt"), b"own").unwrap();
+        std::fs::write(real.join("target.txt"), b"target").unwrap();
+        symlink(&outside, real.join("Tool/lib")).unwrap();
+        symlink("../target.txt", real.join("Tool/one.txt")).unwrap();
+        // the drive itself may be a link
+        symlink(&real, &drive).unwrap();
+        let mut svc = PcFileService::new(Drives::new([('D', drive.clone())]), Keep::new(&top, true));
+        fn empty(svc: &mut PcFileService, dir: &str) {
+            svc.receive(&s(1, dir), None);
+            for r in svc.receive(&s(4, ""), None).iter().filter(|r| r[0] == 4 && r[0xf] != b'.') {
+                if r[0xd] & 8 != 0 {
+                    empty(svc, &format!("{dir}\\{}", String::from_utf8_lossy(&r[0xf..])));
+                    svc.receive(&s(1, dir), None);
+                }
+                svc.receive(&back(6, r), None);
+            }
+        }
+        empty(&mut svc, "D:\\Tool");
+        assert_eq!(tree(&outside).len(), 3);
+        assert!(std::fs::symlink_metadata(real.join("Tool/lib")).is_ok());
+        // ordinary files, and links to files (the link, not its target), are deleted
+        assert!(!real.join("Tool/own.txt").exists() && std::fs::symlink_metadata(real.join("Tool/one.txt")).is_err());
+        assert_eq!(std::fs::read(real.join("target.txt")).unwrap(), b"target");
+        let _ = std::fs::remove_dir_all(&top);
+    }
+    /// The log tells a deletion GlobalView asked for from a file that went some other way.
+    #[test]
+    fn log_tells_who_removed_it() {
+        if cfg!(windows) {
+            return;
+        }
+        let top = std::env::temp_dir().join(format!("gvpclog{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let dir = top.join("d");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["asked.txt", "other.txt", "stays.txt"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let keep = Keep::new(&top, true);
+        let mut svc = PcFileService::new(Drives::new([('D', dir.clone())]), keep.clone());
+        svc.receive(&s(1, "D:\\"), None);
+        let r = svc.receive(&s(4, "asked.txt"), None).remove(0);
+        svc.receive(&s(5, ""), None);
+        svc.receive(&back(6, &r), None);
+        std::fs::remove_file(dir.join("other.txt")).unwrap();
+        // another connection lists the folder
+        let mut svc = PcFileService::new(Drives::new([('D', dir.clone())]), keep);
+        svc.receive(&s(1, "D:\\"), None);
+        svc.receive(&s(4, ""), None);
+        svc.receive(&s(4, ""), None);
+        let log = std::fs::read_to_string(top.join("DELETED/LOG.TXT")).unwrap();
+        let gone: Vec<&str> = log.lines().filter(|l| l.contains("gone, but not by")).collect();
+        assert!(gone.len() == 1 && gone[0].ends_with("other.txt"), "{log}");
+        assert!(log.contains("deleted: ") && log.contains("0x5 list \"\" in D:\\") && log.contains("0x6 delete \"asked.txt\""), "{log}");
         let _ = std::fs::remove_dir_all(&top);
     }
 }

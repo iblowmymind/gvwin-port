@@ -6,8 +6,15 @@
 //!
 //! `[files] keep_deleted = false` goes back to deleting for good (the log is still written).
 //! Nothing is ever removed from the directory here; a file deleted from inside it is gone.
+//!
+//! The log also tells what led to a loss: the requests before a deletion or replacement, and
+//! the files of a folder that are missing from a listing although no request removed them
+//! (GlobalView lists the whole folder before and after each copy to it).
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// The directory's name in the GVWin directory.
 pub const DIR: &str = "DELETED";
@@ -17,6 +24,19 @@ pub const LOG: &str = "LOG.TXT";
 pub struct Keep {
     dir: PathBuf,
     files: bool,
+    seen: Rc<RefCell<Seen>>,
+}
+
+/// Requests remembered for the log.
+const REQUESTS: usize = 40;
+
+/// What the connections (they share it) have asked for and been shown.
+#[derive(Debug, Default)]
+struct Seen {
+    /// the latest requests that are not in the log yet
+    requests: VecDeque<String>,
+    /// the names in each folder when it was last listed, less those deleted by request since
+    folders: HashMap<PathBuf, BTreeSet<String>>,
 }
 
 /// UTC date and time of now: ("2026-12-21", "20:06:28").
@@ -59,7 +79,37 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
 impl Keep {
     /// `gvwin_dir`: where the directory goes; `files`: keep the files, not only the log.
     pub fn new(gvwin_dir: &Path, files: bool) -> Keep {
-        Keep { dir: gvwin_dir.join(DIR), files }
+        Keep { dir: gvwin_dir.join(DIR), files, seen: Default::default() }
+    }
+
+    /// Remember a request for the log.
+    pub fn request(&self, text: String) {
+        let mut s = self.seen.borrow_mut();
+        if s.requests.len() == REQUESTS {
+            s.requests.pop_front();
+        }
+        s.requests.push_back(format!("{}Z {text}", now().1));
+    }
+
+    /// The whole folder `dir` was listed as `names`: log the files that have gone since the last
+    /// time without a request for it.
+    pub fn listed(&self, dir: &Path, names: BTreeSet<String>) {
+        let gone: Vec<String> = match self.seen.borrow_mut().folders.insert(dir.to_path_buf(), names.clone()) {
+            Some(old) => old.difference(&names).cloned().collect(),
+            None => return,
+        };
+        for n in gone {
+            self.log("gone, but not by a request from GlobalView", &dir.join(n), None);
+        }
+    }
+
+    /// `p` was deleted by request.
+    fn forget(&self, p: &Path) {
+        if let (Some(d), Some(n)) = (p.parent(), p.file_name()) {
+            if let Some(f) = self.seen.borrow_mut().folders.get_mut(d) {
+                f.remove(&*n.to_string_lossy());
+            }
+        }
     }
 
     /// A file in the directory itself is not kept a second time.
@@ -92,9 +142,11 @@ impl Keep {
         let kept = kept.map(|k| format!(" -> {}", k.display())).unwrap_or_default();
         let line = format!("{date} {time}Z {what}: {}{kept}", p.display());
         eprintln!("pc file access: {line}");
+        // the requests that led here, once
+        let before: String = self.seen.borrow_mut().requests.drain(..).map(|r| format!("    {r}\r\n")).collect();
         let r = std::fs::create_dir_all(&self.dir)
             .and_then(|_| std::fs::File::options().create(true).append(true).open(self.dir.join(LOG)))
-            .and_then(|mut f| f.write_all(format!("{line}\r\n").as_bytes()));
+            .and_then(|mut f| f.write_all(format!("{before}{line}\r\n").as_bytes()));
         if let Err(e) = r {
             eprintln!("pc file access: {}: {e}", self.dir.join(LOG).display());
         }
@@ -106,6 +158,7 @@ impl Keep {
         let what = if read { "deleted after being read (moved?)" } else { "deleted" };
         if !self.files || self.inside(p) {
             std::fs::remove_file(p)?;
+            self.forget(p);
             self.log(what, p, None);
             return Ok(());
         }
@@ -118,6 +171,7 @@ impl Keep {
                 return Err(e);
             }
         }
+        self.forget(p);
         self.log(what, p, Some(&to));
         Ok(())
     }
@@ -136,6 +190,7 @@ impl Keep {
 
     /// An empty directory was removed.
     pub fn removed_dir(&self, p: &Path) {
+        self.forget(p);
         self.log("removed the empty directory", p, None);
     }
 }
