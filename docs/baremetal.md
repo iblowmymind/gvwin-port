@@ -118,7 +118,12 @@ so devices are driven directly where possible:
   "poll-on-change"` polls without that request. GVWIN.LOG says how polling went: a line per
   device after ten seconds, then every minute and at the end (polls, reports, repeats, idle
   reads, errors, how long a read took, the longest pause between reads), each failed read
-  at first, and every report rescued from a read that had given up;
+  at first, and every report rescued from a read that had given up. While it polls, the
+  program switches off the SMI that the xHCI controller raises for its events, if the BIOS
+  has it on: Insyde's SMM code would otherwise take the answer that the poll is waiting for
+  off the controller's event ring, which loses the report or holds the program up for
+  5 seconds. GVWIN.LOG shows the controller's state at the start, each poll that got stuck
+  (after three, the SMI is left on) and, on recent Intel processors, the number of SMIs;
 * the PS/2 controller (i8042) when the firmware describes a PS/2 keyboard or mouse (QEMU,
   older PCs, many laptops' built-in keyboards): polled, scan code set 1;
 * otherwise the firmware's console: keys are pressed and released at once (Shift, Ctrl, Alt
@@ -232,7 +237,8 @@ and CUPS for the IPP cases (`--list` shows the cases, `--only` picks some).
 
 The UEFI shell variables `GVWIN_USB` (`async`, `poll`, `poll-on-change`: that way whatever
 the firmware and the configuration) and `GVWIN_USBTRACE` (any value: every polled read in the
-log, with its time, result and bytes) are for testing: `set GVWIN_USBTRACE 1` before
+log, with its time, result and bytes) and `GVWIN_USBSMI` (`keep`: the xHCI controller's SMI
+stays on during polls) are for testing: `set GVWIN_USBTRACE 1` before
 `BOOTX64.EFI --inputtest`.
 
 `[uefi] checkpoints = true` draws, in the screen's top-left corner: the main loop's

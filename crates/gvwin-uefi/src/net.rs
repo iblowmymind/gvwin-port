@@ -68,27 +68,17 @@ fn candidates() -> Vec<(efi::Handle, *mut SimpleNetwork)> {
     v.into_iter().map(|c| (c.1, c.2)).collect()
 }
 
-/// The start of EFI_PCI_IO_PROTOCOL, up to configuration-space reads.
-#[repr(C)]
-struct PciIo {
-    _poll_mem: usize,
-    _poll_io: usize,
-    _mem: [usize; 2],
-    _io: [usize; 2],
-    pci_read: unsafe extern "efiapi" fn(*mut PciIo, u32, u32, usize, *mut core::ffi::c_void) -> efi::Status,
-}
-
 /// Connect the firmware's drivers to every PCI network controller (class 02h): a fast boot
 /// connects only what it boots from, so a network card can be there without an interface.
 /// Returns how many controllers there are.
 fn connect_network_controllers() -> usize {
     let mut n = 0;
     for h in efi::handles(&efi::PCI_IO_GUID) {
-        let Some(io) = efi::protocol::<PciIo>(h, &efi::PCI_IO_GUID) else { continue };
+        let Some(io) = efi::protocol::<efi::PciIo>(h, &efi::PCI_IO_GUID) else { continue };
         let mut class = [0u8; 4];
         // SAFETY: a configuration-space read of 4 bytes (revision, interface, subclass, class)
         // into a buffer of that size.
-        let s = unsafe { ((*io.as_ptr()).pci_read)(io.as_ptr(), 0, 8, 4, class.as_mut_ptr().cast()) };
+        let s = unsafe { ((*io.as_ptr()).pci_read)(io.as_ptr(), efi::PCI_WIDTH_8, 8, 4, class.as_mut_ptr().cast()) };
         if efi::is_error(s) || class[3] != 0x02 {
             continue;
         }

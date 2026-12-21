@@ -39,6 +39,7 @@
 //!   unloaded image hangs the machine on the next key press.)
 use super::decode::{HidKeyboard, HidMouse};
 use super::polling::{self, Note, Outcome, Schedule, USB_ERR_STALL};
+use super::smi;
 use super::Event;
 use crate::efi::{
     self, DriverBinding, Handle, Status, UsbDeviceRequest, UsbEndpointDescriptor,
@@ -537,7 +538,7 @@ pub fn shutdown() {
     // devices that were asked to repeat their reports: back to reporting on change, as the
     // firmware's drivers expect them (here, not in Stop, which the firmware also calls for a
     // device that has been pulled)
-    efi::at_tpl(efi::TPL_CALLBACK, || {
+    quiet_transfer(|| {
         for s in &SLOTS {
             let io = s.io.load(Ordering::Relaxed);
             if s.state.load(Ordering::Acquire) == ACTIVE && !io.is_null() && s.repeats.swap(false, Ordering::AcqRel) {
@@ -545,6 +546,8 @@ pub fn shutdown() {
             }
         }
     });
+    // the controller's SMIs as the firmware had them
+    smi::close();
     // the devices to Stop (it cancels the transfers); then whatever is still running, by hand
     for s in &SLOTS {
         if matches!(s.state.load(Ordering::Acquire), STARTING | ACTIVE) {
@@ -625,12 +628,35 @@ pub struct Usb {
     /// timeouts that left the buffer as it was, and reports found in it after a timeout
     untouched: u32,
     late: u32,
+    /// where reports are read to: a page of its own, below 4 GB
+    buffer: Option<core::ptr::NonNull<u8>>,
+    /// polls that took `STALL_US` or longer
+    stalls: u32,
+    /// the processor's count of SMIs at the last statistics, and those since during polls
+    smis: Option<u32>,
+    smis_in_polls: u32,
 }
 
 /// What the buffer of a polled transfer is filled with beforehand, and how many timeouts must
 /// have left it alone before bytes in it after a timeout are taken for a report.
 const UNTOUCHED: u8 = 0xa5;
 const UNTOUCHED_TIMEOUTS: u32 = 20;
+/// A poll that takes this long (microseconds) is stuck in the firmware: it waits for a
+/// report 34 ms at most.
+const STALL_US: u64 = 500_000;
+/// After so many, switching off the controller's SMI is not what helps.
+const STALLS_GIVE_UP: u32 = 3;
+
+/// A buffer the firmware hands to the controller as it is. (It copies through one of its own
+/// when the address is not a multiple of 4, and then writes the copy back even when nothing
+/// has arrived.)
+#[repr(C, align(64))]
+struct Aligned([u8; REPORT]);
+
+/// A transfer made from the main loop: at TPL_CALLBACK, the controller's SMIs off (see `smi`).
+fn quiet_transfer<T>(f: impl FnOnce() -> T) -> T {
+    efi::at_tpl(efi::TPL_CALLBACK, || smi::quiet(f))
+}
 
 /// Failures logged one by one before only the summaries mention them.
 const ERROR_LINES: u32 = 40;
@@ -652,6 +678,10 @@ impl Usb {
             trace: std::env::var("GVWIN_USBTRACE").is_ok(),
             untouched: 0,
             late: 0,
+            buffer: None,
+            stalls: 0,
+            smis: None,
+            smis_in_polls: 0,
         }
     }
 
@@ -666,6 +696,16 @@ impl Usb {
         let polled = mode != UsbMode::Async;
         POLLED.store(polled, Ordering::Release);
         IDLE_RATE.store(if mode == UsbMode::Poll { POLLED_IDLE_RATE } else { 0 }, Ordering::Release);
+        if polled {
+            // GVWIN_USBSMI=keep (UEFI shell variable): the controller's SMIs are left on (for
+            // testing)
+            smi::open(std::env::var("GVWIN_USBSMI").as_deref() != Ok("keep"));
+            usb.buffer = efi::dma_page();
+            if usb.buffer.is_none() {
+                eprintln!("usb: no memory below 4 GB for the reports");
+            }
+            usb.smis = smi::count();
+        }
         eprintln!(
             "usb: reports {}",
             match mode {
@@ -889,7 +929,7 @@ impl Usb {
                 if g != 0 {
                     // a device taken since the last pass: set up here, in the main loop
                     let rate = IDLE_RATE.load(Ordering::Acquire);
-                    let repeats = efi::at_tpl(efi::TPL_CALLBACK, || {
+                    let repeats = quiet_transfer(|| {
                         let io = s.io.load(Ordering::Relaxed);
                         if s.state.load(Ordering::Acquire) != ACTIVE || io.is_null() {
                             return false;
@@ -919,8 +959,12 @@ impl Usb {
             let wait = self.schedule.wait_ms(i);
             // filled with a pattern: a report that arrives just as the wait ends is in the
             // buffer although the firmware calls the transfer timed out (see below)
-            let mut buf = [UNTOUCHED; REPORT];
-            let read = efi::at_tpl(efi::TPL_CALLBACK, || {
+            let mut spare = Aligned([UNTOUCHED; REPORT]);
+            let to = self.buffer.map_or(spare.0.as_mut_ptr(), |p| p.as_ptr());
+            // SAFETY: `to` has room for REPORT bytes: a page of the driver's own, or `spare`.
+            unsafe { to.write_bytes(UNTOUCHED, REPORT) };
+            let smis = smi::count();
+            let read = quiet_transfer(|| {
                 // the firmware may have stopped the device since the look above
                 let io = s.io.load(Ordering::Relaxed);
                 if s.state.load(Ordering::Acquire) != ACTIVE || io.is_null() {
@@ -928,13 +972,18 @@ impl Usb {
                 }
                 let mut n = s.len.load(Ordering::Relaxed) as usize;
                 let mut status = 0u32;
-                // SAFETY: a synchronous interrupt transfer on the slot's endpoint into `buf`,
+                // SAFETY: a synchronous interrupt transfer on the slot's endpoint into `to`,
                 // which has room for `n` bytes.
                 let r = unsafe {
-                    ((*io).sync_interrupt_transfer)(io, s.endpoint.load(Ordering::Relaxed), buf.as_mut_ptr().cast(), &mut n, wait as usize, &mut status)
+                    ((*io).sync_interrupt_transfer)(io, s.endpoint.load(Ordering::Relaxed), to.cast(), &mut n, wait as usize, &mut status)
                 };
                 Some((r, n, status))
             });
+            // SAFETY: as above; the transfer is over.
+            let buf: [u8; REPORT] = unsafe { to.cast::<[u8; REPORT]>().read_volatile() };
+            if let (Some(before), Some(after)) = (smis, smi::count()) {
+                self.smis_in_polls = self.smis_in_polls.wrapping_add(after.wrapping_sub(before));
+            }
             let Some((r, n, status)) = read else {
                 self.schedule.remove(i);
                 self.scheduled[i] = 0;
@@ -947,6 +996,15 @@ impl Usb {
                 outcome = Outcome::Idle;
             }
             let mut n = n.min(REPORT);
+            if took >= STALL_US {
+                self.stalls += 1;
+                if self.stalls <= 10 || self.stalls % 100 == 0 {
+                    eprintln!("usb: device {i}: a poll with a wait of {wait} ms took {} ms ({r:#x}, USB status {status:#x}): {} so far", took / 1000, self.stalls);
+                }
+                if self.stalls == STALLS_GIVE_UP && smi::give_up() {
+                    eprintln!("usb: polls still stall with the controller's SMI switched off; it is left on from now on");
+                }
+            }
             if outcome == Outcome::Idle {
                 // The firmware gives up on the transfer when the wait ends, the device does
                 // not know: a report sent at that moment is acknowledged by the host
@@ -987,7 +1045,7 @@ impl Usb {
                 // CLEAR_FEATURE(ENDPOINT_HALT) after a stall, and when the failures go on
                 // (the host controller driver resets its side of a halted endpoint itself)
                 if status & USB_ERR_STALL != 0 || matches!(note, Note::Failing(n) if n > 1) {
-                    efi::at_tpl(efi::TPL_CALLBACK, || {
+                    quiet_transfer(|| {
                         let io = s.io.load(Ordering::Relaxed);
                         if s.state.load(Ordering::Acquire) == ACTIVE && !io.is_null() {
                             control(io, 0x02, 0x01, 0, s.endpoint.load(Ordering::Relaxed) as u16, &mut []);
@@ -1018,9 +1076,7 @@ impl Usb {
         }
         let now = self.now();
         self.schedule.end(now);
-        for line in self.schedule.summary(now, false) {
-            eprintln!("{line}");
-        }
+        self.log_summary(now, false);
         crate::checkpoints::cp(0x0611);
     }
 
@@ -1038,7 +1094,7 @@ impl Usb {
         self.managed = Some(last + std::time::Duration::from_millis(20 * ticks as u64));
         let t = TICKS.fetch_add(ticks, Ordering::Relaxed).wrapping_add(ticks);
         crate::checkpoints::cp(0x0600);
-        efi::at_tpl(efi::TPL_CALLBACK, || manage(t));
+        quiet_transfer(|| manage(t));
         crate::checkpoints::cp(0x0601);
     }
 
@@ -1051,10 +1107,29 @@ impl Usb {
     pub fn close(&mut self) {
         // what polling came to, for the log
         let now = self.now();
-        for line in self.schedule.summary(now, true) {
+        self.log_summary(now, true);
+        shutdown();
+    }
+
+    /// The statistics, when they are due or `force`d.
+    fn log_summary(&mut self, now: u64, force: bool) {
+        let lines = self.schedule.summary(now, force);
+        if lines.is_empty() {
+            return;
+        }
+        for line in lines {
             eprintln!("{line}");
         }
-        shutdown();
+        if let (Some(before), Some(after)) = (self.smis, smi::count()) {
+            eprintln!(
+                "usb: {} SMIs since the last statistics, {} of them during polls; {} stalled polls so far",
+                after.wrapping_sub(before),
+                self.smis_in_polls,
+                self.stalls
+            );
+            self.smis = Some(after);
+        }
+        self.smis_in_polls = 0;
     }
 }
 

@@ -186,7 +186,7 @@ pub struct BootServices {
     pub hdr: TableHeader,
     pub raise_tpl: unsafe extern "efiapi" fn(usize) -> usize,
     pub restore_tpl: unsafe extern "efiapi" fn(usize),
-    allocate_pages: usize,
+    pub allocate_pages: unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> Status,
     free_pages: usize,
     get_memory_map: usize,
     allocate_pool: usize,
@@ -509,6 +509,24 @@ pub struct UsbIo {
     get_string_descriptor: usize,
     get_supported_languages: usize,
     port_reset: usize,
+}
+
+/// EfiPciIoWidthUint8 / EfiPciIoWidthUint32.
+pub const PCI_WIDTH_8: u32 = 0;
+pub const PCI_WIDTH_32: u32 = 2;
+
+type PciIoMem = unsafe extern "efiapi" fn(*mut PciIo, u32, u8, u64, usize, *mut c_void) -> Status;
+
+/// The start of EFI_PCI_IO_PROTOCOL, up to configuration-space reads.
+#[repr(C)]
+pub struct PciIo {
+    poll_mem: usize,
+    poll_io: usize,
+    pub mem_read: PciIoMem,
+    pub mem_write: PciIoMem,
+    io_read: usize,
+    io_write: usize,
+    pub pci_read: unsafe extern "efiapi" fn(*mut PciIo, u32, u32, usize, *mut c_void) -> Status,
 }
 
 /// EFI_DRIVER_BINDING_PROTOCOL.
@@ -854,6 +872,20 @@ pub fn close_timer(ev: Event) {
     unsafe {
         (bs.set_timer)(ev, TIMER_CANCEL, 0);
         (bs.close_event)(ev);
+    }
+}
+
+/// One zeroed page below 4 GB, which a controller may write to directly (never freed).
+pub fn dma_page() -> Option<NonNull<u8>> {
+    let mut at = u32::MAX as u64;
+    // SAFETY: AllocatePages(AllocateMaxAddress, EfiLoaderData, 1 page); the page is ours.
+    unsafe {
+        if is_error((boot_services().allocate_pages)(1, 2, 1, &mut at)) {
+            return None;
+        }
+        let p = NonNull::new(at as *mut u8)?;
+        p.as_ptr().write_bytes(0, 4096);
+        Some(p)
     }
 }
 
