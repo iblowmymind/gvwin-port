@@ -14,9 +14,9 @@
 //! | 3 | {3} | go to the parent (at a root: 0x1c) |
 //! | 4 | {4, word n, pattern} | list the directory (`*.*` if empty): one entry record each |
 //! | 5 | {5, word n, name} | entry record of one file or directory |
-//! | 6 | entry record | delete the file (LZOpenFile OF_DELETE) |
+//! | 6 | entry record | delete the file (LZOpenFile OF_DELETE); here it is kept in `DELETED` ([`super::keep`]) |
 //! | 7 | entry record | open the file for reading (LZOpenFile: SZDD-compressed files are read expanded) |
-//! | 0xa | entry record | create (replace) the file for writing; time and attributes are applied at close |
+//! | 0xa | entry record | create (replace) the file for writing, a replaced one is kept as for 6; time and attributes are applied at close |
 //! | 8 | {8} | read the open file: {5, dword size, bytes} as one record |
 //! | 9 | {9} | entry record of the open file |
 //! | 0xb | {0xb, dword n, bytes} | write to the open file |
@@ -31,8 +31,10 @@
 //! attributes 0x01 read-only, 0x08 directory, 0x20 archive. Time is in seconds since 1 Jan 1901
 //! (PCFILACC: Microsoft C 7 `mktime`, epoch 31 Dec 1899, plus 0xFE1D7B00 = -366 days).
 use super::dospath::Drives;
+use super::keep::Keep;
 use super::xccs;
 use mesa::agents::StreamService;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
@@ -116,6 +118,9 @@ pub struct PcFileService {
     /// size and name (without directory) of the file last opened for reading: what cmd 9
     /// reports (conn+0x278 and the _splitpath name of cmd 7)
     last: (u32, String),
+    /// files this connection opened for reading: deleting one of them is likely a Move
+    read: HashSet<PathBuf>,
+    keep: Keep,
     done: bool,
 }
 
@@ -339,9 +344,9 @@ fn check_same(meta: &std::fs::Metadata, time: u32, size: u32) -> Result<(), u16>
 }
 
 impl PcFileService {
-    pub fn new(drives: Drives) -> Self {
+    pub fn new(drives: Drives, keep: Keep) -> Self {
         let cwd = if cfg!(windows) { "C:\\".to_string() } else { format!("{}:\\", drives.drives().first().copied().unwrap_or('C')) };
-        PcFileService { drives, cwd, open: None, last: (0, String::new()), done: false }
+        PcFileService { drives, cwd, open: None, last: (0, String::new()), read: HashSet::new(), keep, done: false }
     }
 
     /// Combine the current directory and a request name as 0x29d2 does: `X:...` as it is
@@ -507,13 +512,14 @@ impl PcFileService {
                 if meta.is_dir() {
                     // rmdir: empty directories only
                     std::fs::remove_dir(&p).map_err(io)?;
+                    self.keep.removed_dir(&p);
                     return Ok(Vec::new());
                 }
                 if meta.permissions().readonly() {
                     return Err(err::NO_ACCESS);
                 }
                 check_same(&meta, time, size)?;
-                std::fs::remove_file(&p).map_err(io)?;
+                self.keep.delete(&p, self.read.contains(&p)).map_err(io)?;
                 Ok(Vec::new())
             }
             7 => {
@@ -539,6 +545,7 @@ impl PcFileService {
                 let base = name.rsplit(['\\', ':']).next().unwrap_or(&name).to_string();
                 self.last = (data.len() as u32, base);
                 self.open = Some(Open::Read(data));
+                self.read.insert(p);
                 Ok(Vec::new())
             }
             8 => {
@@ -597,6 +604,9 @@ impl PcFileService {
                 let free = self.drives.host(&self.cwd).and_then(|d| free_bytes(&d)).unwrap_or(0);
                 if free < need {
                     return Err(err::DISK_FULL);
+                }
+                if existed {
+                    self.keep.replace(&p).map_err(|e| if e.kind() == std::io::ErrorKind::StorageFull { err::DISK_FULL } else { err::NO_ACCESS })?;
                 }
                 let file = File::create(&p).map_err(|_| if existed { err::DOS_ERROR } else { err::CANNOT_CREATE })?;
                 self.open = Some(Open::Write { path: p, file, time });
@@ -721,7 +731,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gvpcfile23{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut svc = PcFileService::new(Drives::new([('D', dir.clone())]));
+        let mut svc = PcFileService::new(Drives::new([('D', dir.clone())]), Keep::new(&dir.with_extension("gvwin"), true));
         assert_eq!(svc.receive(&[0xe], None), vec![vec![0]]);
         let space = svc.receive(&[0x64], None);
         assert_eq!(space.len(), 2);
@@ -740,7 +750,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gvpcfile{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Sub")).unwrap();
-        let mut svc = PcFileService::new(Drives::new([('D', dir.clone())]));
+        let mut svc = PcFileService::new(Drives::new([('D', dir.clone())]), Keep::new(&dir.with_extension("gvwin"), true));
         // long-file-name mode: cmd 1 sends no {1} at a root
         assert_eq!(svc.receive(&s(1, "D:\\"), None), vec![vec![0]]);
         assert_eq!(svc.receive(&s(2, "sub"), None), vec![vec![0]]);
@@ -846,5 +856,100 @@ mod tests {
         svc.receive(&[0xd], None);
         assert!(dir.join("Long name.txt").exists() && !dir.join("LONGNA~1.TXT").exists());
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.with_extension("gvwin"));
+    }
+
+    /// Every file below `dir`: (path, contents).
+    fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.path().is_dir() {
+                out.extend(tree(&e.path()));
+            } else {
+                out.insert(e.path(), std::fs::read(e.path()).unwrap());
+            }
+        }
+        out
+    }
+    /// The entry record of a listing as request `cmd` (what GlobalView sends back).
+    fn back(cmd: u8, entry: &[u8]) -> Vec<u8> {
+        let mut r = entry.to_vec();
+        r[0] = cmd;
+        r
+    }
+    #[test]
+    fn nothing_is_lost() {
+        if cfg!(windows) {
+            return;
+        }
+        let top = std::env::temp_dir().join(format!("gvpckeep{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let (dir, gv) = (top.join("docs"), top.join("gvwin"));
+        std::fs::create_dir_all(dir.join("Sub")).unwrap();
+        std::fs::create_dir_all(&gv).unwrap();
+        for i in 0..200usize {
+            let name = ["a.txt", "Long name.pdf", "caf\u{e9}.doc", "x, y (1).c", ".dot", "\u{15f}ey.txt", "NOEXT"][i % 7];
+            let d = if i % 5 == 0 { dir.join("Sub") } else { dir.clone() };
+            std::fs::write(d.join(format!("{i}{name}")), vec![i as u8; i * 37]).unwrap();
+        }
+        let before = tree(&dir);
+        let mut svc = PcFileService::new(Drives::new([('D', dir.clone())]), Keep::new(&gv, true));
+        // open the folders, copy every file out of them, copy new files in: all still there
+        let mut listed = Vec::new();
+        for d in ["D:\\", "D:\\Sub"] {
+            assert_eq!(svc.receive(&s(1, d), None), vec![vec![0]]);
+            svc.receive(&s(5, ""), None);
+            for r in svc.receive(&s(4, ""), None).iter().filter(|r| r[0] == 4 && r[0xd] & 8 == 0) {
+                assert_eq!(svc.receive(&back(7, r), None), vec![vec![0]]);
+                svc.receive(&[8], None);
+                svc.receive(&[0xd], None);
+                listed.push((d, r.clone()));
+            }
+            assert_eq!(svc.receive(&e(0xa, "NEW.TXT"), None), vec![vec![0]]);
+            svc.receive(&[0xb, 0, 0, 0, 0, 1], None);
+            svc.receive(&[0xd], None);
+        }
+        let after = tree(&dir);
+        assert!(before.iter().all(|(p, d)| after.get(p) == Some(d)));
+        assert_eq!(after.len(), before.len() + 2);
+        assert!(tree(&gv).is_empty());
+        // delete all that was listed, as a Move does: the folder loses it, DELETED has it
+        for (d, r) in &listed {
+            svc.receive(&s(1, d), None);
+            assert_eq!(svc.receive(&back(6, r), None), vec![vec![0]]);
+        }
+        let left = tree(&dir);
+        let gone: Vec<_> = before.iter().filter(|(p, _)| !left.contains_key(*p)).collect();
+        assert_eq!(gone.len(), listed.len());
+        // names code page 1252 cannot spell were never listed
+        assert!(before.len() > listed.len() && left.keys().any(|p| p.to_string_lossy().contains('\u{15f}')));
+        let kept = tree(&gv);
+        for (p, data) in &gone {
+            assert!(kept.iter().any(|(k, d)| k.file_name() == p.file_name() && d == *data), "{p:?}");
+        }
+        let log = std::fs::read_to_string(gv.join("DELETED/LOG.TXT")).unwrap();
+        assert_eq!(log.matches("deleted after being read").count(), listed.len());
+        // a second file of the same name, replaced: the old contents are kept as well
+        std::fs::write(dir.join("1Long name.pdf"), b"old").unwrap();
+        svc.receive(&s(1, "D:\\"), None);
+        assert_eq!(svc.receive(&e(0xa, "1Long name.pdf"), None), vec![vec![2], vec![0]]);
+        svc.receive(&[0xd], None);
+        assert!(tree(&gv).iter().any(|(k, d)| k.ends_with("1Long name~2.pdf") && d == b"old"));
+        // DELETED cannot be written: the delete and the replacement fail, the file stays
+        std::fs::write(dir.join("keep.txt"), b"mine").unwrap();
+        std::fs::write(top.join("file"), b"").unwrap();
+        let mut svc = PcFileService::new(Drives::new([('D', dir.clone())]), Keep::new(&top.join("file"), true));
+        svc.receive(&s(1, "D:\\"), None);
+        let r = svc.receive(&s(4, "keep.txt"), None).remove(0);
+        assert_eq!(svc.receive(&back(6, &r), None)[0][0], 0xff);
+        assert_eq!(svc.receive(&e(0xa, "keep.txt"), None)[0], error(err::NO_ACCESS));
+        assert_eq!(std::fs::read(dir.join("keep.txt")).unwrap(), b"mine");
+        // keep_deleted = false: gone for good, but logged
+        let mut svc = PcFileService::new(Drives::new([('D', dir.clone())]), Keep::new(&top.join("off"), false));
+        svc.receive(&s(1, "D:\\"), None);
+        assert_eq!(svc.receive(&back(6, &r), None), vec![vec![0]]);
+        let off = tree(&top.join("off"));
+        assert!(!dir.join("keep.txt").exists() && off.len() == 1 && off.keys().all(|p| p.ends_with("LOG.TXT")));
+        let _ = std::fs::remove_dir_all(&top);
     }
 }
