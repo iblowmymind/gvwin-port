@@ -11,7 +11,7 @@ the Simple Network Protocol for Ethernet.
 
 ## The release zip
 
-Releases include `gvwin-VERSION-bm-x86_64-uefi.zip` (`scripts/package-uefi.sh`):
+Releases (and the `nightly` pre-release) include `gvwin-VERSION-bm-x86_64-uefi.zip` (`scripts/package-uefi.sh`):
 
 ```
 EFI/BOOT/BOOTX64.EFI     the program

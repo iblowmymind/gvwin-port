@@ -4,7 +4,8 @@ A cross-platform re-implementation of Xerox GlobalView for Windows in Rust.
 
 ## Quick start
 
-You may get a prebuilt release from the Releases page.
+You may get a prebuilt release from the [Releases](https://github.com/iblowmymind/gvwin-port/releases)
+page. The `nightly` pre-release there is built from the newest commit on main that passes its tests.
 
 ## Building from source
 

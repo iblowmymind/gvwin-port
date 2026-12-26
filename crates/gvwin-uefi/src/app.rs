@@ -424,7 +424,11 @@ pub fn main() {
         console_message(&format!("GlobalView stopped: {info}"));
         wait_key(30);
     }));
-    eprintln!("GVWin for UEFI {}", env!("CARGO_PKG_VERSION"));
+    // a nightly names its commit (scripts/release-version.sh)
+    eprintln!(
+        "GVWin for UEFI {}",
+        option_env!("GVWIN_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+    );
     let result = run();
     emergency_stop();
     save_log();

@@ -5,16 +5,21 @@ Two workflows:
 - **CI** (`.github/workflows/ci.yml`) runs on every push and pull request: the test suite on
   Linux x86_64 (tests that need the GVWin CDs, a germ or a disk skip themselves), and a build
   of the bare-metal UEFI program with nightly Rust.
-- **Release** (`.github/workflows/release.yml`) runs on tags `vX.Y.Z`. It builds ready-to-run
-  GlobalView packages for Linux, macOS and Windows and the bare-metal UEFI zip, and publishes
-  them as the tag's GitHub release. Started by hand it builds the same packages as workflow
-  artifacts and publishes nothing.
+- **Release** (`.github/workflows/release.yml`) builds ready-to-run GlobalView packages for
+  Linux, macOS and Windows and the bare-metal UEFI zip, and publishes them:
+  - after every push to main whose CI passes, as the `nightly` pre-release, which it replaces
+    together with its tag. The files are named `gvwin-nightly-COMMIT-...`, and Help > About and
+    the bare-metal start-up log show `nightly.COMMIT`;
+  - on tags `vX.Y.Z`, as the tag's GitHub release.
+
+  Started by hand on a branch it builds the packages as workflow artifacts, named like a
+  nightly's, and publishes nothing.
 
 To release, set `version` in Cargo.toml, commit, then tag and push: `git tag v0.2.0 && git
 push origin v0.2.0`. The release workflow's jobs:
 
-0. **Check the version**: the tag must be `v` followed by Cargo.toml's version, otherwise the
-   release fails before anything is built.
+0. **Version** (`scripts/release-version.sh`) names the release. A tag must be `v` followed by
+   Cargo.toml's version, otherwise the release fails before anything is built.
 1. **GVWin installation archive** (Ubuntu):
    - `scripts/fetch-cds.sh` downloads the GVWin 2.1 and 2.2 CD images. It tries bitsavers.org,
      then its mirrors (trailing-edge.com, mirrorservice.org, uni-stuttgart.de,
@@ -49,8 +54,9 @@ push origin v0.2.0`. The release workflow's jobs:
    (unpacked into `\GVWIN` on the first boot), `README.txt`, `make-esp.sh` / `make-esp.ps1`
    and the three `gvesp` binaries. The job checks the zip and makes an image from it with
    `make-esp.sh` (docs/baremetal.md).
-4. **Publish** (tags only) creates the GitHub release for the tag with the four packages and
-   the commits since the previous `vX.Y.Z` tag as its notes; re-running it replaces the files.
+4. **Publish** (`scripts/release-publish.sh`) creates the GitHub release with the four packages.
+   The notes list the commits since the previous nightly, or since the previous `vX.Y.Z` tag;
+   re-running it for a tag replaces the files.
 
 The packages contain Xerox's software, which CI downloads from bitsavers. None of it is in this
 repository.

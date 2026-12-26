@@ -2,8 +2,11 @@
 # scripts/make-payload.sh) appended to it, unpacked into %APPDATA%\gvwin-port on first run
 # (docs/packaging.md). After the archive come its length (u64 little-endian) and "GVWPAYL1".
 #
-#   pwsh -File scripts/package-windows.ps1 [PAYLOAD]      (default: dist/gvwin-data.tar.xz)
-param([string]$Payload = 'dist/gvwin-data.tar.xz')
+#   pwsh -File scripts/package-windows.ps1 [PAYLOAD] [LABEL]
+#
+# PAYLOAD defaults to dist/gvwin-data.tar.xz, LABEL (the version in the file name) to the
+# version in Cargo.toml.
+param([string]$Payload = 'dist/gvwin-data.tar.xz', [string]$Label)
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 if (-not (Test-Path $Payload)) { throw "${Payload}: missing (scripts/build-disk.sh, then scripts/make-payload.sh)" }
@@ -11,6 +14,7 @@ $Payload = (Resolve-Path $Payload).Path
 New-Item -ItemType Directory -Force target/packaging, dist | Out-Null
 $version = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'gvwin').version
 if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+if (-not $Label) { $Label = $version }
 $icon = (Resolve-Path packaging/icon.ico).Path.Replace('\', '/')
 $resource = Join-Path (Get-Location) 'target/packaging/gvwin.res'
 $rc = @"
@@ -54,7 +58,7 @@ try {
   cargo build --locked --release --target x86_64-pc-windows-msvc --bin gvwin
   if ($LASTEXITCODE -ne 0) { throw 'Windows release build failed' }
 } finally { $env:RUSTFLAGS = $previousFlags; $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedFlags }
-$out = "dist/gvwin-$version-windows-x86_64.exe"
+$out = "dist/gvwin-$Label-windows-x86_64.exe"
 Copy-Item target/x86_64-pc-windows-msvc/release/gvwin.exe $out -Force
 # append the archive and its trailer
 $data = [System.IO.File]::ReadAllBytes($Payload)

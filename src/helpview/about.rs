@@ -217,7 +217,8 @@ impl About {
                 style: body.clone(),
                 text: format!(
                     "{}, {}",
-                    env!("CARGO_PKG_VERSION"),
+                    // a nightly names its commit (scripts/release-version.sh)
+                    option_env!("GVWIN_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
                     info.platform
                 ),
                 gap: 6,

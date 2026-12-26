@@ -1,23 +1,25 @@
 #!/bin/sh
-# Package GVWin for bare-metal x86-64 UEFI PCs: dist/gvwin-VERSION-bm-x86_64-uefi.zip with
+# Package GVWin for bare-metal x86-64 UEFI PCs: dist/gvwin-LABEL-bm-x86_64-uefi.zip with
 #
 #   EFI/BOOT/BOOTX64.EFI     the program (scripts/build-uefi.sh)
 #   gvwin-data.tar.xz        the installation archive (scripts/make-payload.sh), unpacked into
 #                            \GVWIN on the first boot
 #   README.txt, make-esp.sh, make-esp.ps1, tools/gvesp-*   (making a bootable disk image)
 #
-#   scripts/package-uefi.sh [PAYLOAD] [GVESP-DIR]
+#   scripts/package-uefi.sh [PAYLOAD] [GVESP-DIR] [LABEL]
 #
 # PAYLOAD defaults to dist/gvwin-data.tar.xz. GVESP-DIR holds gvesp-linux-x86_64,
 # gvesp-macos and gvesp-windows-x86_64.exe (CI builds them on each platform); without it only
-# this host's gvesp goes in. Needs a nightly toolchain with rust-src, zip and python3.
+# this host's gvesp goes in. LABEL is the version in the file name, by default the one in
+# Cargo.toml. Needs a nightly toolchain with rust-src, zip and python3.
 set -eu
 payload=${1:-dist/gvwin-data.tar.xz}
 tools=${2:-}
 [ -f "$payload" ] || { echo "package-uefi: $payload not found" >&2; exit 1; }
 version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "gvwin"))')
+label=${3:-$version}
 scripts/build-uefi.sh
-name=gvwin-$version-bm-x86_64-uefi
+name=gvwin-$label-bm-x86_64-uefi
 stage=$PWD/target/packaging/uefi
 rm -rf "$stage"
 mkdir -p "$stage/EFI/BOOT" "$stage/tools" dist

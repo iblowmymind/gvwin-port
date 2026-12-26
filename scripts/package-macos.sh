@@ -3,7 +3,10 @@
 # installation archive (Contents/Resources/gvwin-data.tar.xz, from scripts/make-payload.sh),
 # unpacked into ~/Library/Application Support/gvwin-port on first run (docs/packaging.md).
 #
-#   scripts/package-macos.sh [PAYLOAD]      (default: dist/gvwin-data.tar.xz)
+#   scripts/package-macos.sh [PAYLOAD] [LABEL]
+#
+# PAYLOAD defaults to dist/gvwin-data.tar.xz, LABEL (the version in the file name) to the
+# version in Cargo.toml.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 payload=${1:-dist/gvwin-data.tar.xz}
@@ -14,6 +17,7 @@ for target in aarch64-apple-darwin x86_64-apple-darwin; do
   cargo build --locked --release --target "$target" --bin gvwin
 done
 version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "gvwin"))')
+label=${2:-$version}
 app="$PWD/dist/GlobalView.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -40,5 +44,5 @@ plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 # tar keeps the executable mode and bundle layout through CI artifact downloads
-tar -czf "dist/gvwin-$version-macos-universal.tar.gz" -C dist GlobalView.app
+tar -czf "dist/gvwin-$label-macos-universal.tar.gz" -C dist GlobalView.app
 echo "Built $app"

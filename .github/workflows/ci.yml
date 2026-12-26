@@ -1,7 +1,8 @@
 name: CI
 
 # Every push and pull request: the test suite on Linux x86_64, and a build of the bare-metal
-# UEFI program (it needs nightly and is easy to break from the shared crates).
+# UEFI program (it needs nightly and is easy to break from the shared crates). A push to main
+# starts the nightly release once it passes (release.yml).
 on:
   push:
   pull_request:
